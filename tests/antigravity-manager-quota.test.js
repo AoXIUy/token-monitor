@@ -240,3 +240,132 @@ test('fetchQuotaSummary preserves disabled buckets with null remainingFraction a
   assert.equal(chosen.bucketId, 'gemini-weekly');
   assert.equal(quota.pickMostRestrictiveBucket([{ bucketId: 'gemini-5h', window: '5h', remainingFraction: null, disabled: true }]), null);
 });
+
+test('fetchAccountQuota and resolveEffectiveModelQuota prefer RetrieveUserQuotaSummary over stale legacy model quotaInfo', async () => {
+  // Unit coverage: stale legacy 0% / partial model quotaInfo must not override active grouped buckets
+  const claudeGroup = {
+    displayName: 'Claude and GPT models',
+    buckets: [
+      { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.6614834, disabled: false, resetTime: '2026-12-05T05:16:02Z' },
+      { bucketId: '3p-5h', window: '5h', remainingFraction: 1, disabled: false, resetTime: '' }
+    ]
+  };
+  assert.deepEqual(
+    quota.resolveEffectiveModelQuota({ kind: 'matched', group: claudeGroup }, { resetTime: '2026-11-29T11:23:16Z' }),
+    { percentage: 66, resetTime: '2026-12-05T05:16:02Z' }
+  );
+  assert.deepEqual(
+    quota.resolveEffectiveModelQuota({ kind: 'matched', group: claudeGroup }, { remainingFraction: 0.16, resetTime: '2026-11-30T17:47:59Z' }),
+    { percentage: 66, resetTime: '2026-12-05T05:16:02Z' }
+  );
+
+  // Full 100% group with empty resetTime must not leak stale legacy resetTime
+  const fullGroup = {
+    displayName: 'Claude and GPT models',
+    buckets: [
+      { bucketId: '3p-5h', window: '5h', remainingFraction: 1, disabled: false, resetTime: '' },
+      { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 1, disabled: false, resetTime: '' }
+    ]
+  };
+  assert.deepEqual(
+    quota.resolveEffectiveModelQuota({ kind: 'matched', group: fullGroup }, { resetTime: '2026-11-29T11:23:16Z' }),
+    { percentage: 100, resetTime: '' }
+  );
+
+  // Truly exhausted group bucket still surfaces 0% with the group's resetTime
+  const exhaustedGroup = {
+    displayName: 'Claude and GPT models',
+    buckets: [
+      { bucketId: '3p-5h', window: '5h', remainingFraction: 0, disabled: false, resetTime: '2026-11-28T16:00:00Z' },
+      { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.66, disabled: false, resetTime: '2026-12-05T05:16:02Z' }
+    ]
+  };
+  assert.deepEqual(
+    quota.resolveEffectiveModelQuota({ kind: 'matched', group: exhaustedGroup }, { remainingFraction: 0.5, resetTime: '2026-11-29T11:23:16Z' }),
+    { percentage: 0, resetTime: '2026-11-28T16:00:00Z' }
+  );
+
+  // Fallback to legacy model quotaInfo when no group matched or all group buckets are disabled
+  assert.deepEqual(
+    quota.resolveEffectiveModelQuota({ kind: 'none' }, { remainingFraction: 0.42, resetTime: '2026-11-29T11:23:16Z' }),
+    { percentage: 42, resetTime: '2026-11-29T11:23:16Z' }
+  );
+  assert.deepEqual(
+    quota.resolveEffectiveModelQuota(
+      { kind: 'matched', group: { buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: null, disabled: true }] } },
+      { resetTime: '2026-11-29T11:23:16Z' }
+    ),
+    { percentage: 0, resetTime: '2026-11-29T11:23:16Z' }
+  );
+
+  // End-to-end fetchAccountQuota with live-shaped stale Claude/GPT quotaInfo alongside active grouped summary
+  const res = await quota.fetchAccountQuota(
+    { id: 'acc-live', email: 'pro@example.com', subscriptionTier: 'PRO' },
+    { accessToken: 'ya29.valid', refreshToken: '1//rt', expiryTimestamp: Math.floor(Date.now() / 1000) + 7200 },
+    {
+      fetch: async (url) => {
+        const s = String(url);
+        if (s.includes('loadCodeAssist')) {
+          return new Response(JSON.stringify({ cloudaicompanionProject: 'proj-1', paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+        }
+        if (s.includes('fetchAvailableModels')) {
+          return new Response(JSON.stringify({
+            models: {
+              'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5 (High)', quotaInfo: { resetTime: '2026-11-29T11:23:16Z' } },
+              'claude-sonnet-5-5-medium': { displayName: 'Claude Sonnet 5.5 (Medium)', quotaInfo: { remainingFraction: 0.16, resetTime: '2026-11-30T17:47:59Z' } },
+              'gpt-oss-120b-medium': { displayName: 'GPT-OSS 120B (Medium)', quotaInfo: { resetTime: '2026-11-29T11:23:16Z' } },
+              'gemini-4-neon-high': { displayName: 'Gemini 4 Neon (High)', quotaInfo: { remainingFraction: 0.68273, resetTime: '2026-11-28T14:01:16Z' } }
+            }
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          response: {
+            groups: [
+              {
+                displayName: 'Gemini Models',
+                buckets: [
+                  { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.91285145, resetTime: '2026-12-05T03:05:09Z' },
+                  { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.68273, resetTime: '2026-11-28T14:01:16Z' }
+                ]
+              },
+              {
+                displayName: 'Claude and GPT models',
+                buckets: [
+                  { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.6614834, resetTime: '2026-12-05T05:16:02Z' },
+                  { bucketId: '3p-5h', window: '5h', remainingFraction: 1 }
+                ]
+              }
+            ]
+          }
+        }), { status: 200 });
+      }
+    }
+  );
+
+  assert.equal(res.ok, true);
+  const byName = new Map(res.quota.models.map((m) => [m.name, m]));
+  assert.deepEqual(byName.get('claude-opus-5-5-high'), {
+    name: 'claude-opus-5-5-high',
+    displayName: 'Claude Opus 5.5 (High)',
+    percentage: 66,
+    resetTime: '2026-12-05T05:16:02Z'
+  });
+  assert.deepEqual(byName.get('claude-sonnet-5-5-medium'), {
+    name: 'claude-sonnet-5-5-medium',
+    displayName: 'Claude Sonnet 5.5 (Medium)',
+    percentage: 66,
+    resetTime: '2026-12-05T05:16:02Z'
+  });
+  assert.deepEqual(byName.get('gpt-oss-120b-medium'), {
+    name: 'gpt-oss-120b-medium',
+    displayName: 'GPT-OSS 120B (Medium)',
+    percentage: 66,
+    resetTime: '2026-12-05T05:16:02Z'
+  });
+  assert.deepEqual(byName.get('gemini-4-neon-high'), {
+    name: 'gemini-4-neon-high',
+    displayName: 'Gemini 4 Neon (High)',
+    percentage: 68,
+    resetTime: '2026-11-28T14:01:16Z'
+  });
+});

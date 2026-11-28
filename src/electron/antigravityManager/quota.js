@@ -408,6 +408,39 @@ function pickMostRestrictiveBucket(buckets) {
 }
 
 /**
+ * Resolve a model's effective percentage and resetTime.
+ * When `retrieveUserQuotaSummary` matched a group with an active bucket, that
+ * grouped quota is authoritative (matching Antigravity's live quota summary,
+ * `probe.js`, and `oauth.js`), preventing stale legacy `fetchAvailableModels`
+ * `quotaInfo` buckets from overriding live 5h/weekly windows.
+ * Legacy `modelQuotaInfo` is used only as a fallback when no active grouped
+ * bucket is available.
+ *
+ * @param {any} groupMatch
+ * @param {any} modelQuotaInfo
+ * @returns {{ percentage: number, resetTime: string }}
+ */
+function resolveEffectiveModelQuota(groupMatch, modelQuotaInfo) {
+  if (groupMatch?.kind === 'matched') {
+    const chosen = pickMostRestrictiveBucket(groupMatch.group?.buckets);
+    if (chosen && typeof chosen.remainingFraction === 'number') {
+      return {
+        percentage: Math.max(0, Math.min(100, Math.round(chosen.remainingFraction * 100))),
+        resetTime: String(chosen.resetTime || '').trim()
+      };
+    }
+  }
+  const modelPct = modelQuotaPercentage(modelQuotaInfo);
+  if (modelPct !== null) {
+    return {
+      percentage: modelPct,
+      resetTime: String(modelQuotaInfo?.resetTime || '').trim()
+    };
+  }
+  return { percentage: 100, resetTime: '' };
+}
+
+/**
  * @param {unknown} value
  * @returns {number | null}
  */
@@ -721,40 +754,12 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
         });
         if (match.kind === 'skipUnauthorized') continue;
 
-        const modelPct = modelQuotaPercentage(info?.quotaInfo);
-        const modelReset = String(info?.quotaInfo?.resetTime || '').trim();
-        let groupPct = null;
-        let groupReset = '';
-        if (match.kind === 'matched') {
-          const chosen = pickMostRestrictiveBucket(match.group.buckets);
-          if (chosen && typeof chosen.remainingFraction === 'number') {
-            groupPct = Math.round(chosen.remainingFraction * 100);
-            groupReset = String(chosen.resetTime || '').trim();
-          }
-        }
-
-        let percentage = 100;
-        let resetTime = '';
-        if (modelPct !== null && groupPct !== null) {
-          if (modelPct <= 0) {
-            percentage = 0;
-            resetTime = modelReset || groupReset;
-          } else {
-            percentage = Math.min(modelPct, groupPct);
-            resetTime = percentage === groupPct ? (groupReset || modelReset) : (modelReset || groupReset);
-          }
-        } else if (modelPct !== null) {
-          percentage = modelPct;
-          resetTime = modelReset;
-        } else if (groupPct !== null) {
-          percentage = groupPct;
-          resetTime = groupReset;
-        }
+        const { percentage, resetTime } = resolveEffectiveModelQuota(match, info?.quotaInfo);
 
         models.push({
           name,
           displayName: String(info?.displayName || name),
-          percentage: Math.max(0, Math.min(100, percentage)),
+          percentage,
           resetTime
         });
       }
@@ -854,5 +859,6 @@ module.exports = {
   matchQuotaGroupForModel,
   modelQuotaPercentage,
   pickMostRestrictiveBucket,
+  resolveEffectiveModelQuota,
   runSlidingWindowBatch
 };
