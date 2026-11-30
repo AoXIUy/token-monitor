@@ -126,8 +126,8 @@ function xdgDataHome(home, env = process.env) {
 // hides them when they are missing rather than showing them struck through
 // beside a real "Codex wrote nothing here". A configured root is the opposite:
 // the user named that path, so its absence is exactly what they want to see.
-function tokscaleHeadlessRoots(home, env = process.env) {
-  const configured = nonBlankEnvPath('TOKSCALE_HEADLESS_DIR', null, env);
+function tokscaleHeadlessRoots(home) {
+  const configured = nonBlankEnvPath('TOKSCALE_HEADLESS_DIR', null);
   if (configured) return [{ dir: configured, optional: false }];
   return [
     { dir: path.join(home, '.config', 'tokscale', 'headless'), optional: true },
@@ -135,8 +135,8 @@ function tokscaleHeadlessRoots(home, env = process.env) {
   ];
 }
 
-function copilotExporterPath(env = process.env) {
-  const configured = env.COPILOT_OTEL_FILE_EXPORTER_PATH;
+function copilotExporterPath() {
+  const configured = process.env.COPILOT_OTEL_FILE_EXPORTER_PATH;
   if (typeof configured !== 'string') return null;
   const trimmed = configured.trim();
   return trimmed ? path.resolve(trimmed) : null;
@@ -156,8 +156,8 @@ function hasWatchableParent(file) {
 // tokscale reads exactly the file this env var names (`path.is_file()`, no glob,
 // no directory walk), so the watch is pinned to that one file. Anything under
 // ~/.copilot/otel is already covered recursively and returns null here.
-function copilotExporterWatch(home, env = process.env) {
-  const file = copilotExporterPath(env);
+function copilotExporterWatch(home) {
+  const file = copilotExporterPath();
   if (!file || !hasWatchableParent(file)) return null;
   const otelRoot = path.resolve(canonicalWatchPath(path.join(home, '.copilot', 'otel')));
   const canonicalFile = canonicalWatchFilePath(file);
@@ -204,12 +204,12 @@ function copilotExporterWatch(home, env = process.env) {
   return { file, canonicalFile, dir: path.dirname(file), matches, rememberExistingAlias };
 }
 
-function clineCliSessionRoot(home, env = process.env) {
-  const sessionDataDir = nonBlankEnvPath('CLINE_SESSION_DATA_DIR', null, env);
+function clineCliSessionRoot(home) {
+  const sessionDataDir = nonBlankEnvPath('CLINE_SESSION_DATA_DIR', null);
   if (sessionDataDir) return sessionDataDir;
-  const dataDir = nonBlankEnvPath('CLINE_DATA_DIR', null, env);
+  const dataDir = nonBlankEnvPath('CLINE_DATA_DIR', null);
   if (dataDir) return path.join(dataDir, 'sessions');
-  const clineDir = nonBlankEnvPath('CLINE_DIR', null, env);
+  const clineDir = nonBlankEnvPath('CLINE_DIR', null);
   if (clineDir) return path.join(clineDir, 'data', 'sessions');
   return path.join(home, '.cline', 'data', 'sessions');
 }
@@ -245,14 +245,14 @@ function clientSourceRoots(clientsCsv, options = {}) {
   add('claude', ['claude-projects', claudeRoots.projects], ['claude-transcripts', claudeRoots.transcripts],
     ...simpleHostSourceRoots('claude', tokscaleHomeDir({ env, platform, homeDir: home }))
       .map(([id, dir]) => [id, dir, null, true]));
-  const codexHome = nonBlankEnvPath('CODEX_HOME', path.join(home, '.codex'), env);
+  const codexHome = nonBlankEnvPath('CODEX_HOME', path.join(home, '.codex'));
   add(
     'codex',
     ['codex-sessions', path.join(codexHome, 'sessions')],
     ['codex-sessions', path.join(codexHome, 'archived_sessions')],
-    ...tokscaleHeadlessRoots(home, env).map(({ dir, optional }) => ['codex-sessions', path.join(dir, 'codex'), null, optional])
+    ...tokscaleHeadlessRoots(home).map(({ dir, optional }) => ['codex-sessions', path.join(dir, 'codex'), null, optional])
   );
-  const hermesHome = resolveHermesHome({ env, homeDir: home });
+  const hermesHome = resolveHermesHome({ env: process.env, homeDir: home });
   add('hermes', ['hermes-home', hermesHome], ...hermesProfileWatchDirs(hermesHome).map((dir) => ['hermes-profile', dir]));
   // Within the default OpenCode data root, Tokscale reads the direct
   // opencode*.db family and the legacy storage/message/*/*.json source. The
@@ -288,8 +288,7 @@ function clientSourceRoots(clientsCsv, options = {}) {
   add('opencode', ['opencode-data', path.join(xdgHome, 'opencode')]);
   add('openclaw', ['openclaw-agents', path.join(home, '.openclaw', 'agents')]);
   // The sync cache is config-derived; legacy local threads stay XDG-data
-  // derived. Token Monitor reads both and watches external `tokscale amp sync`
-  // writes; it does not create this cache during collection.
+  // derived. Token Monitor reads both, but only watches the legacy source.
   add('amp',
     ['amp-threads', path.join(xdgHome, 'amp', 'threads')],
     ['amp-threads', path.join(tokscaleConfigDir({ env, platform, homeDir: home, windowsFolders: options.windowsFolders }), 'amp-cache', 'threads'), null, true]);
@@ -324,7 +323,7 @@ function clientSourceRoots(clientsCsv, options = {}) {
     ...kimiWorkRoots.map((root) => ['kimi-code-sessions', root, null, true])
   );
   add('qwen', ...simpleHostSourceRoots('qwen', home));
-  const grokHome = nonBlankEnvPath('GROK_HOME', path.join(home, '.grok'), env);
+  const grokHome = nonBlankEnvPath('GROK_HOME', path.join(home, '.grok'));
   add(
     'grok',
     ['grok-sessions', path.join(grokHome, 'sessions')],
@@ -337,8 +336,8 @@ function clientSourceRoots(clientsCsv, options = {}) {
   const copilotWorkspaceRoots = [
     path.join(home, 'Library', 'Application Support', 'Code', 'User', 'workspaceStorage'),
     path.join(home, '.config', 'Code', 'User', 'workspaceStorage'),
-    ...(platform === 'win32' && env.APPDATA
-      ? [path.join(env.APPDATA, 'Code', 'User', 'workspaceStorage')]
+    ...(platform === 'win32'
+      ? [path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Code', 'User', 'workspaceStorage')]
       : []),
     path.join(home, 'AppData', 'Roaming', 'Code', 'User', 'workspaceStorage')
   ];
@@ -357,7 +356,7 @@ function clientSourceRoots(clientsCsv, options = {}) {
   // the exact file is the source. watchAttributionRootsForClients() keeps that
   // parent from becoming a copilot attribution prefix — it is an arbitrary
   // user-chosen directory and can be $HOME.
-  const exporter = copilotExporterWatch(home, env);
+  const exporter = copilotExporterWatch(home);
   if (exporter) copilotRoots.push(['copilot-otel-exporter', exporter.dir, exporter.file]);
   add('copilot', ...copilotRoots);
   // Pi and Oh My Pi are two products with two fixed roots. Oh My Pi reads
@@ -481,7 +480,7 @@ function clientSourceRoots(clientsCsv, options = {}) {
   add(
     'mcode',
     ...mcodeSessionDirs({ env, homeDir: tokscaleHome }).map((dir, index) => [MCODE_SOURCE_CHECK_ID, dir, null, index > 0]),
-    ...tokscaleHeadlessRoots(home, env).map(({ dir, optional }) => [MCODE_SOURCE_CHECK_ID, path.join(dir, 'mcode'), null, optional])
+    ...tokscaleHeadlessRoots(home).map(({ dir, optional }) => [MCODE_SOURCE_CHECK_ID, path.join(dir, 'mcode'), null, optional])
   );
   add('reasonix', [
     REASONIX_SOURCE_CHECK_ID,
@@ -491,7 +490,7 @@ function clientSourceRoots(clientsCsv, options = {}) {
   // `<dshHome>/sessions/` (default `~/.dsh`, overridable via `DSH_HOME`).
   add('dsh', [
     DSH_SOURCE_CHECK_ID,
-    resolveDshSessionsDir({ env, homeDir: home, platform })
+    resolveDshSessionsDir({ env: process.env, homeDir: home, platform: process.platform })
   ]);
   // Kiro (AWS): tokscale reads home-relative roots — the sessions tree used by
   // both CLI and IDE, the Kiro IDE globalStorage root (native macOS / Linux /
@@ -532,7 +531,7 @@ function clientSourceRoots(clientsCsv, options = {}) {
     ['cline-tasks', path.join(home, 'Library', 'Application Support', 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'tasks')],
     ['cline-tasks', path.join(env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Code', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'tasks')],
     ['cline-tasks', path.join(home, '.vscode-server', 'data', 'User', 'globalStorage', 'saoudrizwan.claude-dev', 'tasks')],
-    ['cline-cli-sessions', clineCliSessionRoot(home, env)]
+    ['cline-cli-sessions', clineCliSessionRoot(home)]
   );
   // Cherry Studio (Electron desktop) writes standard Claude Code transcripts
   // under its per-user app-data directory: %APPDATA%\CherryStudio\.claude\

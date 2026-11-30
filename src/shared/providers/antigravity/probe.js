@@ -17,6 +17,7 @@ const { hashKey } = require('../../hashKey');
 const { limitStage } = require('../../limits/failureDetail');
 const { errorWithStatus } = require('../../limits/providerHelpers');
 const { antigravityDataRoots } = require('./selfSync');
+const defaultWindowsTcpTable = require('../../windowsTcpTable');
 const { quotaGroupRank } = require('./corePolicy');
 
 const DEFAULT_PROBE_TIMEOUT_MS = 8000;
@@ -551,12 +552,22 @@ function checkWin32DesktopSocketOwnedNative(port, pid, localPort, api = getWin32
 }
 
 async function listeningPortsWin32(pid, deps = {}) {
-  if (!deps.spawn && (deps.win32TcpApi || process.platform === 'win32')) {
+  if (!deps.spawn && deps.win32TcpApi) {
     const nativePorts = queryWin32ListeningPortsNative(
       pid,
       Boolean(deps.ipv4LoopbackOnly),
-      deps.win32TcpApi || getWin32TcpApi()
+      deps.win32TcpApi
     );
+    if (Array.isArray(nativePorts)) {
+      if (nativePorts.length === 0) throw errorWithStatus('unavailable', 'no listening ports for antigravity LS');
+      return nativePorts;
+    }
+  }
+  if (deps.windowsTcpTable || !deps.spawn) {
+    const tcpTable = deps.windowsTcpTable || defaultWindowsTcpTable;
+    const nativePorts = tcpTable?.readWindowsListeningPorts?.(pid, {
+      ipv4LoopbackOnly: Boolean(deps.ipv4LoopbackOnly)
+    });
     if (Array.isArray(nativePorts)) {
       if (nativePorts.length === 0) throw errorWithStatus('unavailable', 'no listening ports for antigravity LS');
       return nativePorts;
@@ -595,13 +606,22 @@ function statusFromHttpCode(code) {
 
 async function desktopSocketOwned(port, pid, localPort, timeoutMs, deps) {
   if ((deps.platform || process.platform) === 'win32') {
-    if (!deps.spawn && (deps.win32TcpApi || process.platform === 'win32')) {
+    if (!deps.spawn && deps.win32TcpApi) {
       const nativeOwned = checkWin32DesktopSocketOwnedNative(
         port,
         pid,
         localPort,
-        deps.win32TcpApi || getWin32TcpApi()
+        deps.win32TcpApi
       );
+      if (typeof nativeOwned === 'boolean') return nativeOwned;
+    }
+    if (deps.windowsTcpTable || !deps.spawn) {
+      const tcpTable = deps.windowsTcpTable || defaultWindowsTcpTable;
+      const nativeOwned = tcpTable?.isWindowsLoopbackTcpSocketOwned?.({
+        localPort: port,
+        remotePort: localPort,
+        owningPid: pid
+      });
       if (typeof nativeOwned === 'boolean') return nativeOwned;
     }
     const script = `Get-NetTCPConnection -OwningProcess ${pid} -State Established -LocalAddress 127.0.0.1 -LocalPort ${port} -RemoteAddress 127.0.0.1 -RemotePort ${localPort} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`;

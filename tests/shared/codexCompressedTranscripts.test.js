@@ -14,6 +14,7 @@ const { applySessionMetadata, projectIdentity } = require('../../src/shared/sess
 const { readSessionDetail } = require('../../src/shared/sessionDetail');
 const { readSessionActivity } = require('../../src/shared/providers/codex/sessionActivity');
 const { buildLocalUsageView } = require('../../src/shared/providers/codex/localUsage');
+const { symlinkOrSkip } = require('../helpers/symlink');
 
 const NATIVE_ID = '11111111-1111-4111-8111-111111111111';
 const ID = `rollout-2026-10-12T12-00-00-${NATIVE_ID}`;
@@ -250,7 +251,7 @@ test('Codex decode budgets apply across frames and reject content-corrupt comple
   assert.throws(() => readCompressedCodexTranscript(f.compressed), /excessive/);
 });
 
-test('compressed Codex discovery respects configured roots and bounded non-symlink traversal', t => {
+test('compressed Codex discovery respects configured roots and bounds traversal depth', t => {
   const f = fixture(t);
   const env = { CODEX_HOME: f.codexHome };
   assert.equal(resolveSessionFile('codex', ID, path.join(f.home, 'other'), { env }), f.compressed);
@@ -263,5 +264,12 @@ test('compressed Codex discovery respects configured roots and bounded non-symli
   assert.equal(resolveSessionFile('codex', 'too-deep', f.home, { env: {} }), '');
   try { fs.symlinkSync(f.compressed, path.join(root, 'linked.jsonl.zst')); }
   catch (error) { if (process.platform === 'win32' && error.code === 'EPERM') return t.skip('Windows symlink privilege unavailable'); throw error; }
+  assert.equal(resolveSessionFile('codex', 'linked', f.home, { env: {} }), '');
+});
+
+test('compressed Codex discovery does not follow symlinks', t => {
+  const f = fixture(t);
+  const root = path.join(f.codexHome, 'sessions');
+  if (!symlinkOrSkip(t, f.compressed, path.join(root, 'linked.jsonl.zst'))) return;
   assert.equal(resolveSessionFile('codex', 'linked', f.home, { env: {} }), '');
 });

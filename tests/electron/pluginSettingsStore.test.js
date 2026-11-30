@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createPluginSettingsStore, MAX_BYTES } = require('../../src/electron/plugins/settings');
 const { normalizeSettings } = require('../../src/shared/plugins/settings');
+const { symlinkOrSkip } = require('../helpers/symlink');
 const schema = normalizeSettings({ version: 1, fields: [{ id: 'count', type: 'number', label: 'Count', default: 2, min: 0 }] });
 function fixture(t, injected = fs) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-author-settings-'));
@@ -59,7 +60,7 @@ test('migration, reset and downgrade preserve unknown data; invalid old values r
   assert.equal(store.get('alpha', newer).values.size, 9);
 });
 
-test('corrupt, oversized, symlinked and non-file stores fail closed; unsafe ids rejected', t => {
+test('corrupt, oversized and non-file stores fail closed; unsafe ids rejected', t => {
   const { directory, store } = fixture(t); const file = path.join(directory, 'alpha.json');
   for (const bytes of ['{', '{}', ' '.repeat(MAX_BYTES + 1)]) {
     fs.writeFileSync(file, bytes); assert.throws(() => store.get('alpha', schema));
@@ -71,6 +72,15 @@ test('corrupt, oversized, symlinked and non-file stores fail closed; unsafe ids 
   try { fs.symlinkSync(target, file); }
   catch (error) { if (process.platform === 'win32' && error.code === 'EPERM') return t.skip('Windows symlink privilege unavailable'); throw error; }
   assert.throws(() => store.get('alpha', schema)); assert.equal(fs.readFileSync(target, 'utf8'), '{}');
+});
+
+test('symlinked settings stores fail closed', t => {
+  const { directory, store } = fixture(t);
+  const target = path.join(directory, 'target');
+  fs.writeFileSync(target, '{}');
+  if (!symlinkOrSkip(t, target, path.join(directory, 'alpha.json'))) return;
+  assert.throws(() => store.get('alpha', schema));
+  assert.equal(fs.readFileSync(target, 'utf8'), '{}');
 });
 
 test('quota failure keeps compatibility data untouched and explicit remove only affects one plugin', t => {

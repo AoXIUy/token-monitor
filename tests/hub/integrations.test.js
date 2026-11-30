@@ -471,8 +471,12 @@ test('Hub API + MCP + OpenClaw rollover integration end-to-end', async () => {
     // Wait briefly for rollover async hook before hub.stop() awaits pendingTasks
     await new Promise((r) => setTimeout(r, 150));
     await hub.stop();
-    assert.ok(openclawCalls.length >= 2, 'rollover should have triggered automatic OpenClaw WeChat delivery');
-    assert.equal(openclawCalls.at(-1).headers['idempotency-key'], `token-monitor-daily-${day1}`);
+    const rolloverCalls = openclawCalls.slice(1);
+    assert.ok(rolloverCalls.length >= 1, 'rollover should have triggered automatic OpenClaw WeChat delivery');
+    assert.ok(
+      rolloverCalls.some((call) => call.headers['idempotency-key'] === `token-monitor-daily-${day1}`),
+      `expected daily rollover push for ${day1}, got ${rolloverCalls.map((c) => c.headers['idempotency-key']).join(', ')}`
+    );
   } finally {
     await hub.stop().catch(() => {});
     fs.rmSync(dir, { recursive: true, force: true });

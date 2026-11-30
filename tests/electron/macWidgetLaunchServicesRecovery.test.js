@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { symlinkOrSkip } = require('../helpers/symlink');
 
 const {
   MARKER_FILE_NAME,
@@ -151,12 +152,7 @@ test('symlinked packaged Widget artifacts never launch or create marker state', 
         : process.platform === 'win32'
           ? 'junction'
           : 'dir';
-      try {
-        fs.symlinkSync(realTarget, target, linkType);
-      } catch (error) {
-        if (process.platform === 'win32' && error.code === 'EPERM') return t.skip('Windows symlink privilege unavailable');
-        throw error;
-      }
+      if (!symlinkOrSkip(t, realTarget, target, linkType)) return;
       let launches = 0;
       const recover = createMacWidgetLaunchServicesRecovery({
         execFile: () => { launches += 1; }
