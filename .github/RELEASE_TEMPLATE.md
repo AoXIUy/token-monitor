@@ -4,39 +4,33 @@
 
 <!-- app-update-notes:en:start -->
 ### Added
-- **Redesigned Usage Dashboard:** View live usage, quotas, and active sessions in one view, follow activity in Live Flow or interactive 3D usage history, customize independent window/quota preferences, and browse usage-ordered workspace tool icons with token shares.
-- **Edge Dock Yesterday and Antigravity quota groups:** Add a Yesterday usage item showing tokens and estimated cost, and choose which Antigravity model quota group appears in the dock.
-- **Session tool subtotal:** Select a tool in Sessions to display its tokens, estimated cost, and percentage share of the period total above the list.
-- **Automatic Amp sync:** Update Amp thread usage automatically when tracking is enabled and Amp CLI is signed in.
-- **Antigravity context usage:** Show context window usage for supported T3 Code ACP and Antigravity CLI sessions.
-- **Compact detail tokens and Hermes Agent grouping:** Add a default-off setting to show compact token counts in breakdowns and session details with click-to-toggle exact values, and group delegated Hermes Agent subagent sessions under their parent.
+- **Follow-system appearance:** Automatically follow system light or dark appearance across desktop windows and surfaces, while keeping independent saved custom palettes for light and dark modes.
+- **Model search filter:** Filter the Models breakdown by name in the widget and Dashboard while keeping the selected period headline token and cost totals unchanged.
+- **Codex settings account switcher:** Switch the active local Codex account directly from Codex limit settings alongside the Limits page.
 
 ### Changed
-- **On-demand Reasonix sessions:** Load local Reasonix session records on demand so Reasonix usage remains included in overall totals while Reasonix sessions are excluded from project breakdowns.
+- **Neutral Light and Dark themes:** Replace Porcelain and Obsidian with hue-free Light and Dark presets inside a unified theme picker row, default new installs to glass depth 0 with lower opacity, and preserve saved palettes.
 
 ### Improved
-- **Proxy-aware Desktop Hub sync:** Route remote Hub requests through the desktop app proxy settings when no custom CA override requires direct pinning.
-- **Live Flow animations:** Render connection pulses with smoother canvas waveguide sweeps synced to card highlights while reducing card repaint and off-screen animation overhead.
-- **Hermes Agent activity and timing:** Track session recency from the latest recorded activity and compute per-request duration and estimated costs when request logs are available.
-- **Antigravity scans and tray icons:** Speed up repeat Antigravity conversation database scans when unchanged and rasterize tray provider icons on demand.
-- **Desktop list dividers and Live Velocity:** Soften row separators across the widget, Dashboard, and Edge Dock, and keep the Live Velocity list height stable with scrolling for more than three active models.
+- **Widget shell and bubble performance:** Drop the transparent window shell backdrop blur on the widget and collapsed bubble to reduce frame-by-frame Chromium compositor work during animations.
+- **Today-only History refreshes:** Query only the current local day during routine History scans while retaining earlier days from startup, day-rollover, six-hour, and manual full reconciliations.
+- **Session completion ring:** Replace the legacy spinner with a compositor-driven open ring that closes into a check mark when a turn finishes and freezes cleanly under reduced motion.
 
 ### Fixed
-- **Synced all-time projects and model speeds:** Keep all-time project breakdowns and per-model live speeds complete via paged recovery on Node Hub and Cloudflare Worker when sync uploads reach the size limit.
-- **Distinct quota warning colors:** Separate low and exhausted quota warning colors from provider brand colors on Home and the Usage Dashboard.
-- **Loading layout skeletons and single-device scope:** Keep Widget and Dashboard card layouts steady while loading or empty, hide the device selector in single-device local mode, and only report no usage history when zero usage is confirmed.
-- **Edge Dock fixed-range totals:** Display matching local or synced totals for This week, Last 7 days, and Last 30 days in Edge Dock even when History is disabled.
-- **Dashboard reasoning effort:** Display recorded reasoning effort alongside the model name in Live Flow and Sessions.
-- **Antigravity probing on Windows and macOS sign-in:** Fix local Windows account probe timeouts via native TCP table lookup and recognize Antigravity IDE installations for macOS Google sign-in.
-- **Codex Work attribution and Home heatmap:** Fall back to the configured thread model for local Codex Work usage and keep the Home activity heatmap anchored to recent weeks on resize.
-- **Tokscale collection resilience and narrow Settings:** Keep collecting usage for supported tools if Tokscale rejects a saved tool during capability probing, and keep Settings section titles readable at narrow widths.
+- **Mistral Vibe 3.x tracking:** Update bundled Tokscale support to read unified Mistral Vibe 3.x sessions, including cached input, while keeping legacy session tracking intact.
+- **New API spend timeout:** Raise the New API spend request deadline from 3 seconds to 10 seconds so slower connections still show Today, Week, and Month independently.
+- **Edge Dock spend popup:** Display overflowing Third-party APIs spend details in a popup so long breakdowns are not clipped by the Edge Dock card.
+- **Live Flow multi-tool links:** Color Live Flow device-to-workspace links and pulses with every active tool instead of only the primary one, and normalize Pi's vendor hex color.
+- **Claude turn boundary detection:** Prevent local slash commands and user-interrupted turns from leaving Claude sessions stuck as running.
+- **GitHub Copilot sign-in device code:** Keep the GitHub device verification code visible, selectable, and copyable while awaiting authorization even after manual credential errors.
+- **Edge Dock failing quota rows:** Keep failing quota provider rows and account statuses visible in Edge Dock instead of collapsing to a bare unavailable note.
 <!-- app-update-notes:en:end -->
 ## Download
 
-- **Windows Installer** — [Token-Monitor-Setup-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-Setup-0.108.0.exe) (recommended)
-- **Windows Portable** — [Token-Monitor-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0.exe) (no install required)
-- **Linux amd64** — [Token-Monitor-0.108.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.108.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-x86_64.AppImage)
+- **Windows Installer** — [Token-Monitor-Setup-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-Setup-0.109.0.exe) (recommended)
+- **Windows Portable** — [Token-Monitor-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0.exe) (no install required)
+- **Linux amd64** — [Token-Monitor-0.109.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.109.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-x86_64.AppImage)
 
 <details>
 <summary><strong>First launch and other notes</strong></summary>
@@ -45,7 +39,7 @@
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.108.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.108.0-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.109.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.109.0-x86_64.AppImage` then run it.
 
 ### Other notes
 
@@ -65,40 +59,34 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 <!-- app-update-notes:zh:start -->
 ### 新增
-- **全新设计的使用仪表板：** 一览实时用量、额度和活跃会话，支持通过实时流向与交互式 3D 视图查看历史用量，独立配置窗口与额度偏好，并按用量排序展示工作区工具图标与占比。
-- **Edge Dock 昨日用量与 Antigravity 额度分组：** 可添加「昨日」用量项查看 Token 与预估费用，并可选择侧边栏展示的模型额度分组。
-- **会话工具小计：** 在会话列表选中工具后，上方将展示该工具的 Token、预估费用及其占本期总 Token 的比例。
-- **Amp 自动同步：** 启用 Amp 追踪并登录 Amp CLI 后，自动同步并更新线程用量。
-- **Antigravity 上下文用量：** 支持在受支持的 T3 Code ACP 与 Antigravity CLI 会话中查看上下文窗口用量。
-- **明细 Token 紧凑显示与 Hermes Agent 归组：** 新增默认关闭的紧凑单位开关，支持点击明细数值临时切换为精确计数；同时支持将受委派的 Hermes Agent 子会话归入父会话展示。
+- **外观跟随系统：** 支持在桌面窗口与界面中自动跟随系统浅色或深色外观，并为浅色与深色模式分别保存独立自定义配色。
+- **模型名称搜索筛选：** 在小组件与使用仪表板的模型分布中支持按名称不区分大小写筛选，同时保持顶部周期总 Token 与总费用统计不变。
+- **Codex 设置内切换账号：** 可直接在 Codex 额度设置中切换当前本机使用的启用账号，无需每次前往额度页菜单操作。
 
 ### 变更
-- **Reasonix 会话按需加载：** 本机 Reasonix 会话记录改为按需读取；其用量仍计入总体统计，但不再纳入项目分布明细。
+- **中性浅色与深色主题：** 将原有 Porcelain 与 Obsidian 替换为无偏色的「浅色」与「深色」预设并合并至单行主题选择器，新安装默认采用玻璃深度 0 与更低透明度，同时保留既有自定义配色。
 
 ### 改进
-- **支持代理的桌面端 Hub 同步：** 连接远程 Hub 时遵循桌面端代理设置（配置自定义 CA 固定时继续保留直连校验）。
-- **实时流向动画性能：** 连线光效升级为平滑的 Canvas 波导脉冲并与卡片高亮同步，同时降低卡片重绘与离屏动画开销。
-- **Hermes Agent 活跃时间与耗时计算：** 根据最新活动记录判定会话活跃顺序，并在存在请求日志时按次统计输出耗时与预估费用。
-- **Antigravity 扫描与托盘内存优化：** 会话数据库未变化时显著加快重复扫描，并改为按需栅格化托盘提供者图标。
-- **桌面列表分隔线与实时速率稳定性：** 柔化小组件、仪表板和 Edge Dock 的分隔线，并在超过三个活跃模型时为实时速率列表提供固定高度滚动展示。
+- **小组件与悬浮气泡动画性能：** 移除小组件外层与折叠气泡的背景模糊滤镜，避免每帧动画触发整个透明窗口的 Chromium 重绘。
+- **仅刷当日的历史增量更新：** 常规历史刷新仅查询本地当日记录，保留启动、跨日、六小时定期及手动全量对账的往日结果，并集成 Tokscale Codex 日期索引优化。
+- **会话状态闭环圆环：** 将会话状态图标升级为合成器驱动的旋转圆环，本轮结束时平滑闭合为对勾，并在减弱动态效果模式下静止显示。
 
 ### 修复
-- **同步累计项目明细与模型速率：** 当 Node Hub 或 Cloudflare Worker 同步数据达到载荷上限时，通过分页恢复机制完整保留累计项目明细与各模型实时速率。
-- **区分额度警告与厂商配色：** 在首页与使用仪表板中使用独立的低余量与已耗尽警示颜色，避免与厂商主题色混淆。
-- **加载态骨架占位与单设备筛选：** 数据尚未到达或为空时保持小组件与仪表板卡片布局稳定，本地单设备模式下隐藏设备选择器，仅在确认零用量时提示暂无历史记录。
-- **Edge Dock 固定区间用量显示：** 存在本地或同步汇总数据时，关闭历史记录仍可在 Edge Dock 查看本周、最近 7 天与最近 30 天用量。
-- **仪表板推理强度展示：** 在实时流向与会话卡片的模型名称旁展示已记录的推理强度。
-- **Windows Antigravity 探测与 macOS 登录识别：** 通过原生 TCP 表查找修复 Windows 本机账号探测超时，并在 macOS 上兼容 Antigravity IDE 安装路径的 Google 登录。
-- **Codex Work 模型归因与首页热图定位：** 缺少回合模型时回退到线程配置模型统计本机 Codex Work 用量，并在调整窗口尺寸时保持首页活动热图停留在最近几周。
-- **Tokscale 探测容错与窄窗口设置标题：** 当扫描器因兼容性检查拒绝某个已保存工具时仍继续收集其他受支持工具的用量，并确保窄窗口下设置分区标题完整可读。
+- **Mistral Vibe 3.x 用量统计：** 更新内置 Tokscale 以识别 Mistral Vibe 3.x 统一会话（含缓存输入），同时保留旧版会话兼容。
+- **New API 消费请求超时：** 将 New API 每个周期消费请求的超时上限从 3 秒放宽至 10 秒，让较慢连接也能独立加载今日、本周与本月数据。
+- **Edge Dock 第三方消费浮窗：** 当第三方 API 消费明细超出卡片高度时改以浮窗完整展示，避免在 Edge Dock 内被裁切。
+- **实时流向多工具连线染色：** 实时流向设备到工作区的连线与脉冲会按工作区边框顺序展示所有活跃工具色彩，并规范 Pi 厂商十六进制色值。
+- **Claude 本地命令与中断收口：** 本地斜杠命令及用户主动中断回合不再导致 Claude 会话持续滞留为运行中状态。
+- **GitHub Copilot 登录设备码保留：** 等待授权期间即使存在手动输入 Token 的报错，仍保持 GitHub 设备验证码可见、可选中且可复制。
+- **Edge Dock 失败厂商行展示：** 当某个限额厂商暂无账号上报数据时，在侧边栏保留厂商图标、名称与各账号失败原因，不再退化为单调的不可用提示。
 <!-- app-update-notes:zh:end -->
 
 ## 下载
 
-- **Windows 安装版** — [Token-Monitor-Setup-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-Setup-0.108.0.exe)（推荐）
-- **Windows 便携版** — [Token-Monitor-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0.exe)（免安装）
-- **Linux amd64** — [Token-Monitor-0.108.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.108.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-x86_64.AppImage)
+- **Windows 安装版** — [Token-Monitor-Setup-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-Setup-0.109.0.exe)（推荐）
+- **Windows 便携版** — [Token-Monitor-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0.exe)（免安装）
+- **Linux amd64** — [Token-Monitor-0.109.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.109.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-x86_64.AppImage)
 
 <details>
 <summary><strong>首次启动与其他说明</strong></summary>
@@ -107,7 +95,7 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.108.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.108.0-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.109.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.109.0-x86_64.AppImage` then run it.
 
 ### 其他说明
 
@@ -122,7 +110,7 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ---
 
 <details>
-<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.107.3...v0.108.0">v0.107.3...v0.108.0</a></summary>
+<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.108.0...v0.109.0">v0.108.0...v0.109.0</a></summary>
 
 <!-- github-generated-release-notes -->
 
@@ -140,40 +128,34 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:zh-TW:start -->
 ### 新增
-- **全新設計的使用儀表板：** 一覽即時用量、額度與活躍會話，支援透過即時流向與互動式 3D 檢視查看歷史用量，獨立設定視窗與額度偏好，並依用量排序顯示工作區工具圖示與佔比。
-- **Edge Dock 昨日用量與 Antigravity 額度分組：** 可新增「昨日」用量項目查看 Token 與預估費用，並可選擇側邊欄顯示的模型額度分組。
-- **會話工具小計：** 在會話清單選取工具後，上方會顯示該工具的 Token、預估費用及其佔本期總 Token 的比例。
-- **Amp 自動同步：** 啟用 Amp 追蹤並登入 Amp CLI 後，自動同步並更新執行緒用量。
-- **Antigravity 上下文用量：** 支援在支援的 T3 Code ACP 與 Antigravity CLI 會話中查看上下文視窗用量。
-- **明細 Token 簡寫顯示與 Hermes Agent 分組：** 新增預設關閉的簡寫單位開關，支援點擊明細數值暫時切換為精確計數；同時支援將受委派的 Hermes Agent 子會話歸入父會話顯示。
+- **外觀跟隨系統：** 支援在桌面視窗與介面中自動跟隨系統淺色或深色外觀，並為淺色與深色模式分別儲存獨立自訂配色。
+- **模型名稱搜尋篩選：** 在小工具與使用儀表板的模型分布中支援依名稱不分大小寫篩選，同時維持頂部週期總 Token 與總費用統計不變。
+- **Codex 設定內切換帳號：** 可直接在 Codex 額度設定中切換目前本機使用的啟用帳號，無須每次前往額度頁選單操作。
 
 ### 變更
-- **Reasonix 會話依需求載入：** 本機 Reasonix 會話記錄改為依需求讀取；其用量仍計入整體統計，但不再納入專案分布明細。
+- **中性淺色與深色主題：** 將原有 Porcelain 與 Obsidian 替換為無偏色的「淺色」與「深色」預設並合併至單行主題選擇器，新安裝預設採用玻璃深度 0 與較低透明度，同時保留既有自訂配色。
 
 ### 改進
-- **支援代理的桌面版 Hub 同步：** 連線遠端 Hub 時遵循桌面應用程式的代理設定（設定自訂 CA 憑證固定時保留直連校驗）。
-- **即時流向動畫效能：** 連線光效升級為流暢的 Canvas 波導脈衝並與卡片高亮同步，同時降低卡片重繪與離屏動畫開銷。
-- **Hermes Agent 活躍時間與耗時計算：** 依最近一次活動記錄判定會話活躍順序，並在有請求記錄時按次統計輸出耗時與預估費用。
-- **Antigravity 掃描與系統匣記憶體最佳化：** 會話資料庫未變更時加快重複掃描速度，並改為依需求點陣化系統匣提供者圖示。
-- **桌面清單分隔線與即時速度穩定性：** 柔化小工具、儀表板與 Edge Dock 的分隔線，並在超過三個活躍模型時為即時速度清單提供固定高度捲動檢視。
+- **小工具與懸浮氣泡動畫效能：** 移除小工具外層與摺疊氣泡的背景模糊濾鏡，避免每影格動畫觸發整個透明視窗的 Chromium 重繪。
+- **僅刷當日的歷史增量更新：** 例行歷史重新整理僅查詢本機當日記錄，保留啟動、跨日、六小時定期與手動完整對帳的過往結果，並整合 Tokscale Codex 日期索引最佳化。
+- **會話狀態閉合圓環：** 將會話狀態圖示升級為合成器驅動的旋轉圓環，本輪結束時平滑閉合為打勾符號，並在減少動態效果模式下靜止顯示。
 
 ### 修復
-- **同步累計專案明細與模型速度：** 當 Node Hub 或 Cloudflare Worker 同步資料達到上限時，透過分頁恢復機制完整保留累計專案明細與各模型即時速度。
-- **區分額度警告與廠商配色：** 在首頁與使用儀表板中使用獨立的低餘量與已耗盡警示顏色，避免與廠商主題色混淆。
-- **載入骨架佔位與單裝置範圍：** 資料尚未到達或為空時維持小工具與儀表板卡片版面穩定，本機單裝置模式下隱藏裝置選擇器，僅在確認零用量時提示尚無歷史記錄。
-- **Edge Dock 固定區間用量顯示：** 有相符的本機或同步彙總資料時，關閉歷史記錄仍可在 Edge Dock 查看本星期、最近 7 日與最近 30 日用量。
-- **儀表板推理強度顯示：** 在即時流向與會話卡片的模型名稱旁顯示已記錄的推理強度。
-- **Windows Antigravity 偵測與 macOS 登入辨識：** 透過原生 TCP 表查詢修復 Windows 本機帳號偵測逾時，並在 macOS 上相容 Antigravity IDE 安裝名稱的 Google 登入。
-- **Codex Work 模型歸因與主頁熱圖定位：** 缺少回合模型時回退至執行緒設定模型統計本機 Codex Work 用量，並在調整視窗大小時維持主頁活動熱圖停留在最近幾週。
-- **Tokscale 偵測容錯與窄視窗設定標題：** 當掃描器因相容性檢查拒絕某個已儲存工具時仍繼續收集其他支援工具的用量，並確保窄視窗下設定區段標題清楚可讀。
+- **Mistral Vibe 3.x 用量統計：** 更新內建 Tokscale 以讀取 Mistral Vibe 3.x 統一會話（含快取輸入），同時保留舊版會話相容。
+- **New API 消費請求逾時：** 將 New API 每個週期消費請求的逾時上限從 3 秒放寬至 10 秒，讓較慢連線也能獨立載入今日、本週與本月資料。
+- **Edge Dock 第三方消費浮窗：** 當第三方 API 消費明細超出卡片高度時改以浮窗完整顯示，避免在 Edge Dock 內被裁切。
+- **即時流向多工具連線染色：** 即時流向裝置到工作區的連線與脈衝會依工作區邊框順序顯示所有活躍工具色彩，並規範 Pi 廠商十六進位色值。
+- **Claude 本機命令與中斷收斂：** 本機斜線命令及使用者主動中斷回合不再導致 Claude 會話持續停留在執行中狀態。
+- **GitHub Copilot 登入裝置碼保留：** 等待授權期間即使出現手動輸入 Token 的錯誤，仍保持 GitHub 裝置驗證碼可見、可選取且可複製。
+- **Edge Dock 失敗廠商列顯示：** 當某個限額廠商尚無帳號回報資料時，在側邊欄保留廠商圖示、名稱與各帳號失敗原因，不再退化為單純的不可用提示。
 <!-- app-update-notes:zh-TW:end -->
 
 ## 下載
 
-- **Windows 安裝版** — [Token-Monitor-Setup-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-Setup-0.108.0.exe)（推薦）
-- **Windows 便攜版** — [Token-Monitor-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0.exe)（免安裝）
-- **Linux amd64** — [Token-Monitor-0.108.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.108.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-x86_64.AppImage)
+- **Windows 安裝版** — [Token-Monitor-Setup-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-Setup-0.109.0.exe)（推薦）
+- **Windows 便攜版** — [Token-Monitor-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0.exe)（免安裝）
+- **Linux amd64** — [Token-Monitor-0.109.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.109.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-x86_64.AppImage)
 
 </details>
 
@@ -186,40 +168,34 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:ko:start -->
 ### 추가
-- **새롭게 디자인한 사용 대시보드:** 실시간 사용량, 한도, 활성 세션을 한눈에 확인하고 실시간 흐름과 인터랙티브 3D 기록 보기를 제공하며, 독립된 창·한도 설정과 사용량 순 워크스페이스 도구 아이콘·비중 표시를 지원합니다.
-- **Edge Dock 어제 사용량 및 Antigravity 한도 그룹:** 어제 토큰과 예상 비용 항목을 추가하고 가장자리 도크에 표시할 Antigravity 모델 한도 그룹을 선택할 수 있습니다.
-- **세션 도구별 소계:** 세션 목록에서 도구를 선택하면 상단에 해당 도구의 토큰, 예상 비용, 기간 전체 토큰 대비 비중을 표시합니다.
-- **Amp 자동 동기화:** Amp 추적을 켜고 Amp CLI에 로그인하면 스레드 사용량이 자동으로 갱신됩니다.
-- **Antigravity 컨텍스트 사용량:** 지원되는 T3 Code ACP 및 Antigravity CLI 세션의 컨텍스트 창 사용량을 표시합니다.
-- **상세 토큰 축약 표시 및 Hermes Agent 그룹화:** 세부 내역과 세션 상세에서 토큰 수를 축약해 보여 주고 클릭 시 정확한 값으로 임시 전환하는 설정을 추가했으며, 위임된 Hermes Agent 하위 세션을 상위 세션 아래에 묶어 표시합니다.
+- **시스템 색상 자동 추적:** 데스크톱 창과 화면이 시스템 라이트·다크 모드를 자동으로 따르며, 라이트·다크 모드별 사용자 지정 색상을 별도로 저장합니다.
+- **모델 이름 검색 필터:** 위젯과 대시보드의 모델 내역에서 대소문자 구분 없이 이름별 검색 필터를 지원하며 선택한 기간의 총 토큰과 비용 합계는 그대로 유지합니다.
+- **Codex 설정 내 계정 전환:** 한도 페이지를 열지 않고도 Codex 한도 설정에서 이 기기가 사용하는 활성 로컬 계정을 바로 전환할 수 있습니다.
 
 ### 변경
-- **Reasonix 세션 온디맨드 로드:** 로컬 Reasonix 세션 기록을 필요할 때만 불러옵니다. 사용량은 전체 합계에 유지되지만 프로젝트 내역 집계에서는 제외됩니다.
+- **중립 라이트·다크 테마:** Porcelain과 Obsidian을 색조가 없는 라이트·다크 테마로 교체해 한 줄 테마 선택기에 통합했으며, 새 설치는 유리 깊이 0과 낮은 불투명도를 기본값으로 사용하고 기존 저장 색상은 유지합니다.
 
 ### 개선
-- **프록시를 지원하는 데스크톱 Hub 동기화:** 원격 Hub 요청 시 데스크톱 앱의 프록시 설정을 적용하며 사용자 지정 CA 피닝이 필요한 경우에는 기존 검증을 유지합니다.
-- **실시간 흐름 애니메이션 최적화:** 카드 강조와 동기화되는 부드러운 Canvas 웨이브가이드 펄스를 적용해 카드 다시 그리기와 화면 밖 애니메이션 부하를 줄였습니다.
-- **Hermes Agent 활동 시각 및 요청별 소요 시간:** 최신 기록 활동을 기준으로 세션 최신 순서를 판별하고 요청 로그가 있으면 요청별 소요 시간과 예상 비용을 계산합니다.
-- **Antigravity 스캔 속도 및 트레이 메모리 개선:** 대화 DB가 변경되지 않았을 때 반복 스캔 속도를 높이고 트레이 제공자 아이콘을 필요 시점에만 래스터화합니다.
-- **데스크톱 목록 구분선 및 실시간 속도 안정화:** 위젯, 대시보드, Edge Dock의 구분선을 옅게 다듬고 활성 모델이 4개 이상일 때도 실시간 속도 목록의 높이를 유지한 채 스크롤할 수 있습니다.
+- **위젯 셸 및 버블 애니메이션 성능:** 위젯 셸과 접힌 버블의 배경 흐림 효과를 제거해 애니메이션 프레임마다 Chromium 전체 창을 다시 그리는 부하를 줄였습니다.
+- **오늘 기록 중심 증분 새로고침:** 일반 기록 새로고침은 로컬 오늘 데이터만 조회해 시작·일 변경·6시간 주기·수동 전체 대조에서 확보한 과거 일자를 보존하며, Tokscale Codex 날짜 인덱스 최적화를 포함합니다.
+- **세션 완료 닫힘 링:** 기존 회전 스피너를 합성기 기반 열린 링으로 교체해 턴 종료 시 체크 표시로 닫히며 동작 줄이기 설정에서는 정지 상태로 표시합니다.
 
 ### 수정
-- **동기화된 전체 기간 프로젝트 및 모델 속도 보존:** Node Hub와 Cloudflare Worker 업로드가 크기 제한에 도달하더라도 페이지 복구를 통해 전체 프로젝트 내역과 모델별 실시간 속도를 유지합니다.
-- **한도 경고 색상 분리:** 홈과 사용 대시보드에서 부족 경고와 소진 경고 색상을 제공업체 브랜드 색상과 구분해 표시합니다.
-- **로딩 레이아웃 스켈레톤 및 단일 기기 범위:** 데이터가 로드 중이거나 비어 있을 때 위젯과 대시보드 카드 레이아웃을 유지하고, 단일 기기 로컬 모드에서는 기기 선택기를 숨기며, 0 사용량이 확인된 경우에만 기록 없음을 표시합니다.
-- **Edge Dock 고정 기간 합계 표시:** 기록이 꺼져 있어도 일치하는 로컬 또는 동기화 집계가 있으면 이번 주, 최근 7일, 최근 30일 사용량을 표시합니다.
-- **대시보드 추론 강도 표시:** 실시간 흐름과 세션의 모델 이름 옆에 기록된 추론 강도를 표시합니다.
-- **Windows Antigravity 탐색 및 macOS 로그인 인식:** 네이티브 TCP 테이블 조회로 Windows 로컬 계정 탐색 시간 초과를 해결하고 macOS에서 Antigravity IDE 설치 경로의 Google 로그인을 지원합니다.
-- **Codex Work 모델 귀속 및 홈 히트맵 유지:** 턴 모델 정보가 없을 때 스레드 설정 모델로 로컬 Codex Work 사용량을 귀속하고 창 크기를 조절해도 홈 활동 히트맵이 최근 주를 유지하도록 수정했습니다.
-- **Tokscale 탐지 오류 복구 및 좁은 설정 창:** 스캐너가 호환성 검사로 저장된 도구를 거부하더라도 지원되는 다른 도구 수집을 계속하며 좁은 창 폭에서도 설정 섹션 제목이 잘리지 않습니다.
+- **Mistral Vibe 3.x 사용량 추적:** 내장 Tokscale을 업데이트해 캐시 입력을 포함한 Mistral Vibe 3.x 통합 세션 사용량을 읽고 기존 세션 호환성도 유지합니다.
+- **New API 지출 요청 시간 제한 완화:** New API 기간별 지출 요청 제한 시간을 3초에서 10초로 늘려 느린 연결에서도 오늘·이번 주·이번 달을 독립적으로 표시합니다.
+- **Edge Dock 서드파티 지출 팝업:** 서드파티 API 지출 상세가 Edge Dock 카드 높이를 넘으면 팝업으로 전체 내용을 표시해 잘림을 방지합니다.
+- **실시간 흐름 다중 도구 링크 색상:** 실시간 흐름의 기기-워크스페이스 링크와 펄스에 작업공간 테두리 순서대로 모든 활성 도구 색상을 반영하고 Pi 브랜드 hex 색상을 정규화했습니다.
+- **Claude 로컬 명령 및 중단 상태 정리:** 로컬 슬래시 명령이나 사용자 중단으로 끝난 턴이 Claude 세션을 실행 중 상태로 남기지 않도록 수정했습니다.
+- **GitHub Copilot 로그인 기기 코드 유지:** 수동 토큰 입력 오류가 있어도 인증 대기 중 GitHub 기기 코드를 계속 보고 선택·복사할 수 있게 유지합니다.
+- **Edge Dock 실패 제공업체 행 표시:** 보고 계정이 없는 한도 제공업체도 사이드 레일에 아이콘, 이름, 계정 실패 상태를 그대로 표시하고 알리바바 실패 행 상태를 유지합니다.
 <!-- app-update-notes:ko:end -->
 
 ## 다운로드
 
-- **Windows 설치 버전** — [Token-Monitor-Setup-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-Setup-0.108.0.exe) (권장)
-- **Windows 포터블 버전** — [Token-Monitor-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0.exe) (설치 필요 없음)
-- **Linux amd64** — [Token-Monitor-0.108.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.108.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-x86_64.AppImage)
+- **Windows 설치 버전** — [Token-Monitor-Setup-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-Setup-0.109.0.exe) (권장)
+- **Windows 포터블 버전** — [Token-Monitor-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0.exe) (설치 필요 없음)
+- **Linux amd64** — [Token-Monitor-0.109.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.109.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-x86_64.AppImage)
 
 </details>
 
@@ -232,40 +208,34 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:ja:start -->
 ### 追加
-- **使用状況ダッシュボードを刷新：** ライブ使用量、クォータ、アクティブセッションをまとめて確認でき、ライブフローや対話型 3D 履歴、独立したウィンドウ・クォータ設定、使用量順のワークスペースツールアイコンと割合表示に対応しました。
-- **Edge Dock の昨日使用量と Antigravity クォータグループ：** トークンと推定コストの「昨日」項目を追加し、表示する Antigravity モデルグループを選択できるようにしました。
-- **セッションのツール別小計：** セッション一覧でツールを選択すると、そのツールのトークン数、推定コスト、期間全体のトークン数に占める割合を一覧上部に表示します。
-- **Amp の自動同期：** Amp トラッキングを有効にして Amp CLI にログインしている場合、スレッド使用量を自動で更新します。
-- **Antigravity のコンテキスト使用量：** 対応する T3 Code ACP および Antigravity CLI セッションのコンテキストウィンドウ使用量を表示します。
-- **詳細トークンの短縮表示と Hermes Agent グループ化：** 内訳とセッション詳細のトークン数を短縮表示しクリックで一時的に正確な値へ切り替えられる設定（初期値オフ）を追加し、委任された Hermes Agent サブセッションを親セッション配下にまとめました。
+- **システム外観への追従：** デスクトップの各ウィンドウでシステムのライト／ダーク外観へ自動追従し、ライト・ダークそれぞれのカスタム配色を個別に保存できるようにしました。
+- **モデル名検索フィルター：** ウィジェットとダッシュボードのモデル内訳で、選択期間の合計トークンと推定コストを保ったまま大文字・小文字を区別せずモデル名で絞り込めます。
+- **Codex 設定でのアカウント切り替え：** 制限ページを開かなくても、Codex 制限設定画面からこの端末で使うローカルアカウントを直接切り替えられるようにしました。
 
 ### 変更
-- **Reasonix セッションのオンデマンド読み込み：** ローカルの Reasonix セッション記録をオンデマンド読み込みに変更しました。全体集計には引き続き含まれますが、プロジェクト内訳からは除外されます。
+- **無彩色のライト・ダークテーマ：** Porcelain と Obsidian を色味のないライト／ダークプリセットへ置き換えて 1 行のテーマ選択に統合し、新規インストール時のガラス深度 0 と低い不透明度を既定にしつつ保存済み配色は保持します。
 
 ### 改善
-- **プロキシ対応のデスクトップ Hub 同期：** カスタム CA ピニングが不要なリモート Hub 接続でデスクトップアプリのプロキシ設定に従うようにしました。
-- **ライブフローのアニメーション最適化：** カードのハイライトと同期する滑らかな Canvas 導波パルスへ移行し、カードの再描画と画面外アニメーション負荷を削減しました。
-- **Hermes Agent のアクティビティと所要時間計算：** 最後に記録されたアクティビティでセッションの最新性を判定し、リクエストログがある場合はリクエストごとの所要時間と推定コストを算出します。
-- **Antigravity スキャンとトレイアイコンの省メモリ化：** 会話 DB に変更がない場合の再スキャンを高速化し、トレイアイコンのラスタライズをオンデマンド化しました。
-- **デスクトップ一覧の区切り線とライブ速度の安定化：** ウィジェット、ダッシュボード、Edge Dock の区切り線を柔らかくし、アクティブモデルが 4 つ以上ある場合もライブ速度一覧の高さを固定してスクロール表示できるようにしました。
+- **ウィジェット枠と縮小バブルの描画負荷軽減：** ウィジェット外枠と折りたたみバブルの背景ぼかしフィルターを外し、アニメーション時の Chromium ウィンドウ全体の再描画負荷を下げました。
+- **履歴の当日差分更新：** 通常更新では当日のローカル使用量のみを取得し、起動時・日付変更・6 時間ごと・手動の全量照合結果を維持するとともに、Tokscale の Codex 日付インデックス最適化を取り込みました。
+- **セッション完了クローズリング：** 従来のスピナーをコンポジター駆動のオープンリングへ刷新し、ターン終了時にチェックマークへ閉じるアニメーションと視覚効果軽減時の静止表示に対応しました。
 
 ### 修正
-- **同期済み全期間プロジェクトとモデル別速度の保持：** Node Hub や Cloudflare Worker への同期がサイズ上限に達しても、ページ分割リカバリーにより全期間プロジェクト内訳とモデル別のライブ速度を維持します。
-- **クォータ警告色の分離：** ホームと使用状況ダッシュボードで、残量低下と使い切りの警告色をプロバイダーのブランド色から分離しました。
-- **読み込み中スケルトンと単一デバイス表示：** 読み込み中や空状態でもウィジェットとダッシュボードのレイアウトを崩さず、単一デバイスのローカルモードではデバイス選択を隠し、使用量ゼロが確認された場合のみ履歴なしを表示します。
-- **Edge Dock の固定期間集計：** 履歴がオフでも、一致するローカルまたは同期済みの集計があれば Edge Dock に今週・過去 7 日・過去 30 日の使用量を表示します。
-- **ダッシュボードの推論強度表示：** ライブフローとセッションで、モデル名の横に記録された推論強度を表示します。
-- **Windows の Antigravity 検出と macOS サインイン対応：** ネイティブ TCP テーブル参照により Windows のローカルアカウント検出タイムアウトを修正し、macOS で Antigravity IDE 名のインストールでも Google サインインを認識するようにしました。
-- **Codex Work モデル帰属とホームのヒートマップ：** ターンモデル情報が欠落しているローカル Codex Work 使用量をスレッド設定モデルへフォールバック帰属し、ウィンドウリサイズ時もホームのヒートマップが直近の週に留まるよう修正しました。
-- **Tokscale 検出エラー耐性と狭い設定画面：** 保存済みツールが互換性チェックで拒否されても対応ツールの収集を継続し、狭い設定ウィンドウでもセクション見出しが読み切れるようにしました。
+- **Mistral Vibe 3.x トラッキング復旧：** 同梱 Tokscale を更新し、従来セッション互換を保ったままキャッシュ入力を含む Mistral Vibe 3.x 統合セッションの使用量を取得できるようにしました。
+- **New API 利用額リクエストのタイムアウト延長：** New API の利用額取得タイムアウトを 3 秒から 10 秒へ延長し、低速回線でも今日・今週・今月を個別に表示できるようにしました。
+- **Edge Dock のサードパーティ利用額ポップアップ：** サードパーティ API の利用額詳細がカード内に収まらない場合でもポップアップで全文を表示し、Edge Dock での見切れを解消しました。
+- **ライブフローの複数ツール配線色：** ライブフローの端末〜ワークスペース配線とパルスをワークスペース枠線と同じ順序で全アクティブツール色に合わせ、Pi のブランド色 6 桁 hex 表記を統一しました。
+- **Claude のローカルコマンドと中断判定：** ローカルのスラッシュコマンドやユーザーによる中断後に Claude セッションが実行中のまま残る不具合を修正しました。
+- **GitHub Copilot 認証デバイスコード保持：** 手動トークンエラーが出た場合でも認証待機中の GitHub デバイスコードを継続して表示・選択・コピーできるようにしました。
+- **Edge Dock の取得失敗プロバイダー行表示：** 報告中アカウントがないクォータプロバイダーでもアイコン・名称・アカウントごとの失敗理由をサイドレールに表示し、Alibaba の失敗状態表示を維持しました。
 <!-- app-update-notes:ja:end -->
 
 ## ダウンロード
 
-- **Windows インストーラー** — [Token-Monitor-Setup-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-Setup-0.108.0.exe)（推奨）
-- **Windows ポータブル版** — [Token-Monitor-0.108.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0.exe)（インストール不要）
-- **Linux amd64** — [Token-Monitor-0.108.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.108.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.108.0/Token-Monitor-0.108.0-x86_64.AppImage)
+- **Windows インストーラー** — [Token-Monitor-Setup-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-Setup-0.109.0.exe)（推奨）
+- **Windows ポータブル版** — [Token-Monitor-0.109.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0.exe)（インストール不要）
+- **Linux amd64** — [Token-Monitor-0.109.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.109.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.109.0/Token-Monitor-0.109.0-x86_64.AppImage)
 
 </details>
 
