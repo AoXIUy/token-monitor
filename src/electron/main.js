@@ -703,8 +703,8 @@ function defaultSettings() {
     // there leaves text over a bare desktop.
     glassOpacity: process.platform === 'linux' ? 68 : 35,
     glassBlur: 0,
-    macGlassTint: 0,
-    macClearGlassTint: 35,
+    macGlassTint: normalizeLiquidGlassTint(undefined, 'liquid-glass'),
+    macClearGlassTint: normalizeLiquidGlassTint(undefined, 'liquid-glass-clear'),
     backgroundImageOpacity: 28,
     systemGlass: true,
     windowsBackdrop: 'acrylic',
@@ -1048,6 +1048,7 @@ function electronUsageConfig(errorPrefix, { synced = false } = {}) {
     dailySessionSyncEnabled: synced && settings?.hubMode !== 'icloud',
     agentVersion: appVersion(),
     agentRuntime: 'electron-widget',
+    deferAntigravityStartupSync: true,
     commandTimeoutMs: 120 * 1000,
     defaultDeviceId: defaultDeviceId(),
     intervalMs: collectorIntervalMs(),
@@ -1426,6 +1427,9 @@ function workbuddyAccountService() {
       saveSettings: () => saveSettings({ throwOnError: true }),
       credentialStore: ensureCredentialStore(),
       fetch: electronLimitsFetch(),
+      // WorkBuddy China rejects Chromium requests to its authentication endpoints.
+      // The Node transport still follows the app, environment and system proxy routes.
+      chinaAuthFetch: (url, init) => ensureMimoExchangeFetch()(url, init),
       openExternal: (url) => shell.openExternal(url),
       onChanged: (account, reason, options = {}) => {
         pushSettingsToRenderer();
@@ -2606,6 +2610,11 @@ const usageTransform = createUsageTransform({
 // in-process collector and `usageTransform` above runs on this thread.
 let latestUsageHost = null;
 function createElectronUsageRuntime(options) {
+  // A whole-device runtime restart comes here after stopping the old host.
+  // Drain its writes before the new collector reads the restart anchor.
+  const startBarrier = options.startBarrier ?? latestUsageHost?.whenIdle().catch((error) => {
+    console.log(`[usage] previous collector cleanup failed: ${error.message}`);
+  });
   // A transformed delivery confirms the worker has taken over projection.
   // The cold anchor's main-thread archive is then redundant. In-process
   // deliveries have no such marker and keep/reload their own archive instead.
@@ -2619,6 +2628,7 @@ function createElectronUsageRuntime(options) {
   };
   latestUsageHost = createUsageHost({
     ...options,
+    ...(startBarrier ? { startBarrier } : {}),
     onUpdate: releaseOnWorkerDelivery(options.onUpdate),
     ...(options.onPreview ? { onPreview: releaseOnWorkerDelivery(options.onPreview) } : {})
   }, {
@@ -3919,11 +3929,11 @@ async function requestSyncContent(context, pathname, method, body) {
         ? hub.setSyncSettings(match[1], body) : hub.getSyncSettings(match[1])) } };
       const titleMatch = pathname.match(/^\/api\/sync\/titles\/([^/]+)$/);
       if (titleMatch && method === 'PUT') return { status: 200,
-        body: { ok: true, ...hub.setSyncTitlePolicy(decodeURIComponent(titleMatch[1]), body.enabled) } };
+        body: { ok: true, ...hub.setSyncTitlePolicy(decodeURIComponent(titleMatch[1]), body.enabled, body.owner, body.claim) } };
       return { status: 404, body: null };
     } catch (error) {
-      return { status: error.code === 'stale_write' ? 409 : error.code === 'forbidden' ? 403 : 400,
-        body: error.current || null };
+      if (error.code === 'forbidden' || error.code === 'title_owner_changed') return { status: 403, body: { error: error.code } };
+      return { status: error.code === 'stale_write' ? 409 : 400, body: error.current || null };
     }
   }
   const transportFetch = typeof hubClientFetchFor === 'function'
@@ -5383,14 +5393,14 @@ function sendPush(payload, options = {}) {
     payload.data.stats = injectLocalDeviceStatus(payload.data.stats);
     latestStats = payload.data.stats;
     latestStatsSource = { generation: hubModeGeneration, identity: currentHubStatsIdentity() };
-    // Client local batches overlay usage on the cached Hub snapshot; they do
-    // not supersede an in-flight read of fresh remote stats.
-    if (!(settings?.hubMode === 'client' && payload.data.reason === 'local')) {
+    // Reusing a Hub snapshot cannot supersede a pending fresh read.
+    const localOverlay = settings?.hubMode === 'client' && payload.data.reason === 'local';
+    if (!options.cachedHubStats && !localOverlay) {
       statsPushRevision += 1;
       statsPushSource = latestStatsSource;
     }
     edgeDockManualStats = null;
-    getSyncContentRuntime().notifyStats(latestStats);
+    getSyncContentRuntime().notifyStats(latestStats, { cached: options.cachedHubStats, localOverlay });
     getAccountPresentationSync().notifyStats(latestStats);
     const visibleStats = electronPresentationStats(latestStats);
     getLimitsHistoryStore().record(currentHubStatsIdentity(), visibleStats.limits);
@@ -7024,8 +7034,7 @@ async function refreshFromTray() {
     refreshContextMenu: refreshTrayContextMenu,
     action: async () => {
       try {
-        void pluginRuntime?.refreshLimits().catch(error => console.log(`[plugins] Limits refresh failed: ${error.message}`));
-        const stats = await fetchStats({ force: true, forceUsage: true });
+        const stats = await refreshManualStats();
         // Collector ticks normally publish their own final snapshot. Only bridge the
         // result when fetchStats returned a different object (for example, a remote hub
         // fetch while an external headless agent owns collection).
@@ -7642,6 +7651,31 @@ async function writeExportTo(dir, periods, options = {}) {
 
 let manualStatsRefreshInFlight = null;
 
+let fullUsageScanInFlight = null;
+let fullUsageScanRevision = 0;
+
+function scanFullUsage() {
+  const runtime = deviceRuntimeHandle;
+  if (!ownsUsageRuntime()) return Promise.resolve('unavailable');
+  if (fullUsageScanInFlight?.runtime === runtime) return fullUsageScanInFlight.promise;
+  const reconcileHistory = settings?.historyEnabled !== false;
+  const request = { runtime, promise: null };
+  fullUsageScanRevision += 1;
+  request.promise = runManualDeviceRefresh(runtime, {
+    forceHistory: true,
+    forceSelfSync: true,
+    reportHistoryOutcome: true,
+    onLimitsError: (error) => console.log(`[limits-runtime] manual refresh failed: ${error.message}`)
+  }).then((outcome) => {
+    if (!outcome?.ok) return 'failed';
+    return reconcileHistory && outcome.historyFailed ? 'historyFailed' : 'done';
+  }).finally(() => {
+    if (fullUsageScanInFlight === request) fullUsageScanInFlight = null;
+  });
+  fullUsageScanInFlight = request;
+  return request.promise;
+}
+
 function refreshManualStats() {
   const runtime = deviceRuntimeHandle;
   const generation = hubModeGeneration;
@@ -7651,8 +7685,8 @@ function refreshManualStats() {
   void pluginRuntime?.refreshLimits().catch(error => console.log(`[plugins] Limits refresh failed: ${error.message}`));
   const revision = statsPushRevision;
   const request = { runtime, generation, promise: null };
-  request.promise = fetchStats({ force: true, forceHistory: true, forceSelfSync: true }).then((stats) => {
-    // Both buttons update the dock once. A push received while this read was
+  request.promise = fetchStats({ force: true, todayOnly: true }).then((stats) => {
+    // A manual refresh updates the dock once. A push received while this read was
     // pending has already taken over, so a late read must not replace it.
     if (runtime === deviceRuntimeHandle && generation === hubModeGeneration && revision === statsPushRevision) {
       edgeDockManualStats = { stats, generation, runtime };
@@ -7672,18 +7706,27 @@ async function fetchStats(options = {}) {
   const force = Boolean(options?.force);
   // Generic `{ force: true }` calls from settings and account forms only need
   // fresh limits. A full usage tick reads every tracked source and can take
-  // seconds, so only an explicit usage request may start it. The refresh button
-  // keeps its full usage/History rescan and self-sync so imported or corrected
-  // older usage updates Month/All Time as well as the History graph.
+  // seconds, so only an explicit usage request may start it.
   if (force && ownsUsageRuntime()) {
     const forceHistory = options?.forceHistory === true || options?.forceUsage === true;
     const forceSelfSync = options?.forceSelfSync === true;
-    await runManualDeviceRefresh(deviceRuntimeHandle, {
-      refreshUsage: forceHistory || forceSelfSync,
+    const todayOnly = options?.todayOnly === true;
+    const runtime = deviceRuntimeHandle;
+    const scanRevision = fullUsageScanRevision;
+    const fullScanInProgress = fullUsageScanInFlight?.runtime === runtime;
+    const manualOptions = {
+      refreshUsage: todayOnly || forceHistory || forceSelfSync,
+      todayOnly,
       forceHistory,
       forceSelfSync,
       onLimitsError: (error) => console.log(`[limits-runtime] manual refresh failed: ${error.message}`)
-    });
+    };
+    const collected = await runManualDeviceRefresh(runtime, manualOptions);
+    // The collector may have coalesced this Today refresh with the full scan.
+    if (collected === false && todayOnly && (fullScanInProgress || scanRevision !== fullUsageScanRevision)
+      && runtime === deviceRuntimeHandle && ownsUsageRuntime()) {
+      await runManualDeviceRefresh(runtime, manualOptions);
+    }
   }
   if (mode === 'local') {
     if (localStats) return localStats;
@@ -7709,6 +7752,7 @@ async function fetchStats(options = {}) {
   if (options?.streamCache === true && streamConnected) {
     const cached = currentHubStatsCache();
     if (cached && Date.now() - Date.parse(latestHubStatsReceivedAt) < HUB_STREAM_CACHE_FRESH_MS) {
+      options.onStreamCacheHit?.();
       return injectLocalDeviceStatus(composeLocalSyncSummary(cached, lastCollectedDevice));
     }
   }
@@ -10073,6 +10117,10 @@ app.whenReady().then(() => {
     updateTrayDisplay();
     return true;
   });
+  ipcMain.handle('usage:fullScan', (event) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return 'unavailable';
+    return scanFullUsage();
+  });
   ipcMain.handle('stats:get', async (event, options) => {
     if (options?.deltaResync === true) {
       if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return null;
@@ -10083,7 +10131,10 @@ app.whenReady().then(() => {
     }
 
     const revision = statsPushRevision;
-    const fetched = await (options?.force === true && options?.feedback === true ? refreshManualStats() : fetchStats(options));
+    let cachedHubStats = false;
+    const fetched = await (options?.force === true && options?.feedback === true && options.forceHistory !== true
+      ? refreshManualStats()
+      : fetchStats({ ...options, onStreamCacheHit: () => { cachedHubStats = true; } }));
     // A push from the same source/generation supersedes its pending read. A
     // retried read after a Hub switch must adopt the new source instead.
     // Compare the source of the revision, not the latest local composition:
@@ -10091,7 +10142,7 @@ app.whenReady().then(() => {
     const sameSource = statsPushSource?.generation === hubModeGeneration
       && statsPushSource.identity === currentHubStatsIdentity();
     const current = sameSource && statsPushRevision !== revision && latestStats ? latestStats : fetched;
-    if (current !== latestStats) sendPush({ event: 'stats', data: { stats: current, reason: 'read' } }, { skipExport: true });
+    if (current !== latestStats) sendPush({ event: 'stats', data: { stats: current, reason: 'read' } }, { skipExport: true, cachedHubStats });
     const stats = latestStats || current;
     // The stream normally carries the stamp, but it is precisely when the stream
     // is down that this read is the only thing still arriving from the hub.
@@ -10861,7 +10912,10 @@ app.whenReady().then(() => {
   ipcMain.handle('session:getDetail', (_event, args) => {
     const { client, sessionId, period, sessionCost, reasonixSessionRef, snapshotSource } = args || {};
     if (snapshotSource != null && snapshotSource !== hubModeGeneration) return null;
-    return readSessionDetailForPlatform({ client, sessionId, period, sessionCost, reasonixSessionRef }, {
+    return readSessionDetailForPlatform({
+      client, sessionId, period, sessionCost, reasonixSessionRef,
+      customScanPaths: client === 'codex' ? { codex: settings?.customScanPaths?.codex } : undefined
+    }, {
       lookupModelPricing, getPricingRevision: () => pricingFingerprint({ pricingPath: customPricingPath() })
     });
   });

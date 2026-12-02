@@ -421,7 +421,7 @@ export class HubDO {
       const policies = await storage.list({ prefix: TITLE_POLICY_PREFIX });
       for (const [key, policy] of policies) {
         if (key.startsWith(TITLE_POLICY_PREFIX) && !enabled && policy?.enabled === true) {
-          await storage.put(key, syncContent.nextTitlePolicy(policy, false));
+          await storage.put(key, syncContent.suspendTitlePolicy(policy));
         }
       }
       const rangeIndexes = policies.size ? await storage.list({ prefix: 'fixedRanges:' }) : [];
@@ -477,7 +477,7 @@ export class HubDO {
     });
   }
 
-  async setSyncTitlePolicy(rawDeviceId, enabled) {
+  async setSyncTitlePolicy(rawDeviceId, enabled, owner, claim) {
     const deviceId = validateDeviceId(rawDeviceId);
     let changed = false;
     const policy = await this.mutate(() => this.withStorageTransaction(async (storage) => {
@@ -494,11 +494,11 @@ export class HubDO {
           throw Object.assign(new Error('device_limit_reached'), { status: 429, code: 'device_limit_reached' });
         }
       }
-      const next = syncContent.nextTitlePolicy(previous, enabled);
-      if (enabled && syncContent.normalizeTitlePolicy(previous).enabled) return next;
+      const { current: next, changed: policyChanged } = syncContent.updateTitlePolicy(previous, enabled, owner, claim);
+      if (!policyChanged) return next;
       this.uploadBaselines.forget(deviceId);
       await storage.put(key, next);
-      if (!enabled) {
+      if (!enabled || (claim && previous?.owner !== owner)) {
         const record = await storage.get(`dev:${deviceId}`);
         if (record) await storage.put(`dev:${deviceId}`, stripSessionTextFromDeviceRecord(record));
         const rangeKey = `fixedRanges:${deviceId}`;
@@ -814,17 +814,16 @@ export class HubDO {
           this.broadcast('sync-settings').catch(() => {});
           return jsonResponse(200, { ok: true, ...next });
         }
-        if (!payload || typeof payload !== 'object' || Array.isArray(payload)
-          || Object.keys(payload).some((key) => key !== 'enabled') || typeof payload.enabled !== 'boolean') {
-          return jsonResponse(400, { error: 'bad_request', message: 'enabled must be a boolean' });
-        }
-        const policy = await this.setSyncTitlePolicy(safeDecodeUriComponent(titlesMatch[1]), payload.enabled);
+        const { enabled, owner, claim } = syncContent.parseTitlePolicyRequest(payload);
+        const policy = await this.setSyncTitlePolicy(safeDecodeUriComponent(titlesMatch[1]), enabled, owner, claim);
         return jsonResponse(200, { ok: true, ...policy });
       } catch (error) {
         if (error.status === 413) return jsonResponse(413, { error: 'payload_too_large', message: error.message });
         if (error.status === 429) return jsonResponse(429, { error: error.code || 'too_many_requests', message: error.message });
         if (error.code === 'stale_write') return jsonResponse(409, { error: 'stale_write', ...error.current });
-        if (error.code === 'forbidden') return jsonResponse(403, { error: 'forbidden', message: error.message });
+        if (error.code === 'forbidden' || error.code === 'title_owner_changed') {
+          return jsonResponse(403, { error: error.code, message: error.message });
+        }
         return jsonResponse(error.status || 400, { error: error.code || 'bad_request', message: error.message });
       }
     }

@@ -22,7 +22,7 @@ const {
 } = require('../shared/usage');
 const {
   SHARED_SYNC_KINDS, emptySharedSyncDocument, nextSharedSyncDocument,
-  syncContentCapability, syncSessionTitlesEnabled, normalizeTitlePolicy, nextTitlePolicy, acceptsSessionTitles
+  syncContentCapability, syncSessionTitlesEnabled, normalizeTitlePolicy, nextTitlePolicy, suspendTitlePolicy, acceptsSessionTitles, parseTitlePolicyRequest, updateTitlePolicy
 } = require('../shared/syncContent');
 const { DEFAULT_STALE_AFTER_MS } = require('../shared/syncUploadInterval');
 const { deviceHistoryRevision, historyPreview, historyRevision } = require('../shared/history');
@@ -1975,7 +1975,7 @@ function createHub({
   // Keep disabled policies as tombstones so re-enabling cannot reuse old tokens.
   const beforeCleanup = JSON.stringify([store.devices, store.syncTitlePolicies, store.fixedRanges]);
   for (const [id, policy] of Object.entries(store.syncTitlePolicies)) {
-    if (!serverTitlesEnabled && policy?.enabled === true) store.syncTitlePolicies[id] = nextTitlePolicy(policy, false);
+    if (!serverTitlesEnabled && policy?.enabled === true) store.syncTitlePolicies[id] = suspendTitlePolicy(policy);
   }
   for (const [id, record] of Object.entries(store.devices)) {
     store.devices[id] = stripSessionTextFromDeviceRecord(record, {
@@ -2265,7 +2265,7 @@ function createHub({
     return next;
   }
 
-  function setSyncTitlePolicy(rawDeviceId, enabled) {
+  function setSyncTitlePolicy(rawDeviceId, enabled, owner, claim) {
     const deviceId = validateDeviceId(rawDeviceId);
     if (enabled === true && !serverTitlesEnabled) {
       const error = new Error('session title sync is disabled on the server');
@@ -2283,15 +2283,16 @@ function createHub({
       throw error;
     }
     const previous = store.syncTitlePolicies[deviceId];
-    const next = nextTitlePolicy(previous, enabled);
-    if (enabled && normalizeTitlePolicy(previous).enabled) return next;
+    const { current: next, changed: policyChanged } = updateTitlePolicy(previous, enabled, owner, claim);
+    if (!policyChanged) return next;
     uploadBaselines.forget(deviceId);
     const previousDevice = store.devices[deviceId];
     const previousRanges = store.fixedRanges[deviceId];
     const previousSavedAt = store.savedAt;
     store.syncTitlePolicies[deviceId] = next;
-    if (!enabled && previousDevice) store.devices[deviceId] = stripSessionTextFromDeviceRecord(previousDevice);
-    if (!enabled && previousRanges?.titleGeneration) {
+    const scrubTitles = !enabled || (claim && previous?.owner !== owner);
+    if (scrubTitles && previousDevice) store.devices[deviceId] = stripSessionTextFromDeviceRecord(previousDevice);
+    if (scrubTitles && previousRanges?.titleGeneration) {
       store.fixedRanges[deviceId] = redactDailyRangeSnapshot(previousRanges, previousDevice?.periodWindows?.today?.key)
         || retireFixedRangeSnapshot(previousRanges);
     }
@@ -2604,19 +2605,18 @@ function createHub({
       try {
         const payload = await readJsonBody(req, titlesMatch ? MAX_CONTROL_BODY_BYTES : MAX_JSON_BODY_BYTES);
         if (settingsMatch) return sendJson(res, 200, { ok: true, ...setSyncSettings(settingsMatch[1], payload) });
-        if (!payload || typeof payload !== 'object' || Array.isArray(payload)
-          || Object.keys(payload).some((key) => key !== 'enabled') || typeof payload.enabled !== 'boolean') {
-          return sendJson(res, 400, { error: 'bad_request', message: 'enabled must be a boolean' });
-        }
-        const policy = setSyncTitlePolicy(safeDecodeUriComponent(titlesMatch[1]), payload.enabled);
+        const { enabled, owner, claim } = parseTitlePolicyRequest(payload);
+        const policy = setSyncTitlePolicy(safeDecodeUriComponent(titlesMatch[1]), enabled, owner, claim);
         return sendJson(res, 200, { ok: true, ...policy });
       } catch (error) {
         if (error.code === 'stale_write') return sendJson(res, 409, { error: 'stale_write', ...error.current });
-        if (error.code === 'forbidden') return sendJson(res, 403, { error: 'forbidden', message: error.message });
-        if (error.status) return sendJson(res, error.status, { error: error.code });
+        if (error.code === 'forbidden' || error.code === 'title_owner_changed') {
+          return sendJson(res, 403, { error: error.code, message: error.message });
+        }
         if (error.code === 'payload_too_large') {
           return sendPayloadTooLarge(req, res, { error: 'payload_too_large' }, extraHeadersForReq(req));
         }
+        if (error.status) return sendJson(res, error.status, { error: error.code });
         if (error.isStorageError) {
           return sendJson(res, 500, { error: 'storage_error', message: 'Failed to persist hub state' });
         }

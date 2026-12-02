@@ -690,6 +690,9 @@ Object.assign(els, {
   openClawQuickPushButton: document.getElementById('openClawQuickPushButton'),
   openClawToast: document.getElementById('openClawToast'),
   collectionCadenceInput: document.getElementById('collectionCadenceInput'),
+  trendCollectionInput: document.getElementById('trendCollectionInput'),
+  trendIntervalRow: document.getElementById('trendIntervalRow'),
+  trendIntervalSelect: document.getElementById('trendIntervalSelect'),
   sessionUsageArchiveInput: document.getElementById('sessionUsageArchiveInput'),
   sessionUsageArchiveStatus: document.getElementById('sessionUsageArchiveStatus'),
   reduceMotionInputs: Array.from(document.querySelectorAll('input[name="reduceMotionOption"]')),
@@ -7076,20 +7079,11 @@ function openHomeSettings() {
   });
 }
 
-function openTrendSettings() {
+function openTrendCollectionSettings() {
   if (!els.settingsPanel) return;
-  hideHomeTrendTooltip();
-  els.settingsPanel.classList.remove('hidden');
-  els.shell.classList.add('settings-open');
-  els.shell.style.transform = 'translateZ(0)';
-  setSettingsSectionExpanded('main', true);
-  state.mainSettingsView = 'trends';
-  state.homeLimitProvidersOpen = false;
-  syncSettingsForm();
-  ensureServiceStatusTicker();
-  requestAnimationFrame(() => {
-    els.mainViewInspector?.scrollIntoView({ block: 'nearest' });
-  });
+  if (!isSettingsPanelOpen()) openSettingsPanel();
+  anchorSettingsScroll(els.trendCollectionInput, () => setSettingsSectionExpanded('tools', true), 14);
+  els.trendCollectionInput?.focus({ preventScroll: true });
 }
 
 // Cleared when the panel closes, not when it opens: `syncSettingsForm()` runs on
@@ -7590,15 +7584,13 @@ function resetFixedPeriodHistoryRetryBudget() {
   state.fixedPeriodHistoryRetries = 0;
 }
 
-function fixedPeriodHistoryNeedsWarmup(options = {}) {
+function fixedPeriodHistoryNeedsWarmup({ force = false } = {}) {
   return fixedPeriodRangesApi.shouldWarmFixedPeriodHistory({
     hasStats: Boolean(state.stats),
     historyEnabled: state.settings?.historyEnabled !== false,
     apiAvailable: Boolean(window.tokenMonitor.getDashboardHistory),
     active: fixedPeriodHistoryCoordinator().active(),
-    force: options.force === true,
-    retryFailed: options.retryFailed === true,
-    failed: state.fixedPeriodHistoryFailed,
+    force,
     requested: state.fixedPeriodHistoryRequested,
     loadedSignature: state.fixedPeriodHistorySignature,
     currentSignature: fixedPeriodHistorySignature()
@@ -7606,9 +7598,10 @@ function fixedPeriodHistoryNeedsWarmup(options = {}) {
 }
 
 async function warmFixedPeriodHistory(options = {}) {
-  if (!fixedPeriodHistoryNeedsWarmup(options)) return false;
   const explicitRecovery = options.force === true
-    || (options.retryFailed === true && state.fixedPeriodHistoryFailed);
+    || (options.retryFailed === true && state.fixedPeriodHistoryRequested && !state.fixedPeriodHistoryBusy
+      && (state.fixedPeriodHistoryFailed || !fixedPeriodHistoryInventoriesMatch(state.fixedPeriodHistory)));
+  if (!fixedPeriodHistoryNeedsWarmup({ force: explicitRecovery })) return false;
   if (explicitRecovery) resetFixedPeriodHistoryRetryBudget();
   await loadFixedPeriodHistory({
     force: explicitRecovery,
@@ -8503,16 +8496,22 @@ function homeGhostRow(kind) {
 // an empty trend plot, so the card is already its populated height.
 function homeTrendGhostParts() {
   const charts = window.TokenMonitorUsageCharts;
-  const layout = homeOverviewApi.homeActivityHeatmapLayout();
+  const today = charts.localDayKey();
+  const signature = JSON.stringify([today, currentLocale()]);
+  let heatmap = state.homeActivityGhostHeatmap;
+  if (heatmap?.signature !== signature) {
+    const { cell, gap, radius } = homeOverviewApi.homeActivityHeatmapLayout();
+    heatmap = state.homeActivityGhostHeatmap = {
+      signature,
+      markup: charts.heatmapSvg(
+        charts.rollingYearHeatmap([], { endDate: today, cell, gap }),
+        { monthLabel: (month) => compactMonthLabel(month.label), radius }
+      )
+    };
+  }
   const activity = document.createElement('div');
   activity.className = 'home-ghost-activity';
-  const canvas = document.createElement('div');
-  canvas.className = 'home-activity-canvas';
-  activity.append(canvas);
-  canvas.innerHTML = charts.heatmapSvg(
-    charts.rollingYearHeatmap([], { endDate: charts.localDayKey(), cell: layout.cell, gap: layout.gap }),
-    { monthLabel: (month) => compactMonthLabel(month.label), radius: layout.radius }
-  );
+  activity.append(homeHeatmapCanvas(heatmap));
   const head = document.createElement('div');
   head.className = 'home-trend-head';
   head.textContent = t('home.trend');
@@ -9233,8 +9232,28 @@ function hideHomeTrendTooltip() {
 
 const rendererDom = window.TokenMonitorDomReconcile.create({ nodesFor: node => pluginContent?.nodesFor(node) || [] });
 let homeActivityScroller = null;
+function homeHeatmapCanvas(heatmap) {
+  const canvas = document.createElement('div');
+  canvas.className = 'home-activity-canvas';
+  // The mounted canvas updates its SVG only when its drawing inputs change.
+  canvas.dataset.domIsland = 'home-activity';
+  window.TokenMonitorDomReconcile.data(canvas, heatmap);
+  return canvas;
+}
+
 function updateHomeActivity() {
   const scroller = els.homePanel.querySelector('.home-activity-scroll');
+  const canvas = els.homePanel.querySelector('.home-module-trends .home-activity-canvas');
+  if (canvas) {
+    const dom = window.TokenMonitorDomReconcile;
+    const heatmap = dom.data(canvas);
+    if (dom.data(canvas.firstElementChild) !== heatmap) {
+      const next = document.createElement('template');
+      next.innerHTML = heatmap.markup;
+      dom.data(next.content.firstElementChild, heatmap);
+      rendererDom.reconcileChildren(canvas, [...next.content.children]);
+    }
+  }
   const reveal = () => animateHomeHistoryVisuals(scroller,
     scroller.querySelector('.home-activity-canvas'), scroller.closest('.home-module').querySelector('.home-area-chart'));
   if (scroller !== homeActivityScroller) {
@@ -9278,7 +9297,7 @@ function renderHomeTrendsModule() {
       action.textContent = t('home.enableHistory');
       action.addEventListener('click', (event) => {
         event.stopPropagation();
-        openTrendSettings();
+        openTrendCollectionSettings();
       });
       module.querySelector('.home-module-meta').after(action);
     }
@@ -9299,20 +9318,39 @@ function renderHomeTrendsModule() {
   );
   const activityLayout = homeOverviewApi.homeActivityHeatmapLayout();
   const heatMetric = state.settings?.heatmapMetric || 'cost';
-  const intensityField = heatMetric === 'cost' ? 'costIntensity' : 'tokenIntensity';
-  const intensityPoints = dailyWithHeatIntensity(points).map((p) => ({
-    ...p,
-    intensity: Number(p[intensityField] ?? p.intensity ?? 0)
-  }));
-  const activity = charts.rollingYearHeatmap(intensityPoints, {
-    endDate: today,
-    cell: activityLayout.cell,
-    gap: activityLayout.gap
-  });
+  // Stats pushes can carry fresh copies of the same history. Key the heatmap
+  // by what it draws so unrelated changes skip both SVG creation and DOM diffing.
+  const signature = JSON.stringify([
+    today, heatMetric, currentLocale(), points.map(row => [row?.date, row?.tokens, row?.cost])
+  ]);
+  let heatmap = state.homeActivityHeatmap;
+  if (heatmap?.signature !== signature) {
+    const intensityField = heatMetric === 'cost' ? 'costIntensity' : 'tokenIntensity';
+    const intensityPoints = dailyWithHeatIntensity(points).map((p) => ({
+      ...p,
+      intensity: Number(p[intensityField] ?? p.intensity ?? 0)
+    }));
+    const activity = charts.rollingYearHeatmap(intensityPoints, {
+      endDate: today,
+      cell: activityLayout.cell,
+      gap: activityLayout.gap
+    });
+    heatmap = state.homeActivityHeatmap = {
+      signature,
+      cells: activity.cells,
+      markup: charts.heatmapSvg(activity, {
+        monthLabel: (month) => compactMonthLabel(month.label),
+        radius: activityLayout.radius,
+        glowFilterId: 'homeActivityHeatGlow',
+        spotlightId: 'homeActivitySpotlight',
+        spotlightRadius: 82
+      })
+    };
+  }
   const activeDaysPresentation = homeOverviewApi.homeActiveDaysPresentation({
     requestedWindow: state.settings?.homeActiveDaysWindow || 'all',
     summary,
-    cells: activity.cells,
+    cells: heatmap.cells,
     rollingComplete: state.homeHistory != null
       && state.homeHistoryLoadedSignature === homeOverviewApi.homeHistorySignature(state.stats)
   });
@@ -9327,16 +9365,7 @@ function renderHomeTrendsModule() {
   activityScroll.tabIndex = 0;
   activityScroll.setAttribute('role', 'region');
   activityScroll.setAttribute('aria-label', t('home.activityScroll'));
-  const activityCanvas = document.createElement('div');
-  activityCanvas.className = 'home-activity-canvas';
-  activityCanvas.innerHTML = charts.heatmapSvg(activity, {
-    monthLabel: (month) => compactMonthLabel(month.label),
-    radius: activityLayout.radius,
-    glowFilterId: 'homeActivityHeatGlow',
-    spotlightId: 'homeActivitySpotlight',
-    spotlightRadius: 82
-  });
-  activityScroll.append(activityCanvas);
+  activityScroll.append(homeHeatmapCanvas(heatmap));
   const linePoints = charts.clampDaily(points, 45);
   const trendSummary = homeOverviewApi.homeTrendSummary(linePoints);
   const longRangePeak = homeOverviewApi.longRangePeakDayTokens({
@@ -9979,37 +10008,33 @@ async function refreshStats(options = {}) {
     state.stats = sessionStatsForDisplay(allTimeSessions.attach(nextStats));
     observeDisplayLiveTokenRates(nextStats);
     if (typeof signalHibernateRevealIfReady === 'function') signalHibernateRevealIfReady();
-    if (options.forceHistory === true) {
-      // A manual history rescan is an explicit retry boundary. Let Home request the
-      // corresponding full payload even when its revision is unchanged, and restore
-      // a retry budget that an earlier outage may have exhausted.
+    const forceFixedPeriodHistory = options.forceHistory === true;
+    const retryHomeHistory = feedback && state.homeHistoryRequested && !state.homeHistoryBusy
+      && state.homeHistoryLoadedSignature !== state.homeHistorySignature;
+    if (forceFixedPeriodHistory || retryHomeHistory) {
+      // A manual refresh may recover a failed read even if its revision is unchanged.
       clearTimeout(state.homeHistoryRetryTimer);
       state.homeHistoryRetryTimer = null;
-      state.homeHistoryLoadedSignature = '';
+      if (forceFixedPeriodHistory) state.homeHistoryLoadedSignature = '';
       state.homeHistoryRetrySignature = '';
       state.homeHistoryRetries = 0;
       state.homeHistorySignature = '';
+    }
+    if (forceFixedPeriodHistory || (feedback && state.syncedFixedPeriod
+      && !state.syncedFixedPeriod.pending && !state.syncedFixedPeriod.snapshot?.detailsAvailable)) {
       clearTimeout(state.syncedFixedPeriod?.retryTimer);
       state.syncedFixedPeriod = null;
-      state.syncedFixedPeriodCache.clear();
+      if (forceFixedPeriodHistory) state.syncedFixedPeriodCache.clear();
     }
     applyCodexActiveAccountFromStats();
-    const forceFixedPeriodHistory = options.forceHistory === true;
+    const fixedPeriodRefresh = { force: forceFixedPeriodHistory, retryFailed: feedback || forceFixedPeriodHistory };
     if (fixedPeriodRangesApi.isDerived(state.period)) {
       if (syncedFixedPeriodKey() || canRenderNativeDevices()) statsRenderScheduler.request();
-      await warmFixedPeriodHistory({
-        force: forceFixedPeriodHistory,
-        retryFailed: forceFixedPeriodHistory,
-        renderOnComplete: false
-      });
+      await warmFixedPeriodHistory(fixedPeriodRefresh);
       statsRenderScheduler.request();
     } else {
       statsRenderScheduler.request();
-      void warmFixedPeriodHistory({
-        force: forceFixedPeriodHistory,
-        retryFailed: forceFixedPeriodHistory,
-        renderOnComplete: false
-      });
+      void warmFixedPeriodHistory(fixedPeriodRefresh);
     }
     maybeUpdateBarsIcon();
     if (feedback) settleRefreshButtonState('refreshed');
@@ -12626,6 +12651,17 @@ function syncSettingsForm() {
         ? String(allowed.includes(value) ? value : 300000)
         : 'live';
   }
+  if (els.trendCollectionInput) {
+    const enabled = state.settings.historyEnabled !== false;
+    els.trendCollectionInput.checked = enabled;
+    els.trendIntervalRow.classList.toggle('hidden', !enabled);
+    const value = String(state.settings.historyIntervalMs);
+    els.trendIntervalSelect.value = value;
+    if (!els.trendIntervalSelect.value) els.trendIntervalSelect.value = '900000';
+    for (const option of els.trendIntervalSelect.options) {
+      option.textContent = t('settings.collection.trendIntervalMinutes', { n: Number(option.value) / 60000 });
+    }
+  }
   if (els.wslScanInput) els.wslScanInput.checked = state.settings.wslScanEnabled === true;
   if (els.sessionUsageArchiveInput) els.sessionUsageArchiveInput.checked = state.settings.sessionUsageArchiveEnabled !== false;
   renderAutomaticAppUpdateControl();
@@ -13032,12 +13068,10 @@ const MAIN_VIEW_SETTINGS = {
   model: renderModelViewSettingsList,
   project: renderProjectSettingsList,
   session: renderSessionSettingsList,
-  trends: renderTrendSettingsList,
   status: renderServiceProviderList
 };
 
 function onMainViewVisibilityToggle(id) {
-  if (id === 'trends') return onTrendVisibilityToggle();
   if (id === 'project') return onProjectVisibilityToggle();
   return onViewVisibilityToggle(id);
 }
@@ -13075,7 +13109,7 @@ function createMainViewRow(view, { selected, disabled, orderable, count }) {
   if (orderable) {
     row.append(createPreferenceOrderHandle({ kind: 'view', id, label, count }));
     row.addEventListener('pointerdown', (event) => viewPreferenceRowDrag.startRowDrag(event, id));
-  } else if (id !== 'limits' || !disabled) {
+  } else if (!disabled || id === 'project') {
     const add = document.createElement('button');
     add.type = 'button';
     add.className = 'main-view-add';
@@ -13115,7 +13149,7 @@ function renderViewPreferences() {
   const selected = views.find(({ id }) => id === state.mainSettingsView);
   const selectedOff = !shownIds.has(selected.id);
   renderMainViewInspector(selected, { off: selectedOff, lastVisible: !selectedOff && shown.length === 1,
-    unavailable: selected.id === 'limits' && disabled.has(selected.id) });
+    unavailable: disabled.has(selected.id) && (selected.id === 'limits' || selected.id === 'trends') });
   if (focusedView && document.activeElement === document.body) {
     els.viewDisplayList.querySelector(`[data-view="${focusedView}"] .preference-order-handle`)?.focus({ preventScroll: true });
   }
@@ -13146,7 +13180,7 @@ function renderMainViewInspector(view, { off, lastVisible, unavailable }) {
   heading.append(title);
   // The switch sits in the header: it acts on the whole view, and the
   // subtitle carries its state or, when it is locked, the reason.
-  const status = unavailable ? t('settings.views.limitsUnavailable')
+  const status = unavailable ? t(view.id === 'trends' ? 'home.historyDisabled' : 'settings.views.limitsUnavailable')
     : lastVisible ? t('settings.views.lastVisible')
       : off ? t('settings.views.hiddenGroup') : '';
   const visibilityInput = document.createElement('input');
@@ -13167,6 +13201,14 @@ function renderMainViewInspector(view, { off, lastVisible, unavailable }) {
   header.append(badge, heading, visibilityInput);
   inspector.setAttribute('aria-labelledby', title.id);
   inspector.replaceChildren(header);
+  if (view.id === 'trends' && unavailable) {
+    const link = document.createElement('button');
+    link.type = 'button';
+    link.className = 'main-view-link';
+    link.textContent = t('settings.collection.usageCollection');
+    link.addEventListener('click', openTrendCollectionSettings);
+    inspector.append(link);
+  }
   const settings = MAIN_VIEW_SETTINGS[view.id];
   if (settings) inspector.append(settings());
   if (focusedReset && document.activeElement === document.body) {
@@ -13674,54 +13716,6 @@ function renderModelViewSettingsList() {
   return wrap;
 }
 
-function renderTrendSettingsList() {
-  const wrap = document.createElement('div');
-  wrap.id = 'trendSettingsList';
-  wrap.className = 'settings-nested-list trend-settings-list';
-  const label = document.createElement('label');
-  label.className = 'checkbox-label trend-settings-row';
-  const input = document.createElement('input');
-  input.type = 'checkbox';
-  input.checked = state.settings?.historyEnabled !== false;
-  const text = document.createElement('span');
-  text.textContent = t('settings.views.enableTrend');
-  label.append(input, text);
-  wrap.append(label);
-
-  const HISTORY_INTERVAL_OPTIONS = [300000, 600000, 900000, 1800000, 3600000];
-  const intervalRow = document.createElement('div');
-  intervalRow.className = 'status-provider-interval';
-  intervalRow.classList.toggle('hidden', !input.checked);
-  const intervalLabel = document.createElement('span');
-  intervalLabel.className = 'settings-item-text';
-  intervalLabel.textContent = t('settings.views.trendInterval');
-  const select = document.createElement('select');
-  select.id = 'trendIntervalSelect';
-  const currentMs = HISTORY_INTERVAL_OPTIONS.includes(Number(state.settings?.historyIntervalMs)) ? Number(state.settings.historyIntervalMs) : 900000;
-  for (const ms of HISTORY_INTERVAL_OPTIONS) {
-    const option = document.createElement('option');
-    option.value = String(ms);
-    option.textContent = t('settings.views.trendIntervalMinutes', { n: ms / 60000 });
-    if (ms === currentMs) option.selected = true;
-    select.appendChild(option);
-  }
-  select.addEventListener('change', () => void saveSettings({ historyIntervalMs: Number(select.value) }));
-  select.setAttribute('aria-label', intervalLabel.textContent);
-  intervalRow.append(intervalLabel, select);
-  addRenderedSettingReset(intervalRow, intervalLabel, intervalLabel, 'historyIntervalMs');
-  wrap.append(intervalRow);
-
-  input.addEventListener('change', async () => {
-    const enabling = input.checked;
-    intervalRow.classList.toggle('hidden', !enabling);
-    await setTrendEnabled(enabling);
-    state.trendsActivating = enabling;
-    renderHomeIfVisible();
-  });
-
-  return wrap;
-}
-
 function renderProjectSettingsList() {
   const wrap = document.createElement('div');
   wrap.id = 'projectSettingsList';
@@ -13740,17 +13734,6 @@ function renderProjectSettingsList() {
     await refreshStats({ force: true });
   });
   return wrap;
-}
-
-async function setTrendEnabled(enabled) {
-  if (!enabled) {
-    await saveSettings({ historyEnabled: enabled });
-    return;
-  }
-  const hidden = hiddenViewSet();
-  hidden.delete('trends');
-  const nextHiddenViews = Array.from(hidden).join(',');
-  await saveSettings({ historyEnabled: enabled, hiddenViews: nextHiddenViews });
 }
 
 async function setProjectsEnabled(enabled) {
@@ -16137,15 +16120,6 @@ async function onViewVisibilityToggle(viewId) {
   await saveSettings({ hiddenViews: Array.from(hidden).join(',') });
 }
 
-async function onTrendVisibilityToggle() {
-  if (state.settings?.historyEnabled === false) {
-    await setTrendEnabled(true);
-    await refreshStats({ force: true });
-    return;
-  }
-  await onViewVisibilityToggle('trends');
-}
-
 async function onProjectVisibilityToggle() {
   if (state.settings?.projectsEnabled === false) {
     await setProjectsEnabled(true);
@@ -17655,6 +17629,37 @@ els.collectionCadenceInput?.addEventListener('change', async () => {
         ? Number(state.settings.collectionIntervalMs || 300000)
         : Number(value)
   });
+});
+els.trendCollectionInput?.addEventListener('change', async () => {
+  const enabled = els.trendCollectionInput.checked;
+  await saveSettings({ historyEnabled: enabled });
+  state.trendsActivating = enabled;
+  renderHomeIfVisible();
+});
+els.trendIntervalSelect?.addEventListener('change', () => {
+  void saveSettings({ historyIntervalMs: Number(els.trendIntervalSelect.value) });
+});
+document.getElementById('fullUsageScanButton')?.addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  const status = document.getElementById('fullUsageScanStatus');
+  const translate = (element, key) => {
+    element.dataset.i18n = key;
+    element.textContent = t(key);
+  };
+  button.disabled = true;
+  translate(button, 'settings.fullScan.running');
+  delete status.dataset.i18n;
+  status.textContent = '';
+  try {
+    const result = await window.tokenMonitor.scanFullUsage();
+    translate(status, `settings.fullScan.${result}`);
+  } catch (error) {
+    console.log(`[refresh] full scan failed: ${error.message}`);
+    translate(status, 'settings.fullScan.failed');
+  } finally {
+    button.disabled = false;
+    translate(button, 'settings.fullScan.start');
+  }
 });
 els.sessionUsageArchiveInput?.addEventListener('change', async () => {
   await saveSettings({ sessionUsageArchiveEnabled: els.sessionUsageArchiveInput.checked });
@@ -20223,16 +20228,12 @@ els.openWebsiteButton?.addEventListener('click', () => window.tokenMonitor.openE
 els.reportIssueButton?.addEventListener('click', () => window.tokenMonitor.openExternal?.(TOKEN_MONITOR_ISSUES_URL));
 els.refreshButton.addEventListener('click', () => {
   if (state.breakdown === 'status') refreshStatusViewManually().catch(() => {});
-  // Only this button asks for a history rescan and a self-sync: `{ force: true }` is
-  // used all over the settings/account flows, and folding those into it would re-run
-  // the expensive `tokscale graph`, plus the Cursor and Antigravity sync subprocesses,
-  // on every one of them.
   else {
     if (state.breakdown === 'session' && !state.openSession) {
       reasonixSessionList = null;
       loadReasonixSessionList();
     }
-    refreshStats({ force: true, forceHistory: true, forceSelfSync: true, feedback: true });
+    refreshStats({ force: true, feedback: true });
   }
 });
 els.minButton.addEventListener('click', (event) => {
