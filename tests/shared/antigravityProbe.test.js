@@ -472,7 +472,7 @@ test('_collapsePools maps Gemini Pro / Gemini Flash / Claude pools by lowest rem
     { label: 'Gemini 3 Pro (Medium)', modelId: 'X', remainingFraction: 0.4, resetTime: '2026-06-03T02:00:00Z' },
     { label: 'Gemini 3 Flash',        modelId: 'X', remainingFraction: 0.9, resetTime: '2026-06-03T01:00:00Z' },
     { label: 'Claude Opus',           modelId: 'X', remainingFraction: 0.7, resetTime: '2026-06-03T04:00:00Z' },
-    { label: 'GPT-OSS 120B',          modelId: 'X', remainingFraction: 0.6, resetTime: '2026-06-03T05:00:00Z' }
+    { label: 'Claude Sonnet',         modelId: 'X', remainingFraction: 0.6, resetTime: '2026-06-03T05:00:00Z' }
   ];
   const pools = probe._collapsePools(models);
   assert.deepEqual(pools.map((p) => p.name), ['Gemini Pro', 'Gemini Flash', 'Claude']);
@@ -540,8 +540,8 @@ test('_quotaSummaryWindows keeps Gemini 4 Argon distinct from Gemini Models and 
     ['Gemini 5-hour', 'session', 0.98, true],
     ['Gemini weekly', 'weekly', 0.99, true],
     ['Gemini 4 Argon weekly', 'weekly', 0.74, true],
-    ['Claude/GPT 5-hour', 'session', null, false],
-    ['Claude/GPT weekly', 'weekly', 0, true]
+    ['Claude 5-hour', 'session', null, false],
+    ['Claude weekly', 'weekly', 0, true]
   ]);
 });
 
@@ -570,11 +570,20 @@ test('_quotaSummaryWindows maps two model groups to session and weekly windows',
   assert.deepEqual(windows.map((window) => [window.name, window.kind, window.remainingFraction]), [
     ['Gemini 5-hour', 'session', 0.91],
     ['Gemini weekly', 'weekly', 0.82],
-    ['Claude/GPT 5-hour', 'session', 0.73],
-    ['Claude/GPT weekly', 'weekly', 0.64]
+    ['Claude 5-hour', 'session', 0.73],
+    ['Claude weekly', 'weekly', 0.64]
   ]);
   assert.equal(windows[0].resetDescription, 'Refreshes in four hours.');
   assert.equal(windows[2].resetTime, '2026-06-15T12:52:10.000Z');
+  assert.deepEqual(
+    probe._quotaSummaryWindows({
+      groups: [{
+        displayName: 'Claude models',
+        buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.5 }]
+      }]
+    }).map((w) => w.name),
+    ['Claude 5-hour']
+  );
 });
 
 test('_quotaSummaryWindows recognizes cadence aliases and marks disabled buckets unknown', () => {
@@ -1592,7 +1601,7 @@ test('probe invokes optional onQuotaModelCatalog with sanitized groups and model
       resetTimes: ['2026-11-28T11:13:10.000Z']
     },
     {
-      groupName: 'Claude/GPT',
+      groupName: 'Claude',
       displayName: 'Claude and GPT models',
       description: 'Models within this group: Claude Opus 5.5, GPT-OSS 120B',
       resetTimes: ['2026-11-28T11:11:31.000Z']

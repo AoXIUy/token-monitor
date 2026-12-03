@@ -154,6 +154,10 @@ function sanitizeQuota(raw) {
         if (!isPlainObject(model)) return [];
         const name = cleanSingleLine(model.name, 128);
         if (!name) return [];
+        const lower = name.toLowerCase();
+        if (lower === 'gpt' || lower.startsWith('gpt-') || lower.startsWith('gpt_') || lower.startsWith('openai/')) {
+          return [];
+        }
         const pctRaw = Number(model.percentage);
         const percentage = Number.isFinite(pctRaw) ? Math.max(0, Math.min(100, Math.round(pctRaw))) : 0;
         return [{

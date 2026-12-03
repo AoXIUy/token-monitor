@@ -30,8 +30,8 @@ test('fetchAntigravityLimits maps quota summary to two session and weekly groups
       windows: [
         { name: 'Gemini 5-hour', kind: 'session', remainingFraction: 0.65, resetTime: '2026-06-03T02:00:00Z', resetDescription: 'Refreshes soon.' },
         { name: 'Gemini weekly', kind: 'weekly', remainingFraction: 0.92, resetTime: '2026-06-09T02:00:00Z' },
-        { name: 'Claude/GPT 5-hour', kind: 'session', remainingFraction: 1, resetTime: '2026-06-03T04:00:00Z' },
-        { name: 'Claude/GPT weekly', kind: 'weekly', remainingFraction: 1, resetTime: '2026-06-09T04:00:00Z' }
+        { name: 'Claude 5-hour', kind: 'session', remainingFraction: 1, resetTime: '2026-06-03T04:00:00Z' },
+        { name: 'Claude weekly', kind: 'weekly', remainingFraction: 1, resetTime: '2026-06-09T04:00:00Z' }
       ]
     })
   });
@@ -45,8 +45,8 @@ test('fetchAntigravityLimits maps quota summary to two session and weekly groups
   assert.deepEqual(result.windows.map((window) => [window.label, window.kind, window.windowMinutes]), [
     ['Gemini 5-hour', 'session', 300],
     ['Gemini weekly', 'weekly', 10_080],
-    ['Claude/GPT 5-hour', 'session', 300],
-    ['Claude/GPT weekly', 'weekly', 10_080]
+    ['Claude 5-hour', 'session', 300],
+    ['Claude weekly', 'weekly', 10_080]
   ]);
   assert.deepEqual(result.windows.map((window) => window.remainingPercent), [65, 92, 100, 100]);
   assert.equal(result.windows[0].resetDescription, 'Refreshes soon.');
@@ -74,7 +74,7 @@ test('fetchAntigravityLimits does not invent session windows for Starter account
       accountEmail: 'free@example.com',
       windows: [
         { name: 'Gemini weekly', kind: 'weekly', remainingFraction: 1 },
-        { name: 'Claude/GPT weekly', kind: 'weekly', remainingFraction: 1 }
+        { name: 'Claude weekly', kind: 'weekly', remainingFraction: 1 }
       ]
     })
   });
@@ -82,7 +82,7 @@ test('fetchAntigravityLimits does not invent session windows for Starter account
   assert.equal(result.accountLabel, 'Antigravity Starter Quota');
   assert.deepEqual(result.windows.map((window) => [window.label, window.kind]), [
     ['Gemini weekly', 'weekly'],
-    ['Claude/GPT weekly', 'weekly']
+    ['Claude weekly', 'weekly']
   ]);
 });
 
@@ -480,7 +480,7 @@ test('Antigravity keeps new service-named quota groups and their periods togethe
   assert.deepEqual(result.windows.map(window => window.label), [
     'Gemini 5-hour', 'Gemini weekly',
     'Gemini 4 Argon weekly',
-    'Claude/GPT 5-hour', 'Claude/GPT weekly',
+    'Claude 5-hour', 'Claude weekly',
     'Gemini 5 Ultra 5-hour', 'Gemini 5 Ultra weekly'
   ]);
 });
@@ -924,8 +924,8 @@ test('fetchAntigravityLimits keeps OAuth-only groups when service names share a 
       windows: [
         { name: 'Gemini 5-hour', kind: 'session', remainingFraction: 0.90 },
         { name: 'Gemini weekly', kind: 'weekly', remainingFraction: 0.95 },
-        { name: 'Claude/GPT 5-hour', kind: 'session', remainingFraction: null, showMeter: false },
-        { name: 'Claude/GPT weekly', kind: 'weekly', remainingFraction: 0 },
+        { name: 'Claude 5-hour', kind: 'session', remainingFraction: null, showMeter: false },
+        { name: 'Claude weekly', kind: 'weekly', remainingFraction: 0 },
         ..._quotaSummaryWindows({ groups: [localGroup] })
       ]
     }),
@@ -981,11 +981,15 @@ test('fetchAntigravityLimits keeps OAuth-only groups when service names share a 
     ['Gemini 5-hour', 'session', 90, true],
     ['Gemini weekly', 'weekly', 95, true],
     ['Gemini 4 Argon weekly', 'weekly', 74, true],
-    ['Claude/GPT 5-hour', 'session', null, false],
-    ['Claude/GPT weekly', 'weekly', 0, true]
+    ['Claude 5-hour', 'session', null, false],
+    ['Claude weekly', 'weekly', 0, true]
   ]);
   const extra = result[0].windows.slice(5);
   assert.deepEqual(extra.map(window => window.remainingPercent), [28, 74]);
   assert.ok(extra.every(({ label }) => label.endsWith(' 5-hour') && label.length <= 32));
   assert.notEqual(extra[0].label, extra[1].label);
+
+  const { quotaGroupRank } = require('../../src/shared/providers/antigravity/corePolicy');
+  assert.equal(quotaGroupRank('Claude/GPT'), quotaGroupRank('Claude'));
+  assert.ok(quotaGroupRank('Gemini 4 Argon') < quotaGroupRank('Claude'));
 });

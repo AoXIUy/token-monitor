@@ -71,8 +71,8 @@ test('captured daily quota summary surfaces Gemini 4 Argon as its own weekly win
     ['Gemini 5-hour', 'session', 1, '2026-10-20T16:40:42.000Z'],
     ['Gemini weekly', 'weekly', 0.99242824, '2026-10-25T04:15:26.000Z'],
     ['Gemini 4 Argon weekly', 'weekly', 1, '2026-10-27T11:40:42.000Z'],
-    ['Claude/GPT 5-hour', 'session', 1, '2026-10-20T16:40:42.000Z'],
-    ['Claude/GPT weekly', 'weekly', 1, '2026-10-27T11:40:42.000Z']
+    ['Claude 5-hour', 'session', 1, '2026-10-20T16:40:42.000Z'],
+    ['Claude weekly', 'weekly', 1, '2026-10-27T11:40:42.000Z']
   ]);
 });
 
@@ -355,7 +355,7 @@ test('fetchRemoteSnapshot prefers the paid Antigravity tier over the base free t
   });
 
   assert.equal(snapshot.accountPlan, 'Pro');
-  assert.equal(snapshot.windows[0].name, 'Claude/GPT weekly');
+  assert.equal(snapshot.windows[0].name, 'Claude weekly');
 });
 
 test('fetchRemoteSnapshot falls back to the daily model endpoint', async () => {

@@ -37,6 +37,10 @@ const state = {
   refreshClickBusy: false,
   warmingIds: new Set(),
   warmupClickBusy: false,
+  draggingId: '',
+  dragOverId: '',
+  dragDropSide: '',
+  dragOriginBlocked: false,
   lastAutoSwitchSeenAt: null
 };
 
@@ -507,6 +511,17 @@ function iconBolt(extraClass = '') {
   ], 12, extraClass);
 }
 
+function iconGrip() {
+  return makeSvgIcon([
+    ['circle', { cx: 9, cy: 5, r: 1.1 }],
+    ['circle', { cx: 15, cy: 5, r: 1.1 }],
+    ['circle', { cx: 9, cy: 12, r: 1.1 }],
+    ['circle', { cx: 15, cy: 12, r: 1.1 }],
+    ['circle', { cx: 9, cy: 19, r: 1.1 }],
+    ['circle', { cx: 15, cy: 19, r: 1.1 }]
+  ], 11, '', true);
+}
+
 function iconPower() {
   return makeSvgIcon([
     ['path', { d: 'M12 2v10' }],
@@ -609,12 +624,18 @@ function inferCapabilityPills(acc) {
     return txt.includes('claude') || txt.includes('gpt') || txt.includes('3p');
   });
 
+  const isRetiredGptName = (nameLower) => (
+    nameLower === 'gpt'
+    || nameLower.startsWith('gpt-')
+    || nameLower.startsWith('gpt_')
+    || nameLower.startsWith('openai/')
+  );
   const texts = [];
   for (const m of models) {
     if (m?.disabled === true || m?.isDisabled === true) continue;
     const nameLower = String(m?.name || '').trim().toLowerCase();
-    if (nameLower.includes('-disabled') || nameLower.endsWith('_disabled')) continue;
-    if (nameLower) texts.push(nameLower);
+    if (!nameLower || nameLower.includes('-disabled') || nameLower.endsWith('_disabled') || isRetiredGptName(nameLower)) continue;
+    texts.push(nameLower);
     if (m?.displayName) texts.push(String(m.displayName).trim().toLowerCase());
   }
   for (const g of groups) {
@@ -632,7 +653,6 @@ function inferCapabilityPills(acc) {
 
   let bestClaude = null;
   let sawClaude = false;
-  let gptLabel = '';
 
   for (const text of texts) {
     if (!text) continue;
@@ -665,14 +685,6 @@ function inferCapabilityPills(acc) {
         }
       }
     }
-
-    if (hasClaudeGroup && /\bgpt\b|gpt-/.test(text)) {
-      const sizeMatch = text.match(/(\d+[abkm])\b/i);
-      const nextGpt = sizeMatch ? `GPT-${sizeMatch[1].toUpperCase()}` : 'GPT';
-      if (!gptLabel || (gptLabel === 'GPT' && nextGpt !== 'GPT')) {
-        gptLabel = nextGpt;
-      }
-    }
   }
 
   const bestG4 = g4Priority.find((code) => g4Codes.includes(code)) || g4Codes[0] || '';
@@ -680,7 +692,6 @@ function inferCapabilityPills(acc) {
   if (hasClaudeGroup) {
     if (bestClaude?.label) pills.push({ label: bestClaude.label, tone: 'amber' });
     else if (sawClaude) pills.push({ label: 'Claude', tone: 'amber' });
-    if (gptLabel) pills.push({ label: gptLabel, tone: 'ok' });
   }
   return pills.slice(0, 3);
 }
@@ -961,7 +972,7 @@ function normalizeQuotaGroupTitle(group) {
   const raw = String(group?.displayName || '').trim().replace(/\s+/g, ' ');
   const lower = raw.toLowerCase();
   if (/^gemini(?:\s+models)?$/.test(lower)) return 'Gemini';
-  if (/^claude\s*(?:and|&|\/)\s*gpt(?:\s+models)?$/.test(lower)) return 'Claude / GPT';
+  if (/^claude(?:\s*(?:and|&|\/)\s*(?:gpt|3p))?(?:\s+models)?$/.test(lower)) return 'Claude';
   if (/^gemini\s+4\s+argon$/.test(lower)) return 'Gemini 4 Argon';
   return raw || 'Quota';
 }
@@ -985,8 +996,8 @@ function extractQuotaGroupModelsHint(group) {
       label = clean.replace(/^gemini\s+/i, '').trim();
     } else if (/^claude\s+(?:opus|sonnet|haiku)\s+(.+)$/i.test(clean)) {
       label = `Claude ${clean.replace(/^claude\s+(?:opus|sonnet|haiku)\s+/i, '').trim()}`;
-    } else if (/^gpt-oss\s+/i.test(clean)) {
-      label = clean.replace(/^gpt-oss\s+/i, 'GPT-').trim();
+    } else if (/^gpt(?:-oss)?(?:\b|[-_\s])/i.test(clean)) {
+      continue;
     }
     const dedupeKey = label.toLowerCase();
     if (label && !seen.has(dedupeKey)) {
@@ -1213,8 +1224,7 @@ function renderQuotaGroups(acc, hasStatusMessage = false) {
       const name = String(m.displayName || m.name || 'Model');
       const resetText = m.resetTime ? formatResetCountdown(m.resetTime) : '—';
       const pct = Math.max(0, Math.min(100, Math.round(Number(m.percentage || 0))));
-      const useClaudeIcon = String(m.name || '').toLowerCase().startsWith('claude')
-        || String(m.name || '').toLowerCase().startsWith('gpt');
+      const useClaudeIcon = String(m.name || '').toLowerCase().startsWith('claude');
       const isLastOdd = slice.length % 2 === 1 && idx === slice.length - 1;
       grid.appendChild(renderQuotaGridCell({
         icon: useClaudeIcon ? iconClaude() : iconGemini(),
@@ -1246,6 +1256,21 @@ function isAnySwitchInFlight() {
   return Boolean(state.switchBestBusy || state.switchingId || state.manager?.isSwitching || state.manager?.isAutoSwitching);
 }
 
+function canReorderAccounts() {
+  return (state.sort || 'default') === 'default' && (state.manager?.accounts?.length || 0) > 1;
+}
+
+function computeReorderedAccountIds(allIds, sourceId, targetId) {
+  if (!Array.isArray(allIds) || !sourceId || !targetId || sourceId === targetId) return null;
+  const fromIdx = allIds.indexOf(sourceId);
+  const toIdx = allIds.indexOf(targetId);
+  if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return null;
+  const next = [...allIds];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
+
 function visibleModelsForAccount(acc) {
   const rawModels = Array.isArray(acc?.quota?.models) ? acc.quota.models : [];
   const groups = Array.isArray(acc?.quota?.groups) ? acc.quota.groups : [];
@@ -1256,7 +1281,8 @@ function visibleModelsForAccount(acc) {
     if (!m || m.disabled === true || m.isDisabled === true) return false;
     const nl = String(m.name || '').trim().toLowerCase();
     if (!nl || nl.includes('-disabled') || nl.endsWith('_disabled')) return false;
-    const isClaudeModel = nl.startsWith('claude') || nl.startsWith('gpt');
+    if (nl === 'gpt' || nl.startsWith('gpt-') || nl.startsWith('gpt_') || nl.startsWith('openai/')) return false;
+    const isClaudeModel = nl.startsWith('claude');
     if (isClaudeModel && (!hasClaudeGroup || hideClaudeGpt)) return false;
     return true;
   });
@@ -1365,6 +1391,7 @@ function buildCardSignature(acc, activeSlots) {
     state.confirmDeleteId === acc.id ? 1 : 0,
     switchingId === acc.id ? 1 : 0,
     isAnySwitchInFlight() ? 1 : 0,
+    canReorderAccounts() ? 1 : 0,
     state.refreshingIds.has(acc.id) ? 1 : 0,
     isWarmingCard ? 1 : 0,
     groupsKey,
@@ -1420,14 +1447,39 @@ function renderAccountCard(acc, activeAccounts) {
 
   const card = document.createElement('article');
   const isSelected = state.selectedIds.has(acc.id);
-  card.className = `agm-card${activeSlots.length > 0 ? ' is-active' : ''}${isSelected ? ' is-selected' : ''}${acc.disabled ? ' is-disabled' : ''}${isMenuOpen ? ' has-menu-open' : ''}${isSwitchingThis ? ' is-switching' : ''}`;
+  const canReorder = canReorderAccounts();
+  card.className = `agm-card${activeSlots.length > 0 ? ' is-active' : ''}${isSelected ? ' is-selected' : ''}${acc.disabled ? ' is-disabled' : ''}${isMenuOpen ? ' has-menu-open' : ''}${isSwitchingThis ? ' is-switching' : ''}${canReorder ? ' is-draggable' : ''}`;
   card.dataset.accountId = acc.id;
+  card.draggable = canReorder;
 
   const head = document.createElement('div');
   head.className = 'agm-card-head';
 
   const identity = document.createElement('div');
   identity.className = 'agm-card-identity';
+
+  let dragHandleBtn = null;
+  if (canReorder) {
+    dragHandleBtn = document.createElement('button');
+    dragHandleBtn.type = 'button';
+    dragHandleBtn.className = 'agm-icon-btn agm-card-drag-handle';
+    dragHandleBtn.setAttribute('aria-label', t('agManager.aria.dragReorder', { email: acc.email || acc.id }));
+    dragHandleBtn.appendChild(iconGrip());
+    dragHandleBtn.addEventListener('keydown', (ev) => {
+      if (!ev.altKey || !canReorderAccounts()) return;
+      const moveBackward = ev.key === 'ArrowLeft' || ev.key === 'ArrowUp';
+      const moveForward = ev.key === 'ArrowRight' || ev.key === 'ArrowDown';
+      if (!moveBackward && !moveForward) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const visible = filteredAccounts();
+      const idx = visible.findIndex((item) => item.id === acc.id);
+      if (idx < 0) return;
+      const targetIdx = moveBackward ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= visible.length) return;
+      void commitAccountReorder(acc.id, visible[targetIdx].id, { refocusId: acc.id });
+    });
+  }
 
   const checkbox = document.createElement('input');
   checkbox.type = 'checkbox';
@@ -1451,7 +1503,8 @@ function renderAccountCard(acc, activeAccounts) {
   const emailEl = document.createElement('div');
   emailEl.className = 'agm-card-email';
   emailEl.textContent = acc.email || acc.id;
-  identity.append(checkbox, emailEl);
+  if (dragHandleBtn) identity.append(dragHandleBtn, checkbox, emailEl);
+  else identity.append(checkbox, emailEl);
 
   const headActions = document.createElement('div');
   headActions.className = 'agm-card-head-actions';
@@ -2186,6 +2239,11 @@ function applyManagerState(nextState) {
   }
   if (state.openMoreId && !validIds.has(state.openMoreId)) state.openMoreId = '';
   if (state.confirmDeleteId && !validIds.has(state.confirmDeleteId)) state.confirmDeleteId = '';
+  if (state.draggingId && !validIds.has(state.draggingId)) state.draggingId = '';
+  if (state.dragOverId && !validIds.has(state.dragOverId)) {
+    state.dragOverId = '';
+    state.dragDropSide = '';
+  }
   if (state.selectedIds.size === 0) state.batchDeleteConfirm = false;
   if (state.manager?.isRefreshing !== true && state.manager?.isWarming !== true && !state.importBusy) {
     hideProgressBar();
@@ -2209,13 +2267,64 @@ async function loadState() {
 
 function schedulePushedManagerState(nextState) {
   state.pendingPushedState = nextState;
+  if (state.draggingId) return;
   if (state.rafStateId) return;
   state.rafStateId = requestAnimationFrame(() => {
     state.rafStateId = 0;
+    if (state.draggingId) return;
     const pending = state.pendingPushedState;
     state.pendingPushedState = null;
     if (pending) applyManagerState(pending);
   });
+}
+
+function clearDragIndicators() {
+  state.draggingId = '';
+  state.dragOverId = '';
+  state.dragDropSide = '';
+  state.dragOriginBlocked = false;
+  if (els.accountList) {
+    for (const el of els.accountList.querySelectorAll('.agm-card.is-dragging, .agm-card.is-drop-before, .agm-card.is-drop-after')) {
+      el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after');
+    }
+  }
+  if (state.pendingPushedState && !state.rafStateId) {
+    const pending = state.pendingPushedState;
+    state.pendingPushedState = null;
+    applyManagerState(pending);
+  } else if (!state.openMoreId && !state.confirmDeleteId && els.accountList?.querySelector('.agm-more-menu, .agm-delete-confirm-trigger.is-confirm')) {
+    renderAccounts();
+  }
+}
+
+async function commitAccountReorder(sourceId, targetId, { refocusId = '' } = {}) {
+  const accounts = state.manager?.accounts;
+  if (!Array.isArray(accounts) || !canReorderAccounts()) return;
+  const allIds = accounts.map((a) => a.id);
+  const nextIds = computeReorderedAccountIds(allIds, sourceId, targetId);
+  if (!nextIds) return;
+
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  const nextAccounts = nextIds.map((id) => byId.get(id)).filter(Boolean);
+  if (nextAccounts.length !== accounts.length) return;
+
+  state.manager.accounts = nextAccounts;
+  renderAccounts();
+  if (refocusId) {
+    els.accountList?.querySelector?.(`.agm-card[data-account-id="${CSS.escape(refocusId)}"] .agm-card-drag-handle`)?.focus();
+  }
+
+  const revBefore = state.stateRevision;
+  try {
+    const res = await agmApi().reorderAccounts(nextIds);
+    if (res && res.ok === false) {
+      showToast(res.error || t('agManager.toast.actionFailed'), true);
+      await loadState();
+    }
+  } catch (err) {
+    showToast(err?.message || t('agManager.toast.actionFailed'), true);
+    if (state.stateRevision === revBefore) await loadState();
+  }
 }
 
 async function persistConfigPatch(patch) {
@@ -2826,6 +2935,94 @@ function wireEvents() {
   els.cancelOAuthBtn.addEventListener('click', () => {
     void agmApi().cancelOAuthLogin();
   });
+
+  if (els.accountList) {
+    const interactiveDragBlockSelector = 'button:not(.agm-card-drag-handle), input, select, textarea, a, label.agm-weight-control, .agm-more-menu, .agm-models-grid, .agm-card-hint';
+    els.accountList.addEventListener('pointerdown', (ev) => {
+      const targetEl = ev.target instanceof Element ? ev.target : null;
+      state.dragOriginBlocked = Boolean(targetEl?.closest?.(interactiveDragBlockSelector));
+    });
+    els.accountList.addEventListener('dragstart', (ev) => {
+      const card = ev.target instanceof Element ? ev.target.closest('.agm-card') : null;
+      const sourceId = card?.dataset?.accountId || '';
+      if (!canReorderAccounts() || state.dragOriginBlocked || !sourceId) {
+        ev.preventDefault();
+        state.dragOriginBlocked = false;
+        return;
+      }
+      if (state.openMoreId || state.confirmDeleteId) {
+        state.openMoreId = '';
+        state.confirmDeleteId = '';
+      }
+      state.draggingId = sourceId;
+      state.dragOverId = '';
+      state.dragDropSide = '';
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = 'move';
+        ev.dataTransfer.setData('text/plain', sourceId);
+      }
+      requestAnimationFrame(() => {
+        if (state.draggingId === sourceId) {
+          card.classList.add('is-dragging');
+        }
+      });
+    });
+    els.accountList.addEventListener('dragover', (ev) => {
+      if (!state.draggingId || !canReorderAccounts()) return;
+      const targetCard = ev.target instanceof Element ? ev.target.closest('.agm-card') : null;
+      const targetId = targetCard?.dataset?.accountId || '';
+      if (!targetId) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+      if (targetId === state.draggingId) {
+        if (state.dragOverId) {
+          for (const el of els.accountList.querySelectorAll('.agm-card.is-drop-before, .agm-card.is-drop-after')) {
+            el.classList.remove('is-drop-before', 'is-drop-after');
+          }
+          state.dragOverId = '';
+          state.dragDropSide = '';
+        }
+        return;
+      }
+      const accounts = state.manager?.accounts || [];
+      const fromIdx = accounts.findIndex((a) => a.id === state.draggingId);
+      const toIdx = accounts.findIndex((a) => a.id === targetId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+      const dropSide = fromIdx < toIdx ? 'after' : 'before';
+      if (state.dragOverId === targetId && state.dragDropSide === dropSide) return;
+      for (const el of els.accountList.querySelectorAll('.agm-card.is-drop-before, .agm-card.is-drop-after')) {
+        if (el !== targetCard) el.classList.remove('is-drop-before', 'is-drop-after');
+      }
+      targetCard.classList.toggle('is-drop-before', dropSide === 'before');
+      targetCard.classList.toggle('is-drop-after', dropSide === 'after');
+      state.dragOverId = targetId;
+      state.dragDropSide = dropSide;
+    });
+    els.accountList.addEventListener('dragleave', (ev) => {
+      if (!state.draggingId) return;
+      const related = ev.relatedTarget instanceof Element ? ev.relatedTarget : null;
+      if (related && els.accountList.contains(related)) return;
+      for (const el of els.accountList.querySelectorAll('.agm-card.is-drop-before, .agm-card.is-drop-after')) {
+        el.classList.remove('is-drop-before', 'is-drop-after');
+      }
+      state.dragOverId = '';
+      state.dragDropSide = '';
+    });
+    els.accountList.addEventListener('drop', (ev) => {
+      if (!state.draggingId) return;
+      ev.preventDefault();
+      const targetCard = ev.target instanceof Element ? ev.target.closest('.agm-card') : null;
+      const sourceId = state.draggingId;
+      const targetId = targetCard?.dataset?.accountId || '';
+      clearDragIndicators();
+      if (sourceId && targetId && sourceId !== targetId) {
+        void commitAccountReorder(sourceId, targetId);
+      }
+    });
+    els.accountList.addEventListener('dragend', () => {
+      clearDragIndicators();
+    });
+  }
 
   registerCleanup(agmApi().onState?.((nextState) => {
     schedulePushedManagerState(nextState);

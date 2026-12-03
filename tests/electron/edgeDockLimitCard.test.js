@@ -2722,15 +2722,15 @@ test('an Antigravity group whose rows are all unchecked goes with them', () => {
   const record = {
     provider: 'antigravity',
     windows: [
-      { kind: 'session', label: 'Gemini Pro 5-hour', remainingPercent: 80 },
-      { kind: 'weekly', label: 'Gemini Pro weekly', remainingPercent: 60 },
+      { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 80 },
+      { kind: 'weekly', label: 'Gemini weekly', remainingPercent: 60 },
       { kind: 'session', label: 'Claude 5-hour', remainingPercent: 90 },
       { kind: 'weekly', label: 'Claude weekly', remainingPercent: 70 }
     ]
   };
   const items = dockView().limitProviderUsageItems([record]);
   assert.equal(items.length, 4);
-  assert.match(items[0].label, /Gemini Pro/);
+  assert.match(items[0].label, /Gemini · 5-hour/);
   const hidden = items.filter((item) => /Claude/.test(item.label)).map((item) => item.id);
   const card = dockView({ limitProviderHiddenItems: { antigravity: hidden } }).renderProviderWindows(record, '#4285F4');
   const groups = [...card.walk()].filter((node) => node.classNames.has('limit-window-group'));
@@ -2745,8 +2745,8 @@ for (const unavailable of [false, true]) for (const showLimitUsed of [false, tru
       { kind: 'weekly', label: 'Gemini 4 Argon weekly', usedPercent: 63 },
       { kind: 'session', label: 'Gemini 5-hour', usedPercent: 2 },
       { kind: 'weekly', label: 'Gemini weekly', usedPercent: 1 },
-      { kind: 'session', label: 'Claude/GPT 5-hour', usedPercent: unavailable ? null : 0, showMeter: !unavailable },
-      { kind: 'weekly', label: 'Claude/GPT weekly', usedPercent: 100 }
+      { kind: 'session', label: 'Claude 5-hour', usedPercent: unavailable ? null : 0, showMeter: !unavailable },
+      { kind: 'weekly', label: 'Claude weekly', usedPercent: 100 }
     ]
   });
   const before = structuredClone(record);
@@ -2759,7 +2759,7 @@ for (const unavailable of [false, true]) for (const showLimitUsed of [false, tru
     ]),
     [
       ['Gemini', ['5-hour', 'Weekly']],
-      ['Claude/GPT', ['5-hour', 'Weekly']],
+      ['Claude', ['5-hour', 'Weekly']],
       ['Gemini 4 Argon', ['Weekly']]
     ]
   );
@@ -2767,8 +2767,8 @@ for (const unavailable of [false, true]) for (const showLimitUsed of [false, tru
   assert.deepEqual(items.map((item) => item.label), [
     'Gemini · 5-hour',
     'Gemini · Weekly',
-    'Claude/GPT · 5-hour',
-    'Claude/GPT · Weekly',
+    'Claude · 5-hour',
+    'Claude · Weekly',
     'Gemini 4 Argon · Weekly'
   ]);
   assert.equal([...card.walk()].filter((node) => node.classNames.has('limit-meter')).length, unavailable ? 4 : 5);

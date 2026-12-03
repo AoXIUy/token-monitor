@@ -728,6 +728,44 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
     return getAccount(id);
   }
 
+  /**
+   * Reorder accounts to match `orderedIds` while safely preserving any concurrent/unmentioned accounts.
+   *
+   * @param {string[]} orderedIds
+   */
+  function reorderAccounts(orderedIds) {
+    if (!Array.isArray(orderedIds) || accountsDoc.accounts.length <= 1) {
+      return listAccounts();
+    }
+    const byId = new Map(accountsDoc.accounts.map((a) => [a.id, a]));
+    /** @type {typeof accountsDoc.accounts} */
+    const next = [];
+    const seen = new Set();
+    for (const rawId of orderedIds) {
+      const id = String(rawId || '').trim();
+      if (!id || seen.has(id)) continue;
+      const found = byId.get(id);
+      if (found) {
+        seen.add(id);
+        next.push(found);
+      }
+    }
+    for (const acc of accountsDoc.accounts) {
+      if (!seen.has(acc.id)) {
+        seen.add(acc.id);
+        next.push(acc);
+      }
+    }
+    const changed = next.length === accountsDoc.accounts.length
+      && next.some((acc, idx) => acc.id !== accountsDoc.accounts[idx]?.id);
+    if (!changed) {
+      return listAccounts();
+    }
+    accountsDoc.accounts = next;
+    saveAccountsDoc();
+    return listAccounts();
+  }
+
   function getOriginalDeviceProfile() {
     return readJsonSafe(originalDeviceFile, null);
   }
@@ -787,6 +825,7 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
     upsertAccount,
     saveAccountToken,
     deleteAccounts,
+    reorderAccounts,
     setActiveAccount,
     setAccountWeight,
     updateAccountQuota,

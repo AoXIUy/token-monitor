@@ -284,8 +284,8 @@ test('Home lists every Antigravity model-group window under its group and period
   const windows = [
     { kind: 'session', label: 'Gemini 5-hour', usedPercent: 25, resetDescription: '4h' },
     { kind: 'weekly', label: 'Gemini weekly', usedPercent: 90, resetDescription: '6d' },
-    { kind: 'session', label: 'Claude/GPT 5-hour', usedPercent: 40 },
-    { kind: 'weekly', label: 'Claude/GPT weekly', usedPercent: 30 }
+    { kind: 'session', label: 'Claude 5-hour', usedPercent: 40 },
+    { kind: 'weekly', label: 'Claude weekly', usedPercent: 30 }
   ];
   const hiddenGroup = windows.slice(2).map((window) => limitUsageItemId(window, 'antigravity'));
   const { translate, MESSAGES } = require('../../src/electron/renderer/i18n');
@@ -308,7 +308,7 @@ test('Home lists every Antigravity model-group window under its group and period
   assert.deepEqual(allRows[0].windows.map((window) => window.label), windows.map((window) => window.label));
   const allMetrics = renderHomeWindows(allRows[0].windows, {}, '', 'antigravity');
   assert.deepEqual(allMetrics.map((metric) => homeRowParts(metric).label.textContent),
-    ['Gemini 5-hour', 'Gemini Weekly', 'Claude/GPT 5-hour', 'Claude/GPT Weekly']);
+    ['Gemini 5-hour', 'Gemini Weekly', 'Claude 5-hour', 'Claude Weekly']);
   assert.deepEqual(allMetrics.map((metric) => homeRowParts(metric).reset?.textContent ?? null), ['Reset 4h', 'Reset 6d', null, null],
     'a window without reset information draws no reset cell');
   const legacy = resolveHomeRows([{ provider: 'antigravity', status: 'ok', windows: [

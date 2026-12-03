@@ -769,7 +769,7 @@ function quotaGroupName(displayName) {
   const name = typeof displayName === 'string' ? displayName.trim().replace(/\s+/g, ' ') : '';
   const lower = name.toLowerCase();
   if (/^gemini(?:\s+models)?$/.test(lower)) return 'Gemini';
-  if (/^claude\s*(?:and|&|\/)\s*gpt(?:\s+models)?$/.test(lower)) return 'Claude/GPT';
+  if (/^claude(?:\s*(?:and|&|\/)\s*(?:gpt|3p))?(?:\s+models)?$/.test(lower)) return 'Claude';
   if (lower === 'gemini 4 argon') return 'Gemini 4 Argon';
   if (!name) return 'Quota';
   // RPC and OAuth can report different subsets. Derive the same shortened

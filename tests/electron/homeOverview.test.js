@@ -1485,14 +1485,14 @@ test('Home lists Antigravity disabled grouped lanes without a meter, like the Li
   const lane = (kind, label, remainingPercent, extra = {}) => ({ kind, label, remainingPercent, resetsAt: '2026-10-06T00:00:00Z', ...extra });
   const windows = [
     lane('session', 'Gemini 5-hour', 64),
-    lane('session', 'Claude/GPT 5-hour', null, { showMeter: false }),
-    lane('weekly', 'Claude/GPT weekly', null, { showMeter: false })
+    lane('session', 'Claude 5-hour', null, { showMeter: false }),
+    lane('weekly', 'Claude weekly', null, { showMeter: false })
   ];
   const [row] = homeLimitAccounts([{ providerId: 'antigravity', windows }]);
   assert.deepEqual(row.windows.map((window) => [window.label, window.remainingPercent, window.showMeter]), [
     ['Gemini 5-hour', 64, true],
-    ['Claude/GPT 5-hour', null, false],
-    ['Claude/GPT weekly', null, false]
+    ['Claude 5-hour', null, false],
+    ['Claude weekly', null, false]
   ]);
   // An account whose lanes are all disabled still appears.
   assert.equal(homeLimitAccounts([{ providerId: 'antigravity', windows: windows.slice(1) }]).length, 1);

@@ -295,7 +295,7 @@ test('Antigravity offers each group once alongside its individual quota windows'
     const settings = { edgeDockItems: [{ type: 'limit', provider: 'antigravity', hiddenAccounts: ['hidden'] }] };
     const gemini = { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 85 };
     const weekly = { kind: 'weekly', label: 'Gemini weekly', remainingPercent: 55 };
-    const claude = { kind: 'session', label: 'Claude/GPT 5-hour', remainingPercent: 0 };
+    const claude = { kind: 'session', label: 'Claude 5-hour', remainingPercent: 0 };
     const argon = { kind: 'session', label: 'Gemini 4 Argon 5-hour', remainingPercent: 50 };
     const rows = [
       { provider: 'antigravity', accountKey: 'first', windows: [gemini, weekly, claude] },
@@ -317,7 +317,9 @@ test('Antigravity offers each group once alongside its individual quota windows'
     composer.render();
     const select = findSelect(root);
     assert.deepEqual(select.children.map((option) => option.textContent),
-      ['Automatic', 'Gemini (group)', 'Claude/GPT (group)', 'Gemini 5-hour', 'Gemini weekly', 'Claude/GPT 5-hour']);
+      ['Automatic', 'Gemini (group)', 'Claude (group)', 'Gemini 5-hour', 'Gemini weekly', 'Claude 5-hour']);
+    assert.equal(itemsApi.antigravityGroupLabel(JSON.stringify(['group', 'Claude/GPT'])), 'Claude');
+    assert.equal(itemsApi.antigravityGroupKey({ kind: 'session', label: 'Claude/GPT 5-hour' }), JSON.stringify(['group', 'Claude']));
     select.value = select.children[1].value;
     select.listeners.change();
     assert.equal(settings.edgeDockItems[0].windowKey, JSON.stringify(['group', 'Gemini']));

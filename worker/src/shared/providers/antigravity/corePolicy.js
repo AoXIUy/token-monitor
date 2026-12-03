@@ -5,11 +5,13 @@
 'use strict';
 
 const GROUPED_QUOTA_LABEL = /^(.+) (?:5-hour|weekly)$/i;
-const QUOTA_GROUP_ORDER = ['gemini', 'gemini 4 argon', 'claude/gpt'];
+const QUOTA_GROUP_ORDER = ['gemini', 'gemini 4 argon', 'claude'];
 
 /** @param {string} name */
 function quotaGroupRank(name) {
-  const rank = QUOTA_GROUP_ORDER.indexOf(name.toLowerCase());
+  const lower = name.toLowerCase();
+  const normalized = /^claude(?:\s*(?:and|&|\/)\s*(?:gpt|3p))?(?:\s+models)?$/.test(lower) ? 'claude' : lower;
+  const rank = QUOTA_GROUP_ORDER.indexOf(normalized);
   return rank < 0 ? QUOTA_GROUP_ORDER.length : rank;
 }
 

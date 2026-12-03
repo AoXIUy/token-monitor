@@ -49,6 +49,8 @@ test('Gemini 4 codename extraction and group matching isolate argon from non-Ult
   assert.equal(quota.extractGemini4Codename('gemini-4-pro-high'), null);
   assert.equal(quota.isModelCompliantWithBaseline('gemini-2.5-pro'), false);
   assert.equal(quota.isModelCompliantWithBaseline('gemini-3.1-pro-high'), true);
+  assert.equal(quota.isModelCompliantWithBaseline('gpt-oss-120b'), false);
+  assert.equal(quota.isModelCompliantWithBaseline('gpt-oss-120b-medium'), false);
 
   const groups = [
     { displayName: 'Claude & 3P', buckets: [{ bucketId: 'claude-5h', remainingFraction: 0.7 }] },
@@ -56,6 +58,8 @@ test('Gemini 4 codename extraction and group matching isolate argon from non-Ult
   ];
   const freeArgon = quota.matchQuotaGroupForModel(groups, 'gemini-4.0-argon-high', false, ['argon']);
   assert.equal(freeArgon.kind, 'skipUnauthorized');
+  const retiredGpt = quota.matchQuotaGroupForModel(groups, 'gpt-oss-120b', false, ['argon']);
+  assert.equal(retiredGpt.kind, 'skipUnauthorized');
   const claudeMatch = quota.matchQuotaGroupForModel(groups, 'claude-sonnet-4-6', false, ['argon']);
   assert.equal(claudeMatch.kind, 'matched');
   assert.equal(claudeMatch.group.displayName, 'Claude & 3P');
@@ -358,12 +362,7 @@ test('fetchAccountQuota and resolveEffectiveModelQuota prefer RetrieveUserQuotaS
     percentage: 66,
     resetTime: '2026-12-05T05:16:02Z'
   });
-  assert.deepEqual(byName.get('gpt-oss-120b-medium'), {
-    name: 'gpt-oss-120b-medium',
-    displayName: 'GPT-OSS 120B (Medium)',
-    percentage: 66,
-    resetTime: '2026-12-05T05:16:02Z'
-  });
+  assert.equal(byName.has('gpt-oss-120b-medium'), false);
   assert.deepEqual(byName.get('gemini-4-neon-high'), {
     name: 'gemini-4-neon-high',
     displayName: 'Gemini 4 Neon (High)',
@@ -460,7 +459,8 @@ test('selectModelsForManualWarmup and warmupModelDirectly target direct v1intern
       { name: 'gemini-3-flash', percentage: 99 },
       { name: 'gemini-3.8-flash', percentage: 82 },
       { name: 'gemini-4-neon-thinking', percentage: 82 },
-      { name: 'claude-sonnet-4-6', percentage: 50 }
+      { name: 'claude-sonnet-4-6', percentage: 50 },
+      { name: 'gpt-oss-120b', percentage: 100 }
     ]
   }, { nowMs });
   assert.deepEqual(candidates.map((c) => c.model), ['gemini-3.8-flash']);

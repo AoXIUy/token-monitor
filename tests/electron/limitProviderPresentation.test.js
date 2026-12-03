@@ -104,17 +104,24 @@ test('Codex additional quota display names map gpt-reserve and preserve unknown 
 test('compact Antigravity labels distinguish duplicate periods by model group (classic Home layouts)', () => {
   const windows = [
     { kind: 'session', label: 'Gemini 5-hour' },
-    { kind: 'session', label: 'Claude/GPT 5-hour' }
+    { kind: 'session', label: 'Claude 5-hour' }
   ];
   assert.equal(limitProviderCompactWindowLabel('antigravity', windows[0], windows), 'Gemini');
-  assert.equal(limitProviderCompactWindowLabel('antigravity', windows[1], windows), 'Claude/GPT');
+  assert.equal(limitProviderCompactWindowLabel('antigravity', windows[1], windows), 'Claude');
+  assert.equal(
+    limitProviderCompactWindowLabel('antigravity', { kind: 'session', label: 'Claude/GPT 5-hour' }, [
+      { kind: 'session', label: 'Gemini 5-hour' },
+      { kind: 'session', label: 'Claude/GPT 5-hour' }
+    ]),
+    'Claude'
+  );
   assert.equal(limitProviderCompactWindowLabel('codex', windows[0], windows), '');
   const single = { kind: 'weekly', label: 'Gemini Weekly', usedPercent: 25 };
   assert.equal(limitProviderCompactWindowLabel('antigravity', single, [single]), 'Gemini Weekly');
   assert.equal(limitProviderCompactWindowPeriodLabel('antigravity', single, [single]), '', 'period is already in the main label');
   const grouped = [
     { kind: 'weekly', label: 'Gemini Weekly', usedPercent: 25 },
-    { kind: 'session', label: 'Claude/GPT 5-hour', usedPercent: 25 }
+    { kind: 'session', label: 'Claude 5-hour', usedPercent: 25 }
   ];
   assert.equal(limitProviderCompactWindowPeriodLabel('antigravity', grouped[0], grouped), 'Weekly');
   assert.equal(limitProviderCompactWindowLabel('antigravity', null), '');
@@ -123,7 +130,8 @@ test('compact Antigravity labels distinguish duplicate periods by model group (c
 
 test('Home labels name each Antigravity model group with its period', () => {
   assert.equal(limitProviderHomeWindowLabel('antigravity', { kind: 'session', label: 'Gemini 5-hour' }), 'Gemini 5-hour');
-  assert.equal(limitProviderHomeWindowLabel('antigravity', { kind: 'weekly', label: 'Claude/GPT weekly' }), 'Claude/GPT Weekly');
+  assert.equal(limitProviderHomeWindowLabel('antigravity', { kind: 'weekly', label: 'Claude weekly' }), 'Claude Weekly');
+  assert.equal(limitProviderHomeWindowLabel('antigravity', { kind: 'weekly', label: 'Claude/GPT weekly' }), 'Claude Weekly');
   assert.equal(limitProviderHomeWindowLabel('antigravity', { kind: 'weekly', label: 'Gemini Pro' }), 'Gemini Pro', 'a legacy pool keeps its name');
   assert.equal(limitProviderHomeWindowLabel('zai', { kind: 'daily', label: 'GLM-5 daily' }), 'GLM-5 daily');
   assert.equal(limitProviderHomeWindowLabel('codex', { kind: 'session', label: 'Gemini 5-hour' }), '');
@@ -134,6 +142,10 @@ test('Antigravity quota presentation parses grouped period labels once', () => {
   assert.deepEqual(antigravityQuotaWindow({ kind: 'session', label: 'Gemini 5-hour' }), {
     groupLabel: 'Gemini',
     windowLabel: '5-hour'
+  });
+  assert.deepEqual(antigravityQuotaWindow({ kind: 'weekly', label: 'Claude/GPT weekly' }), {
+    groupLabel: 'Claude',
+    windowLabel: 'Weekly'
   });
   assert.deepEqual(antigravityQuotaWindow({ kind: 'weekly', label: 'Future Group weekly' }), {
     groupLabel: 'Future Group',
@@ -146,8 +158,8 @@ test('compact Antigravity windows surface critical weekly quotas per model group
   const windows = [
     { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 100 },
     { kind: 'weekly', label: 'Gemini weekly', remainingPercent: 0 },
-    { kind: 'session', label: 'Claude/GPT 5-hour', remainingPercent: 20 },
-    { kind: 'weekly', label: 'Claude/GPT weekly', remainingPercent: 80 }
+    { kind: 'session', label: 'Claude 5-hour', remainingPercent: 20 },
+    { kind: 'weekly', label: 'Claude weekly', remainingPercent: 80 }
   ];
 
   assert.deepEqual(limitProviderCompactWindows('antigravity', windows), [windows[1], windows[2]]);
@@ -157,7 +169,7 @@ test('compact Antigravity windows keep 5-hour primary until weekly is critical w
   const aboveCritical = [
     { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 60 },
     { kind: 'weekly', label: 'Gemini weekly', remainingPercent: 30 },
-    { kind: 'session', label: 'Claude/GPT 5-hour', remainingPercent: 80 }
+    { kind: 'session', label: 'Claude 5-hour', remainingPercent: 80 }
   ];
   const critical = [
     { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 60 },
@@ -170,7 +182,7 @@ test('compact Antigravity windows keep 5-hour primary until weekly is critical w
 });
 
 test('compact Antigravity single groups retain both periods in session-first order', () => {
-  for (const group of ['Gemini', 'Claude/GPT', 'Future Group']) {
+  for (const group of ['Gemini', 'Claude', 'Future Group']) {
     for (const remainingPercent of [80, 10, 0, null]) {
       const weekly = { kind: 'weekly', label: `${group} weekly`, remainingPercent };
       const session = { kind: 'session', label: `${group} 5-hour`, remainingPercent: 60 };
@@ -206,7 +218,7 @@ test('compact Antigravity retains the two tightest groups when more than two are
   const windows = [
     { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 70 },
     { kind: 'weekly', label: 'Gemini weekly', remainingPercent: 5 },
-    { kind: 'session', label: 'Claude/GPT 5-hour', remainingPercent: 20 },
+    { kind: 'session', label: 'Claude 5-hour', remainingPercent: 20 },
     { kind: 'weekly', label: 'Gemini 4 Argon weekly', remainingPercent: 10 }
   ];
   const selected = limitProviderCompactWindows('antigravity', windows);
@@ -217,8 +229,8 @@ test('compact Antigravity windows prefer 5-hour on ties and preserve legacy pool
   const grouped = [
     { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 100 },
     { kind: 'weekly', label: 'Gemini weekly', remainingPercent: 100 },
-    { kind: 'session', label: 'Claude/GPT 5-hour', remainingPercent: 100 },
-    { kind: 'weekly', label: 'Claude/GPT weekly', remainingPercent: 100 }
+    { kind: 'session', label: 'Claude 5-hour', remainingPercent: 100 },
+    { kind: 'weekly', label: 'Claude weekly', remainingPercent: 100 }
   ];
   const legacy = [
     { kind: 'session', label: 'Gemini Pro', remainingPercent: 50 },

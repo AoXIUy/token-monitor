@@ -184,8 +184,7 @@ test('antigravityManager formatting, capability inference, and bucket classifica
   });
   assert.deepEqual(JSON.parse(JSON.stringify(pills)), [
     { label: 'Argon', tone: 'violet' },
-    { label: 'Claude 4.6', tone: 'amber' },
-    { label: 'GPT-120B', tone: 'ok' }
+    { label: 'Claude 4.6', tone: 'amber' }
   ]);
 
   const flagshipPills = ctx.inferCapabilityPills({
@@ -214,8 +213,7 @@ test('antigravityManager formatting, capability inference, and bucket classifica
   });
   assert.deepEqual(JSON.parse(JSON.stringify(flagshipPills)), [
     { label: 'Neon', tone: 'violet' },
-    { label: 'Claude 5.5', tone: 'amber' },
-    { label: 'GPT-120B', tone: 'ok' }
+    { label: 'Claude 5.5', tone: 'amber' }
   ]);
 
   const groupOnlyPills = ctx.inferCapabilityPills({
@@ -246,13 +244,15 @@ test('antigravityManager formatting, capability inference, and bucket classifica
     buckets: [{ bucketId: 'gemini-5h' }]
   }), false);
   assert.equal(ctx.normalizeQuotaGroupTitle({ displayName: 'Gemini Models' }), 'Gemini');
-  assert.equal(ctx.normalizeQuotaGroupTitle({ displayName: 'Claude and GPT models' }), 'Claude / GPT');
+  assert.equal(ctx.normalizeQuotaGroupTitle({ displayName: 'Claude and GPT models' }), 'Claude');
+  assert.equal(ctx.normalizeQuotaGroupTitle({ displayName: 'Claude / GPT' }), 'Claude');
+  assert.equal(ctx.normalizeQuotaGroupTitle({ displayName: 'Claude models' }), 'Claude');
   assert.equal(ctx.extractQuotaGroupModelsHint({
     description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Gemini 3.8 Flash'
   }), 'Neon · Carbon · Argon · Hydrogen · 3.8 Flash');
   assert.equal(ctx.extractQuotaGroupModelsHint({
     description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B'
-  }), 'Claude 5.5 · GPT-120B');
+  }), 'Claude 5.5');
   assert.equal(ctx.extractQuotaGroupModelsHint({
     description: 'For paid Pro plans, Argon quota is separate.'
   }), '');
@@ -857,4 +857,118 @@ test('antigravityManager v5.0.5 capability priority, Claude/3P sanitization, and
   assert.deepEqual(sortBy('geminiWeekly'), ['plus-low-g5h-hi-cwk', 'free-hi-g5h-low-cwk']);
   assert.deepEqual(sortBy('claude5h'), ['free-hi-g5h-low-cwk', 'plus-low-g5h-hi-cwk']);
   assert.deepEqual(sortBy('claudeWeekly'), ['plus-low-g5h-hi-cwk', 'free-hi-g5h-low-cwk']);
+});
+
+test('antigravityManager drag-and-drop reorder helpers, sort-mode signature, and drop indicators work cleanly', () => {
+  const js = readRenderer('antigravityManager.js');
+  const css = readRenderer('antigravityManager.css');
+
+  assert.match(js, /addEventListener\('dragstart'/);
+  assert.match(js, /addEventListener\('dragover'/);
+  assert.match(js, /addEventListener\('drop'/);
+  assert.match(js, /agmApi\(\)\.reorderAccounts\(nextIds\)/);
+  assert.match(css, /\.agm-card-drag-handle/);
+  assert.match(css, /\.agm-card\.is-drop-before::before/);
+  assert.match(css, /\.agm-card\.is-drop-after::after/);
+
+  const snippet = [
+    extractFunction(js, 'function filteredAccounts(', '\nconst SVG_NS'),
+    extractFunction(js, 'function effectiveSwitchingId(', '\nasync function deleteSingleAccount(')
+  ].join('\n');
+
+  const ctx = {
+    state: {
+      locale: 'zh-CN',
+      search: '',
+      filter: 'all',
+      sort: 'default',
+      selectedIds: new Set(),
+      expandedModels: new Set(),
+      collapsedModels: new Set(),
+      allModelsExpanded: false,
+      openMoreId: '',
+      confirmDeleteId: '',
+      switchBestBusy: false,
+      switchingId: '',
+      refreshingIds: new Set(),
+      warmingIds: new Set(),
+      manager: {
+        accounts: [
+          { id: 'a', email: 'a@example.com' },
+          { id: 'b', email: 'b@example.com' },
+          { id: 'c', email: 'c@example.com' },
+          { id: 'd', email: 'd@example.com' }
+        ]
+      }
+    },
+    isAbnormalAccount: () => false
+  };
+  vm.runInNewContext(snippet, ctx);
+
+  // Move forward (a -> c moves after c) and backward (c -> a moves before a)
+  assert.deepEqual(Array.from(ctx.computeReorderedAccountIds(['a', 'b', 'c', 'd'], 'a', 'c')), ['b', 'c', 'a', 'd']);
+  assert.deepEqual(Array.from(ctx.computeReorderedAccountIds(['a', 'b', 'c', 'd'], 'c', 'a')), ['c', 'a', 'b', 'd']);
+  assert.deepEqual(Array.from(ctx.computeReorderedAccountIds(['a', 'b', 'c', 'd'], 'a', 'b')), ['b', 'a', 'c', 'd']);
+  assert.equal(ctx.computeReorderedAccountIds(['a', 'b'], 'a', 'a'), null);
+  assert.equal(ctx.computeReorderedAccountIds(['a', 'b'], 'a', 'missing'), null);
+
+  // Reordering allowed only on default sort with >1 accounts, and card signature reflects mode transition
+  assert.equal(ctx.canReorderAccounts(), true);
+  const sigDefault = ctx.buildCardSignature(ctx.state.manager.accounts[0], []);
+  ctx.state.sort = 'quota';
+  assert.equal(ctx.canReorderAccounts(), false);
+  const sigQuota = ctx.buildCardSignature(ctx.state.manager.accounts[0], []);
+  assert.notEqual(sigDefault, sigQuota);
+
+  ctx.state.sort = 'default';
+  ctx.state.manager.accounts = [{ id: 'a', email: 'a@example.com' }];
+  assert.equal(ctx.canReorderAccounts(), false);
+});
+
+test('antigravityManager strips retired GPT models in visibleModelsForAccount and omits GPT in all 7 locales', () => {
+  const js = readRenderer('antigravityManager.js');
+  const html = readRenderer('antigravityManager.html');
+  const i18nJs = readRenderer('i18n.js');
+
+  const visSnippet = [
+    extractFunction(js, 'function isClaudeOr3pGroup(', '\nfunction normalizeQuotaGroupTitle('),
+    extractFunction(js, 'function visibleModelsForAccount(', '\nfunction accountHasModels(')
+  ].join('\n');
+  const visCtx = {
+    state: { manager: { config: { hideClaudeGptQuota: false } } }
+  };
+  vm.runInNewContext(visSnippet, visCtx);
+
+  const visible = visCtx.visibleModelsForAccount({
+    quota: {
+      groups: [
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.9 }] },
+        { displayName: 'Claude and GPT models', buckets: [{ bucketId: 'c-5h', window: '5h', remainingFraction: 0.8 }] }
+      ],
+      models: [
+        { name: 'gemini-4-neon-xhigh' },
+        { name: 'claude-opus-5-5-thinking' },
+        { name: 'gpt-oss-120b' },
+        { name: 'gpt-oss-120b-medium' }
+      ]
+    }
+  });
+  assert.deepEqual(Array.from(visible, (m) => m.name), ['gemini-4-neon-xhigh', 'claude-opus-5-5-thinking']);
+
+  assert.equal(/\bGPT\b/.test(html), false);
+  const { MESSAGES } = require('../src/electron/renderer/i18n');
+  const keys = [
+    'agManager.autoSwitchScope.primary',
+    'agManager.hideClaudeQuota',
+    'agManager.showClaudeQuota',
+    'agManager.aria.toggleClaudeQuota',
+    'agManager.sort.claude5h',
+    'agManager.sort.claudeWeekly'
+  ];
+  for (const locale of Object.keys(MESSAGES)) {
+    for (const key of keys) {
+      assert.equal(/gpt/i.test(String(MESSAGES[locale][key] || '')), false, `${locale}.${key} should not mention GPT`);
+    }
+  }
+  assert.ok(i18nJs.length > 0);
 });

@@ -64,9 +64,10 @@
     }
     // Keep the original quota pairs in place even when normalization places
     // Argon beside the other Gemini windows. This order belongs to the view.
-    const groupOrder = ['Gemini', 'Claude/GPT', 'Gemini 4 Argon'];
+    const groupOrder = ['Gemini', 'Claude', 'Gemini 4 Argon'];
     const rank = /** @param {any} options0 @returns {any} */ ({ label }) => {
-      const index = groupOrder.indexOf(label);
+      const normalized = label === 'Claude/GPT' ? 'Claude' : label;
+      const index = groupOrder.indexOf(normalized);
       return index < 0 ? groupOrder.length : index;
     };
     return [...groups].map(/** @param {any} entry @returns {any} */ ([label, windows]) => ({ label, windows }))

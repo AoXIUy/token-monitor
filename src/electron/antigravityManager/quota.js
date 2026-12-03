@@ -154,7 +154,7 @@ function classify403Response(status, bodyText) {
   }
 
   // Model-scoped 403 (e.g. model unavailable/forbidden for tier)
-  const modelScopeMatch = lower.match(/\b(claude[a-z0-9._-]*|gemini-[a-z0-9._-]+|gpt-[a-z0-9._-]+)\b/);
+  const modelScopeMatch = lower.match(/\b(claude[a-z0-9._-]*|gemini-[a-z0-9._-]+)\b/);
   if (modelScopeMatch && !BAN_REASON_CODES.some((c) => lower.includes(c)) && !BAN_PHRASES.some((p) => lower.includes(p))) {
     return {
       kind: 'modelForbidden',
@@ -314,6 +314,18 @@ function findGeneralGeminiGroup(groups, knownCodenames) {
 }
 
 /**
+ * Google Antigravity retired GPT/gpt-oss third-party models; exclude them from fetched quotas and warmups.
+ * @param {string} nameLower
+ * @returns {boolean}
+ */
+function isRetiredGptModelName(nameLower) {
+  return nameLower === 'gpt'
+    || nameLower.startsWith('gpt-')
+    || nameLower.startsWith('gpt_')
+    || nameLower.startsWith('openai/');
+}
+
+/**
  * @param {any[]} groups
  * @param {string} nameLower
  * @param {boolean} isUltra
@@ -321,11 +333,14 @@ function findGeneralGeminiGroup(groups, knownCodenames) {
  * @param {{ officialSupported?: boolean }} [options]
  */
 function matchQuotaGroupForModel(groups, nameLower, isUltra, knownCodenames, options = {}) {
+  if (isRetiredGptModelName(nameLower)) {
+    return { kind: 'skipUnauthorized' };
+  }
   const g4Codename = extractGemini4Codename(nameLower);
   const isArgon = g4Codename === 'argon';
-  const isClaudeOrGpt = !g4Codename && (nameLower.startsWith('claude') || nameLower.startsWith('gpt'));
+  const isClaude = !g4Codename && nameLower.startsWith('claude');
 
-  if (isClaudeOrGpt) {
+  if (isClaude) {
     const matched = groups.find((g) => !isDedicatedG4Group(g, knownCodenames) && isClaudeOr3pGroup(g));
     if (matched) return { kind: 'matched', group: matched };
     if (Array.isArray(groups) && groups.some((g) => Array.isArray(g?.buckets) && g.buckets.length > 0)) {
@@ -358,7 +373,8 @@ function isModelCompliantWithBaseline(name) {
   const m = String(name || '').trim().toLowerCase();
   if (!m) return false;
   if (
-    m.includes('-disabled')
+    isRetiredGptModelName(m)
+    || m.includes('-disabled')
     || m.endsWith('_disabled')
     || m.startsWith('chat_')
     || m.startsWith('tab_')
@@ -1010,7 +1026,7 @@ function selectModelsForManualWarmup(freshQuota, options = {}) {
     }
 
     const fallbackSeriesKey = () => {
-      if (lower.startsWith('claude') || lower.startsWith('gpt')) return 'series:claude-3p';
+      if (lower.startsWith('claude')) return 'series:claude-3p';
       const code = extractGemini4Codename(lower);
       if (code) {
         if (code === 'argon' && !isUltra) return null;

@@ -2317,3 +2317,42 @@ test('selectReplacementAccount ranks PLUS strictly above FREE and below PRO at e
   const chosenProOverPlus = selectReplacementAccount([mkAcc('plus', 'PLUS'), mkAcc('pro', 'PRO')], { nowMs });
   assert.equal(chosenProOverPlus.id, 'pro');
 });
+
+test('autoSwitch handles normalized Claude group and window labels alongside legacy Claude/GPT', () => {
+  assert.equal(autoSwitch.localWindowKey({ groupName: 'Claude', period: '5h' }), 'claude|5h');
+  assert.equal(autoSwitch.classifyQuotaGroupFamily('Claude'), 'claude');
+  assert.equal(autoSwitch.classifyQuotaGroupFamily('Claude and GPT models'), 'claude');
+
+  const res = autoSwitch.evaluateLocalQuotaTrigger(
+    {
+      providers: [{
+        provider: 'antigravity',
+        source: 'rpc',
+        sourceDetail: 'cli',
+        status: 'ok',
+        accountEmail: 'claude@example.com',
+        windows: [
+          { kind: 'session', label: 'Gemini 5-hour', usedPercent: 10, windowMinutes: 300, showMeter: true },
+          { kind: 'session', label: 'Claude 5-hour', usedPercent: 100, windowMinutes: 300, showMeter: true },
+          { kind: 'weekly', label: 'Claude weekly', usedPercent: 40, windowMinutes: 10080, showMeter: true }
+        ]
+      }]
+    },
+    { autoSwitchScope: 'primary' },
+    {
+      activeModels: ['claude-opus-5-5-high'],
+      modelCatalog: {
+        groups: [{
+          groupName: 'Claude',
+          displayName: 'Claude and GPT models',
+          description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+          resetTimes: ['2026-12-03T12:00:00Z']
+        }],
+        models: []
+      }
+    }
+  );
+  assert.equal(res.triggered, true);
+  assert.deepEqual(res.exhaustedFamilies, ['claude']);
+  assert.equal(res.triggerLabel, 'Claude 5-hour');
+});

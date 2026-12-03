@@ -62,7 +62,7 @@
             <label class="agm-field">
               <span data-i18n="agManager.autoSwitchScope">Monitored quota pools</span>
               <select id="agmAutoSwitchScopeSelect" class="agm-select">
-                <option value="primary" data-i18n="agManager.autoSwitchScope.primary">Primary (Gemini / Claude·GPT)</option>
+                <option value="primary" data-i18n="agManager.autoSwitchScope.primary">Primary (Gemini / Claude)</option>
                 <option value="any" data-i18n="agManager.autoSwitchScope.any">Any pool (incl. Argon)</option>
                 <option value="all" data-i18n="agManager.autoSwitchScope.all">All pools exhausted</option>
               </select>
@@ -177,8 +177,8 @@
           <option value="quota" data-i18n="agManager.sort.quota">Most quota left</option>
           <option value="gemini5h" data-i18n="agManager.sort.gemini5h">Gemini 5h quota</option>
           <option value="geminiWeekly" data-i18n="agManager.sort.geminiWeekly">Gemini Weekly quota</option>
-          <option value="claude5h" data-i18n="agManager.sort.claude5h">Claude/GPT 5h quota</option>
-          <option value="claudeWeekly" data-i18n="agManager.sort.claudeWeekly">Claude/GPT Weekly quota</option>
+          <option value="claude5h" data-i18n="agManager.sort.claude5h">Claude 5h quota</option>
+          <option value="claudeWeekly" data-i18n="agManager.sort.claudeWeekly">Claude Weekly quota</option>
           <option value="tier" data-i18n="agManager.sort.tier">Plan tier</option>
           <option value="email" data-i18n="agManager.sort.email">Email (A–Z)</option>
           <option value="updated" data-i18n="agManager.sort.updated">Recently updated</option>
@@ -188,8 +188,8 @@
         <span class="agm-toggle-models-chevron" aria-hidden="true">▾</span>
         <span id="agmToggleModelsLabel" data-i18n="agManager.expandAllModels">Expand all models</span>
       </button>
-      <button id="agmToggleClaudeBtn" class="agm-btn agm-toggle-claude-btn" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleClaudeQuota" aria-label="Show or hide Claude / GPT quota">
-        <span id="agmToggleClaudeLabel" data-i18n="agManager.hideClaudeQuota">Hide Claude/GPT</span>
+      <button id="agmToggleClaudeBtn" class="agm-btn agm-toggle-claude-btn" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleClaudeQuota" aria-label="Show or hide Claude quota">
+        <span id="agmToggleClaudeLabel" data-i18n="agManager.hideClaudeQuota">Hide Claude</span>
       </button>
       <div class="agm-batch-bar">
         <label class="agm-select-all">

@@ -10,7 +10,7 @@ const MAX_ACCOUNT_WEIGHT = 100;
 
 const DEDICATED_CODENAME_RE = /\b(argon|neon|hydrogen|carbon|helium|wtu)\b/i;
 const CLAUDE_3P_RE = /\b(claude|gpt|3p)\b/i;
-const CLAUDE_MODEL_NAME_RE = /\b(claude|anthropic|sonnet|opus|haiku|gpt|openai|3p)\b/i;
+const CLAUDE_MODEL_NAME_RE = /\b(claude|anthropic|sonnet|opus|haiku|3p)\b/i;
 const GEMINI_MODEL_NAME_RE = /\b(gemini|orchestrator)\b/i;
 const OPAQUE_MODEL_PLACEHOLDER_RE = /^model_placeholder_/i;
 const WINDOW_5H_RE = /\b(5h|5-hour|five-hour|five hour|session|hour)\b/i;
@@ -77,7 +77,7 @@ function hasDedicatedGemini4Codename(text) {
 /**
  * Classify a quota group or model name into `'gemini'`, `'claude'`, or `'other'`.
  * Dedicated Gemini 4+ codename pools (e.g. Argon) map to `'other'` so `'primary'`
- * scope focuses on general Gemini and Claude/GPT pools, while generic `"Gemini"` /
+ * scope focuses on general Gemini and Claude pools, while generic `"Gemini"` /
  * `"Gemini Models"` group titles stay `'gemini'` even if child bucket IDs mention codenames.
  *
  * @param {string} label

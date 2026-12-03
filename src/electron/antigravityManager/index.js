@@ -1765,6 +1765,15 @@ function createAntigravityManagerService(options) {
     return { ok: true, account: updated };
   }
 
+  /**
+   * @param {string[]} orderedIds
+   */
+  function reorderAccounts(orderedIds) {
+    const accounts = store.reorderAccounts(Array.isArray(orderedIds) ? orderedIds : []);
+    notifyStateChanged(true);
+    return { ok: true, accounts };
+  }
+
   function resolveExistingDesktopStoragePath() {
     const classicPath = deviceProfile.getStoragePath('classic');
     if (classicPath && fs.existsSync(classicPath)) return classicPath;
@@ -1898,6 +1907,7 @@ function createAntigravityManagerService(options) {
     onLocalLimitsUpdated,
     onLocalActivityChanged,
     deleteAccounts,
+    reorderAccounts,
     setAccountDisabled,
     setAccountWeight,
     bindDeviceProfile,

@@ -202,6 +202,7 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     deleteAccounts: (ids) => ipcRenderer.invoke('antigravityManager:deleteAccounts', ids),
     setAccountDisabled: (id, disabled) => ipcRenderer.invoke('antigravityManager:setAccountDisabled', id, disabled),
     setAccountWeight: (id, weight) => ipcRenderer.invoke('antigravityManager:setAccountWeight', id, weight),
+    reorderAccounts: (orderedIds) => ipcRenderer.invoke('antigravityManager:reorderAccounts', orderedIds),
     bindDeviceProfile: (id, mode) => ipcRenderer.invoke('antigravityManager:bindDeviceProfile', id, mode),
     restoreOriginalDevice: () => ipcRenderer.invoke('antigravityManager:restoreOriginalDevice'),
     onState: (callback) => {

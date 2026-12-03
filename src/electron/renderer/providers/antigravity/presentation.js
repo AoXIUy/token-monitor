@@ -19,8 +19,11 @@
         : null;
     const label = String(window?.label || '').trim();
     if (!suffix || !suffix.test(label)) return null;
-    const groupLabel = label.replace(suffix, '').trim();
-    if (!groupLabel) return null;
+    const rawGroupLabel = label.replace(suffix, '').trim();
+    if (!rawGroupLabel) return null;
+    const groupLabel = /^claude(?:\s*(?:and|&|\/)\s*(?:gpt|3p))?(?:\s+models)?$/i.test(rawGroupLabel)
+      ? 'Claude'
+      : rawGroupLabel;
     return { groupLabel, windowLabel: kind === 'session' ? '5-hour' : 'Weekly' };
   }
   /** @param {any} window */

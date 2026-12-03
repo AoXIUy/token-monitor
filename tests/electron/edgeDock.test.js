@@ -2032,7 +2032,7 @@ test('a pinned rail window ignores automatic exhaustion and keeps its identity a
 test('an Antigravity group pin uses only that group across visible accounts', () => {
   const geminiSession = { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 85 };
   const geminiWeekly = { kind: 'weekly', label: 'Gemini weekly', remainingPercent: 55 };
-  const claudeSession = { kind: 'session', label: 'Claude/GPT 5-hour', remainingPercent: 0 };
+  const claudeSession = { kind: 'session', label: 'Claude 5-hour', remainingPercent: 0 };
   const main = provider('antigravity', { accountKey: 'main', windows: [geminiSession, geminiWeekly, claudeSession] });
   const other = provider('antigravity', { accountKey: 'other', windows: [
     { ...geminiSession, remainingPercent: 70 },
@@ -2779,8 +2779,8 @@ test('the card carries the collector record the shared Limits view renders from'
   const windows = [
     { kind: 'session', label: 'Gemini 5-hour', remainingPercent: 90 },
     { kind: 'weekly', label: 'Gemini weekly', remainingPercent: 80 },
-    { kind: 'session', label: 'Claude/GPT 5-hour', remainingPercent: 70 },
-    { kind: 'weekly', label: 'Claude/GPT weekly', remainingPercent: 60 }
+    { kind: 'session', label: 'Claude 5-hour', remainingPercent: 70 },
+    { kind: 'weekly', label: 'Claude weekly', remainingPercent: 60 }
   ];
   const record = provider('antigravity', { windows });
   const [cell] = buildEdgeDockCells({ limits: { providers: [record] } }, {});

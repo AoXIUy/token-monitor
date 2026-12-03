@@ -416,3 +416,54 @@ test('service warmupAccount and mergeQuotaPreservingNewerBuckets handle manual k
   assert.equal(warmupHits, 1);
   assert.equal(warmupProgress.length, 1);
 });
+
+test('store and service reorderAccounts persist custom pool order safely and notify listeners', (t) => {
+  const { createAntigravityManagerService } = require('../src/electron/antigravityManager');
+  const { createAntigravityManagerStore } = require('../src/electron/antigravityManager/store');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-svc-reorder-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  /** @type {any[]} */
+  const pushedStates = [];
+  const service = createAntigravityManagerService({
+    baseDir: dir,
+    onStateChanged: (st) => pushedStates.push(st)
+  });
+  t.after(() => service.stop());
+
+  const seedDir = path.join(dir, 'seed');
+  fs.mkdirSync(path.join(seedDir, 'accounts'), { recursive: true });
+  const futureExp = Math.floor(Date.now() / 1000) + 7200;
+  for (const name of ['alpha', 'bravo', 'charlie', 'delta']) {
+    fs.writeFileSync(path.join(seedDir, 'accounts', `${name}.json`), JSON.stringify({
+      email: `${name}@example.com`,
+      token: { access_token: `ya29.${name}`, refresh_token: `1//${name}`, expiry_timestamp: futureExp }
+    }));
+  }
+  service.importDataDir(seedDir);
+  const initialIds = service.getState().accounts.map((a) => a.id);
+  assert.equal(initialIds.length, 4);
+
+  pushedStates.length = 0;
+  // Partial orderedIds with unknown/duplicate entries preserves unmentioned tail accounts without dropping any
+  const requestedOrder = [initialIds[2], initialIds[0], 'missing-id', initialIds[2], initialIds[3]];
+  const res = service.reorderAccounts(requestedOrder);
+  assert.equal(res.ok, true);
+  assert.deepEqual(
+    res.accounts.map((a) => a.id),
+    [initialIds[2], initialIds[0], initialIds[3], initialIds[1]]
+  );
+  assert.equal(pushedStates.length, 1);
+  assert.deepEqual(
+    pushedStates[0].accounts.map((a) => a.id),
+    [initialIds[2], initialIds[0], initialIds[3], initialIds[1]]
+  );
+
+  // Reloading store from disk preserves the reordered pool sequence
+  const reloadedStore = createAntigravityManagerStore({ baseDir: dir });
+  assert.deepEqual(
+    reloadedStore.listAccounts().map((a) => a.id),
+    [initialIds[2], initialIds[0], initialIds[3], initialIds[1]]
+  );
+});

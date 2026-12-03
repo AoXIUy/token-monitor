@@ -11749,6 +11749,7 @@ app.whenReady().then(() => {
   ipcMain.handle('antigravityManager:deleteAccounts', (_event, ids) => ensureAntigravityManagerService().deleteAccounts(Array.isArray(ids) ? ids : []));
   ipcMain.handle('antigravityManager:setAccountDisabled', (_event, id, disabled) => ensureAntigravityManagerService().setAccountDisabled(id, disabled));
   ipcMain.handle('antigravityManager:setAccountWeight', (_event, id, weight) => ensureAntigravityManagerService().setAccountWeight(id, weight));
+  ipcMain.handle('antigravityManager:reorderAccounts', (_event, orderedIds) => ensureAntigravityManagerService().reorderAccounts(Array.isArray(orderedIds) ? orderedIds : []));
   ipcMain.handle('antigravityManager:bindDeviceProfile', (_event, id, mode) => ensureAntigravityManagerService().bindDeviceProfile(id, mode));
   ipcMain.handle('antigravityManager:restoreOriginalDevice', () => ensureAntigravityManagerService().restoreOriginalDevice());
   app.on('activate', () => {

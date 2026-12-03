@@ -265,3 +265,27 @@ test('sanitizeAntigravityManagerSnapshot normalizes explicit PLUS and g1-plus-ti
   assert.equal(clean.accounts[0].subscriptionTier, 'PLUS');
   assert.equal(clean.accounts[1].subscriptionTier, 'PLUS');
 });
+
+test('sanitizeAntigravityManagerSnapshot strips retired Antigravity GPT models while keeping Gemini and Claude', () => {
+  const clean = sanitizeAntigravityManagerSnapshot({
+    deviceId: 'host-no-gpt',
+    accounts: [
+      {
+        id: 'acc-live',
+        email: 'live@example.com',
+        quota: {
+          models: [
+            { name: 'gemini-4-neon-preview', displayName: 'Gemini 4 Neon', percentage: 95, resetTime: '' },
+            { name: 'claude-opus-5-5-thinking', displayName: 'Claude Opus 5.5', percentage: 80, resetTime: '' },
+            { name: 'gpt-oss-120b-medium', displayName: 'GPT OSS 120B', percentage: 100, resetTime: '' },
+            { name: 'openai/gpt-oss-120b', displayName: 'GPT OSS 120B', percentage: 100, resetTime: '' }
+          ]
+        }
+      }
+    ]
+  });
+  assert.deepEqual(
+    clean.accounts[0].quota.models.map((m) => m.name),
+    ['gemini-4-neon-preview', 'claude-opus-5-5-thinking']
+  );
+});

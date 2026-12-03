@@ -58,8 +58,14 @@
   // A pinned window and a hidden usage item name a row the same way.
   const { limitWindowKey, limitWindowKeys, normalizeWindowKey } = usageItems;
 
+  function normalizeAntigravityGroupLabel(label) {
+    const clean = String(label || '').trim();
+    if (!clean) return '';
+    return /^claude(?:\s*(?:and|&|\/)\s*(?:gpt|3p))?(?:\s+models)?$/i.test(clean) ? 'Claude' : clean;
+  }
+
   function antigravityGroupKey(window) {
-    const label = antigravity.antigravityQuotaWindow(window)?.groupLabel;
+    const label = normalizeAntigravityGroupLabel(antigravity.antigravityQuotaWindow(window)?.groupLabel);
     return label ? JSON.stringify(['group', label]) : '';
   }
 
@@ -67,7 +73,7 @@
     if (typeof key !== 'string' || key.length > 400 || !key.startsWith('["group",')) return '';
     try {
       const parts = JSON.parse(key);
-      return parts.length === 2 && typeof parts[1] === 'string' ? parts[1].trim() : '';
+      return parts.length === 2 && typeof parts[1] === 'string' ? normalizeAntigravityGroupLabel(parts[1]) : '';
     } catch (_) {
       return '';
     }

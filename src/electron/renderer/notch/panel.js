@@ -920,7 +920,7 @@
         row.dataset.key = JSON.stringify([reading.window.kind, reading.window.label]);
         const tone = appearance().notchWarnColors === true ? severity(reading.remaining) : '';
         if (tone) row.dataset.tone = tone;
-        // Long labels (Antigravity's "Claude/GPT 5-hour") fade and scroll into
+        // Long labels (Antigravity's "Gemini 4 Argon weekly") fade and scroll into
         // view on hover, as session titles do, instead of ending in an ellipsis.
         const label = text('notch-limit-label', windowLabels.limitWindowLabel(entry.provider, reading.window, t('notch.quota')));
         label.dataset.key = JSON.stringify(['notch', 'limits', key, 'window', windowPage, readings.indexOf(reading)]);
