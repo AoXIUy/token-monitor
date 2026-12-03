@@ -182,6 +182,10 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     refreshAccounts: (ids) => ipcRenderer.invoke('antigravityManager:refreshAccounts', ids),
     refreshAll: () => ipcRenderer.invoke('antigravityManager:refreshAll'),
     cancelRefresh: () => ipcRenderer.invoke('antigravityManager:cancelRefresh'),
+    warmupAccount: (id, opts) => ipcRenderer.invoke('antigravityManager:warmupAccount', id, opts),
+    warmupAccounts: (ids, opts) => ipcRenderer.invoke('antigravityManager:warmupAccounts', ids, opts),
+    warmupAll: (opts) => ipcRenderer.invoke('antigravityManager:warmupAll', opts),
+    cancelWarmup: () => ipcRenderer.invoke('antigravityManager:cancelWarmup'),
     switchAccount: (id, targetClient) => ipcRenderer.invoke('antigravityManager:switchAccount', id, targetClient),
     switchBestAccount: (targetClient) => ipcRenderer.invoke('antigravityManager:switchBestAccount', targetClient),
     detectActiveClients: () => ipcRenderer.invoke('antigravityManager:detectActiveClients'),
@@ -209,6 +213,11 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
       const listener = (_event, progress) => { try { callback(progress); } catch (_) {} };
       ipcRenderer.on('antigravityManager:refreshProgress', listener);
       return () => ipcRenderer.removeListener('antigravityManager:refreshProgress', listener);
+    },
+    onWarmupProgress: (callback) => {
+      const listener = (_event, progress) => { try { callback(progress); } catch (_) {} };
+      ipcRenderer.on('antigravityManager:warmupProgress', listener);
+      return () => ipcRenderer.removeListener('antigravityManager:warmupProgress', listener);
     },
     onImportProgress: (callback) => {
       const listener = (_event, progress) => { try { callback(progress); } catch (_) {} };

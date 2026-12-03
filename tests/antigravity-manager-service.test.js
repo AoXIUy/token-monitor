@@ -320,3 +320,99 @@ test('service throttles intermediate batch refresh state pushes instead of emitt
   assert.equal(progressPushCount, 8, 'lightweight progress banner still updates per account');
   assert.ok(statePushCount <= 4, `expected throttled full state pushes (<= 4), got ${statePushCount}`);
 });
+
+test('service warmupAccount and mergeQuotaPreservingNewerBuckets handle manual kicks and stale snapshot protection', async (t) => {
+  const { createAntigravityManagerService } = require('../src/electron/antigravityManager');
+  const { mergeQuotaPreservingNewerBuckets } = require('../src/electron/antigravityManager/store');
+
+  const now = Date.parse('2026-12-03T10:00:00Z');
+  const merged = mergeQuotaPreservingNewerBuckets(
+    {
+      lastUpdatedAt: now - 5_000,
+      groups: [{
+        displayName: 'Gemini',
+        buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.99, resetTime: '2026-12-03T15:00:00Z', observedAt: now - 5_000 }]
+      }]
+    },
+    {
+      lastUpdatedAt: now - 20_000,
+      groups: [{
+        displayName: 'Gemini',
+        buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 1, resetTime: '2026-12-03T09:00:00Z', observedAt: now - 20_000 }]
+      }]
+    },
+    now
+  );
+  assert.equal(merged.groups[0].buckets[0].remainingFraction, 0.99);
+  assert.equal(merged.groups[0].buckets[0].resetTime, '2026-12-03T15:00:00Z');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-svc-warmup-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let warmupHits = 0;
+  /** @type {any[]} */
+  const warmupProgress = [];
+  const service = createAntigravityManagerService({
+    baseDir: dir,
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.includes('loadCodeAssist')) {
+        return new Response(JSON.stringify({ cloudaicompanionProject: 'proj-warm', paidTier: { id: 'g1-plus-tier' } }), { status: 200 });
+      }
+      if (s.includes('fetchAvailableModels')) {
+        return new Response(JSON.stringify({
+          models: {
+            'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: warmupHits > 0 ? 0.99 : 1 } }
+          }
+        }), { status: 200 });
+      }
+      if (s.includes('retrieveUserQuotaSummary')) {
+        return new Response(JSON.stringify({
+          response: {
+            groups: [{
+              displayName: 'Gemini Models',
+              buckets: [{
+                bucketId: 'g-5h',
+                window: '5h',
+                remainingFraction: warmupHits > 0 ? 0.99 : 1,
+                resetTime: warmupHits > 0 ? new Date(Date.now() + 4 * 3600 * 1000).toISOString() : ''
+              }]
+            }]
+          }
+        }), { status: 200 });
+      }
+      if (s.includes('streamGenerateContent') || s.includes('generateContent')) {
+        warmupHits += 1;
+        return new Response('data: {}\n\n', { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    },
+    onWarmupProgress: (p) => warmupProgress.push(p)
+  });
+  t.after(() => service.stop());
+
+  const seedDir = path.join(dir, 'seed');
+  fs.mkdirSync(path.join(seedDir, 'accounts'), { recursive: true });
+  const futureExp = Math.floor(Date.now() / 1000) + 7200;
+  fs.writeFileSync(path.join(seedDir, 'accounts', 'warm.json'), JSON.stringify({
+    email: 'warm@example.com',
+    token: { access_token: 'ya29.warm', refresh_token: '1//warm', expiry_timestamp: futureExp }
+  }));
+  service.importDataDir(seedDir);
+  const accId = service.getState().accounts[0].id;
+
+  const first = await service.warmupAccount(accId);
+  assert.equal(first.ok, true);
+  assert.equal(first.succeeded, 1);
+  assert.equal(warmupHits, 1);
+  assert.equal(first.account.subscriptionTier, 'PLUS');
+  assert.equal(first.account.quota.groups[0].buckets[0].remainingFraction, 0.99);
+
+  // Subsequent warmup skips since all buckets now have future resetTime and <100%
+  const second = await service.warmupAccounts([accId]);
+  assert.equal(second.ok, true);
+  assert.equal(second.skipped, 1);
+  assert.equal(second.triggered, 0);
+  assert.equal(warmupHits, 1);
+  assert.equal(warmupProgress.length, 1);
+});

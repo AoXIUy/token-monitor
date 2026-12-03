@@ -32,6 +32,7 @@ const DEFAULT_CONFIG = Object.freeze({
   autoSwitchCooldownSeconds: 180,
   autoResumeEnabled: true,
   autoResumePrompt: DEFAULT_AUTO_RESUME_PROMPT,
+  hideClaudeGptQuota: false,
   customExecutablePaths: { classic: '', ide: '', cli: '' }
 });
 
@@ -156,6 +157,7 @@ function normalizeConfig(raw) {
     autoSwitchCooldownSeconds: Number.isFinite(cooldownRaw) ? Math.max(30, Math.min(3600, Math.round(cooldownRaw))) : DEFAULT_CONFIG.autoSwitchCooldownSeconds,
     autoResumeEnabled: src.autoResumeEnabled !== false,
     autoResumePrompt: normalizeAutoResumePrompt(src.autoResumePrompt, DEFAULT_CONFIG.autoResumePrompt),
+    hideClaudeGptQuota: src.hideClaudeGptQuota === true,
     customExecutablePaths: {
       classic: typeof customPathsRaw.classic === 'string' ? customPathsRaw.classic.trim() : '',
       ide: typeof customPathsRaw.ide === 'string' ? customPathsRaw.ide.trim() : '',
@@ -226,7 +228,8 @@ function sanitizeAccountMeta(raw) {
   const id = String(raw?.id || '').trim() || `agm-${crypto.randomUUID()}`;
   const quota = raw?.quota && typeof raw.quota === 'object' ? raw.quota : null;
   const subscriptionTier = normalizeSubscriptionTier(
-    raw?.subscriptionTier || quota?.subscriptionTier || quota?.subscription_tier || 'UNKNOWN'
+    raw?.subscriptionTier || quota?.subscriptionTier || quota?.subscription_tier || 'UNKNOWN',
+    quota?.rawTier ?? quota?.raw_tier
   );
   return {
     id,
@@ -256,6 +259,113 @@ function sanitizeAccountMeta(raw) {
     quota,
     createdAt: optionalPositiveNumber(raw?.createdAt) ?? Math.floor(Date.now() / 1000),
     lastUsedAt: nonNegativeTimestamp(raw?.lastUsedAt)
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number}
+ */
+function toEpochMs(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num < 1e12 ? num * 1000 : num;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number}
+ */
+function parseIsoMs(value) {
+  if (typeof value !== 'string' || !value.trim()) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * Prevent older or stale expired quota snapshots from clobbering newer group buckets (#4159).
+ * Fresh non-expired incoming buckets always replace expired previous buckets.
+ *
+ * @param {Record<string, any> | null | undefined} previousQuota
+ * @param {Record<string, any> | null | undefined} nextQuota
+ * @param {number} [nowMs]
+ */
+function mergeQuotaPreservingNewerBuckets(previousQuota, nextQuota, nowMs = Date.now()) {
+  if (!nextQuota || typeof nextQuota !== 'object') return nextQuota;
+  if (nextQuota.isForbidden === true) return nextQuota;
+
+  const incObservedAt = toEpochMs(nextQuota.lastUpdatedAt ?? nextQuota.last_updated) || nowMs;
+  const nextGroups = Array.isArray(nextQuota.groups) ? nextQuota.groups : null;
+  if (!nextGroups || nextGroups.length === 0) return nextQuota;
+
+  const prevObservedFallback = toEpochMs(previousQuota?.lastUpdatedAt ?? previousQuota?.last_updated);
+  const prevGroups = Array.isArray(previousQuota?.groups) ? previousQuota.groups : [];
+  if (prevGroups.length === 0) {
+    return {
+      ...nextQuota,
+      groups: nextGroups.map((/** @type {any} */ group) => ({
+        ...group,
+        buckets: (Array.isArray(group?.buckets) ? group.buckets : []).map((/** @type {any} */ bucket) => ({
+          ...bucket,
+          observedAt: toEpochMs(bucket?.observedAt ?? bucket?.observed_at) || incObservedAt
+        }))
+      }))
+    };
+  }
+
+  /** @param {any} group */
+  const groupKey = (group) => String(group?.displayName ?? group?.display_name ?? '').trim().toLowerCase();
+  /** @param {any} bucket */
+  const bucketKey = (bucket) => String(bucket?.bucketId ?? bucket?.bucket_id ?? bucket?.window ?? '').trim().toLowerCase();
+
+  const mergedGroups = nextGroups.map((/** @type {any} */ group) => {
+    const gKey = groupKey(group);
+    const prevGroup = prevGroups.find((/** @type {any} */ pg) => groupKey(pg) === gKey) || null;
+    const prevBuckets = Array.isArray(prevGroup?.buckets) ? prevGroup.buckets : [];
+    const incomingBuckets = Array.isArray(group?.buckets) ? group.buckets : [];
+
+    const mergedBuckets = incomingBuckets.map((/** @type {any} */ bucket) => {
+      const incomingObserved = toEpochMs(bucket?.observedAt ?? bucket?.observed_at) || incObservedAt;
+      const bKey = bucketKey(bucket);
+      const prevBucket = bKey ? prevBuckets.find((/** @type {any} */ pb) => bucketKey(pb) === bKey) : null;
+      if (!prevBucket) {
+        return { ...bucket, observedAt: incomingObserved };
+      }
+
+      const prevObserved = toEpochMs(prevBucket?.observedAt ?? prevBucket?.observed_at) || prevObservedFallback;
+      const incResetMs = parseIsoMs(bucket?.resetTime ?? bucket?.reset_time);
+      const prevResetMs = parseIsoMs(prevBucket?.resetTime ?? prevBucket?.reset_time);
+      const incExpired = incResetMs > 0 && incResetMs <= nowMs;
+      const prevExpired = prevResetMs > 0 && prevResetMs <= nowMs;
+
+      // Keep newer/unexpired previous bucket if incoming snapshot is already expired and not strictly newer
+      if (incExpired && prevObserved > 0) {
+        if (prevObserved > incomingObserved) {
+          return { ...prevBucket, observedAt: prevObserved };
+        }
+        if (prevObserved === incomingObserved && (!prevExpired || prevResetMs > incResetMs)) {
+          return { ...prevBucket, observedAt: prevObserved };
+        }
+        if (!prevExpired && incObservedAt <= prevObserved) {
+          return { ...prevBucket, observedAt: prevObserved };
+        }
+      }
+      if (prevObserved > incomingObserved && (!prevExpired || incExpired)) {
+        return { ...prevBucket, observedAt: prevObserved };
+      }
+
+      return { ...bucket, observedAt: incomingObserved };
+    });
+
+    return {
+      ...group,
+      buckets: mergedBuckets
+    };
+  });
+
+  return {
+    ...nextQuota,
+    groups: mergedGroups
   };
 }
 
@@ -581,20 +691,21 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
     return getActiveAccounts();
   }
 
-  /**
-   * @param {string} id
-   * @param {Record<string, any>} quota
-   * @param {{ subscriptionTier?: string, name?: string, validationBlocked?: boolean, validationMessage?: string, banned?: boolean, banInfo?: any, forbiddenModels?: string[], disabled?: boolean, disabledReason?: string, disabledAt?: number | null }} [extra]
-   */
+/**
+ * @param {string} id
+ * @param {Record<string, any>} quota
+ * @param {{ subscriptionTier?: string, name?: string, validationBlocked?: boolean, validationMessage?: string, banned?: boolean, banInfo?: any, forbiddenModels?: string[], disabled?: boolean, disabledReason?: string, disabledAt?: number | null }} [extra]
+ */
   function updateAccountQuota(id, quota, extra = {}) {
     const idx = accountsDoc.accounts.findIndex((a) => a.id === id);
     if (idx < 0) return null;
     const current = accountsDoc.accounts[idx];
+    const mergedQuota = mergeQuotaPreservingNewerBuckets(current.quota, quota);
     const next = sanitizeAccountMeta({
       ...current,
       ...extra,
-      quota,
-      subscriptionTier: extra.subscriptionTier || quota?.subscriptionTier || quota?.subscription_tier || current.subscriptionTier
+      quota: mergedQuota,
+      subscriptionTier: extra.subscriptionTier || mergedQuota?.subscriptionTier || mergedQuota?.subscription_tier || current.subscriptionTier
     });
     accountsDoc.accounts[idx] = next;
     saveAccountsDoc();
@@ -692,6 +803,7 @@ module.exports = {
   DEFAULT_CONFIG,
   accountKeyForEmail,
   createAntigravityManagerStore,
+  mergeQuotaPreservingNewerBuckets,
   normalizeConfig,
   sanitizeAccountMeta,
   sanitizeTokenRecord

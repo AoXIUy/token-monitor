@@ -193,4 +193,26 @@ test('stateDb injectTokenToDbAsync writes token and machine IDs in one transacti
   checkDb.close();
   assert.equal(svcMachine, 'mac-id-2');
   assert.equal(storMachine, 'dev-id-2');
+
+  const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+  const oauthRow = verifyDb.prepare('SELECT value FROM ItemTable WHERE key = ?').get('antigravityUnifiedStateSync.oauthToken');
+  const cloudUser = verifyDb.prepare('SELECT value FROM ItemTable WHERE key = ?').get('cloudcode.userState');
+  verifyDb.close();
+  const decodedOAuthTopic = Buffer.from(String(oauthRow?.value || ''), 'base64');
+  assert.ok(decodedOAuthTopic.includes(Buffer.from('authStateWithContextSentinelKey')));
+  assert.ok(decodedOAuthTopic.includes(Buffer.from('"state":"signedIn"')));
+  assert.equal(JSON.parse(String(cloudUser?.value || '{}')).user?.email, 'two@example.com');
+
+  const idePaths = stateDb.getAllCandidateDbPaths('ide', {
+    platform: 'linux',
+    home: '/home/tester',
+    env: {}
+  });
+  const classicPaths = stateDb.getAllCandidateDbPaths('classic', {
+    platform: 'linux',
+    home: '/home/tester',
+    env: {}
+  });
+  assert.ok(idePaths.some((p) => p.includes('AntigravityIDE')));
+  assert.ok(classicPaths.some((p) => p.includes(path.join('.config', 'antigravity', 'User'))));
 });

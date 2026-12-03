@@ -12,7 +12,7 @@ const MAX_BUCKETS_PER_GROUP = 8;
 const MAX_MODELS_PER_ACCOUNT = 64;
 const MAX_FORBIDDEN_MODELS = 64;
 
-const ALLOWED_TIERS = new Set(['FREE', 'PRO', 'ULTRA', 'ENTERPRISE', 'UNKNOWN']);
+const ALLOWED_TIERS = new Set(['FREE', 'PLUS', 'PRO', 'ULTRA', 'ENTERPRISE', 'UNKNOWN']);
 
 /**
  * @param {string} value
@@ -45,17 +45,23 @@ function isPlainObject(value) {
 
 /**
  * @param {unknown} value
- * @returns {'FREE' | 'PRO' | 'ULTRA' | 'ENTERPRISE' | 'UNKNOWN'}
+ * @param {unknown} [fallbackRawTier]
+ * @returns {'FREE' | 'PLUS' | 'PRO' | 'ULTRA' | 'ENTERPRISE' | 'UNKNOWN'}
  */
-function normalizeSubscriptionTier(value) {
+function normalizeSubscriptionTier(value, fallbackRawTier = '') {
   const upper = cleanSingleLine(value, 32).toUpperCase();
-  if (ALLOWED_TIERS.has(upper)) {
-    return /** @type {'FREE' | 'PRO' | 'ULTRA' | 'ENTERPRISE' | 'UNKNOWN'} */ (upper);
+  const fallbackUpper = cleanSingleLine(fallbackRawTier, 64).toUpperCase();
+  if ((!upper || upper === 'UNKNOWN' || upper === 'FREE' || upper.includes('FREE') || upper.includes('STARTER')) && fallbackUpper.includes('PLUS')) {
+    return 'PLUS';
   }
-  if (upper.includes('ULTRA')) return 'ULTRA';
-  if (upper.includes('PRO')) return 'PRO';
-  if (upper.includes('ENTERPRISE') || upper.includes('BUSINESS') || upper.includes('TEAM')) return 'ENTERPRISE';
-  if (upper.includes('FREE') || upper.includes('STANDARD')) return 'FREE';
+  if (ALLOWED_TIERS.has(upper)) {
+    return /** @type {'FREE' | 'PLUS' | 'PRO' | 'ULTRA' | 'ENTERPRISE' | 'UNKNOWN'} */ (upper);
+  }
+  if (upper.includes('ULTRA') || upper.includes('HELIUM')) return 'ULTRA';
+  if (upper.includes('PLUS')) return 'PLUS';
+  if (upper.includes('PRO') || upper.includes('PREMIUM') || upper.includes('ADVANCED')) return 'PRO';
+  if (upper.includes('ENTERPRISE') || upper.includes('BUSINESS') || upper.includes('TEAM') || upper.includes('VERTEX') || upper.startsWith('GCP_')) return 'ENTERPRISE';
+  if (upper.includes('FREE') || upper.includes('STARTER') || upper.includes('STANDARD')) return 'FREE';
   return 'UNKNOWN';
 }
 
@@ -234,7 +240,10 @@ function sanitizeAntigravityManagerSnapshot(raw) {
       accountKey: cleanSingleLine(item.accountKey, 128),
       email: cleanSingleLine(item.email, 256),
       name: cleanSingleLine(item.name, 256),
-      subscriptionTier: normalizeSubscriptionTier(item.subscriptionTier ?? item.quota?.subscriptionTier ?? item.quota?.subscription_tier),
+      subscriptionTier: normalizeSubscriptionTier(
+        item.subscriptionTier ?? item.quota?.subscriptionTier ?? item.quota?.subscription_tier,
+        item.quota?.rawTier ?? item.quota?.raw_tier
+      ),
       disabled: item.disabled === true,
       disabledReason: cleanSingleLine(item.disabledReason, 512),
       banned: item.banned === true,

@@ -2287,3 +2287,33 @@ test('service ignores pre-switch stale LimitsRuntime rows, preserves manualAck a
   assert.equal(claudeActiveSwitch.ok, true);
   assert.equal(claudeActiveSwitch.account.email, 'qiga@example.com');
 });
+
+test('selectReplacementAccount ranks PLUS strictly above FREE and below PRO at equal quota', () => {
+  const { selectReplacementAccount } = require('../src/electron/antigravityManager/autoSwitch');
+  const nowMs = Date.parse('2026-12-03T10:00:00Z');
+  const mkAcc = (id, tier) => ({
+    id,
+    email: `${id}@example.com`,
+    subscriptionTier: tier,
+    disabled: false,
+    banned: false,
+    validationBlocked: false,
+    hasToken: true,
+    weight: 50,
+    quota: {
+      lastUpdatedAt: nowMs,
+      groups: [{
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'g-5h', window: '5h', remainingFraction: 0.8, resetTime: '2026-12-03T15:00:00Z' },
+          { bucketId: 'g-wk', window: 'weekly', remainingFraction: 0.8, resetTime: '2026-12-10T10:00:00Z' }
+        ]
+      }],
+      models: []
+    }
+  });
+  const chosenPlusOverFree = selectReplacementAccount([mkAcc('free', 'FREE'), mkAcc('plus', 'PLUS')], { nowMs });
+  assert.equal(chosenPlusOverFree.id, 'plus');
+  const chosenProOverPlus = selectReplacementAccount([mkAcc('plus', 'PLUS'), mkAcc('pro', 'PRO')], { nowMs });
+  assert.equal(chosenProOverPlus.id, 'pro');
+});

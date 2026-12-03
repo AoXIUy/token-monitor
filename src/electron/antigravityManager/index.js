@@ -45,6 +45,7 @@ const {
  *   taskResumeDeps?: Record<string, any>,
  *   onStateChanged?: (state: any) => void,
  *   onRefreshProgress?: (progress: any) => void,
+ *   onWarmupProgress?: (progress: any) => void,
  *   onImportProgress?: (progress: any) => void,
  *   logger?: { log?: Function, warn?: Function, error?: Function },
  *   schedulerOptions?: { pollMs?: number, startupDelayMs?: number },
@@ -92,9 +93,13 @@ function createAntigravityManagerService(options) {
   /** @type {AbortController | null} */
   let activeRefreshAbort = null;
   /** @type {AbortController | null} */
+  let activeWarmupAbort = null;
+  /** @type {AbortController | null} */
   let activeOAuthAbort = null;
   /** @type {AbortController | null} */
   let activeLocalProbeAbort = null;
+  /** @type {Set<string>} */
+  const warmingAccountIds = new Set();
   /** @type {ReturnType<typeof setTimeout> | null} */
   let hubSyncTimer = null;
   /** @type {ReturnType<typeof setTimeout> | null} */
@@ -434,6 +439,276 @@ function createAntigravityManagerService(options) {
     return true;
   }
 
+  /**
+   * Manually trigger direct upstream minimal-token requests to activate 5h/weekly quota reset cycles
+   * for one account, then refresh its quota snapshot if any model call succeeded.
+   *
+   * @param {string} accountId
+   * @param {{ signal?: AbortSignal, force?: boolean }} [opts]
+   */
+  async function warmupSingleAccountInternal(accountId, opts = {}) {
+    const account = store.getAccount(accountId);
+    if (!account) return { ok: false, error: 'Account not found', attempted: 0, succeeded: 0, failed: 0, results: [] };
+    if (!quota.isAccountEligibleForWarmup(account)) {
+      const reason = account.disabled
+        ? 'account_disabled'
+        : (account.banned
+            ? 'account_banned'
+            : ((account.validationBlocked || account.quota?.isForbidden) ? 'account_forbidden' : 'no_token'));
+      return { ok: false, skipped: true, reason, account, attempted: 0, succeeded: 0, failed: 0, results: [] };
+    }
+    if (warmingAccountIds.has(accountId)) {
+      return { ok: false, error: 'warmup_in_progress', attempted: 0, succeeded: 0, failed: 0, results: [] };
+    }
+
+    warmingAccountIds.add(accountId);
+    notifyStateChanged(false);
+
+    try {
+      let refreshedAcc = account;
+      try {
+        const refreshed = await refreshSingleAccountInternal(accountId, opts.signal);
+        if (refreshed) refreshedAcc = refreshed;
+      } catch (err) {
+        if (opts.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+        notifyStateChanged(true);
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          account: store.getAccount(accountId),
+          attempted: 0,
+          succeeded: 0,
+          failed: 0,
+          results: []
+        };
+      }
+
+      if (!quota.isAccountEligibleForWarmup(refreshedAcc)) {
+        const reason = refreshedAcc.disabled
+          ? 'account_disabled'
+          : (refreshedAcc.banned ? 'account_banned' : 'account_forbidden');
+        return { ok: false, skipped: true, reason, account: refreshedAcc, attempted: 0, succeeded: 0, failed: 0, results: [] };
+      }
+
+      const token = store.getAccountToken(accountId);
+      if (!token || !token.accessToken) {
+        return { ok: false, skipped: true, reason: 'no_token', account: refreshedAcc, attempted: 0, succeeded: 0, failed: 0, results: [] };
+      }
+
+      const candidates = quota.selectModelsForManualWarmup(refreshedAcc.quota, {
+        forbiddenModels: refreshedAcc.forbiddenModels,
+        nowMs: nowMsFn(),
+        force: Boolean(opts.force)
+      });
+      if (candidates.length === 0) {
+        return {
+          ok: true,
+          skipped: true,
+          reason: 'already_active',
+          account: refreshedAcc,
+          attempted: 0,
+          succeeded: 0,
+          failed: 0,
+          results: []
+        };
+      }
+
+      let attempted = 0;
+      let succeeded = 0;
+      let failed = 0;
+      let lastError = '';
+      /** @type {Array<{ seriesKey: string, model: string, ok: boolean, status?: number, error?: string }>} */
+      const results = [];
+
+      for (const candidate of candidates) {
+        if (opts.signal?.aborted) break;
+        attempted += 1;
+        const res = await quota.warmupModelDirectly({
+          accessToken: String(token.accessToken || ''),
+          projectId: String(token.projectId || ''),
+          modelName: candidate.model,
+          deps: {
+            fetch: options.fetch,
+            healthTracker,
+            signal: opts.signal,
+            nowMs: nowMsFn
+          }
+        });
+        results.push({
+          seriesKey: candidate.seriesKey,
+          model: candidate.model,
+          ok: res.ok === true,
+          status: res.status,
+          error: res.error
+        });
+        if (res.ok) {
+          succeeded += 1;
+          continue;
+        }
+        failed += 1;
+        if (res.error) lastError = res.error;
+
+        const cls = res.classification;
+        if (cls?.kind === 'validationRequired') {
+          store.updateAccountQuota(accountId, refreshedAcc.quota || {}, {
+            validationBlocked: true,
+            validationMessage: cls.message || ''
+          });
+          break;
+        }
+        if (cls?.kind === 'banned') {
+          store.updateAccountQuota(accountId, refreshedAcc.quota || {}, {
+            banned: true,
+            banInfo: cls.banInfo || null
+          });
+          break;
+        }
+        if (res.isRetired || cls?.kind === 'modelForbidden') {
+          const scope = String(cls?.modelScope || candidate.model || '').trim().toLowerCase();
+          if (scope) {
+            const latest = store.getAccount(accountId);
+            store.updateAccountQuota(accountId, latest?.quota || refreshedAcc.quota || {}, {
+              forbiddenModels: [...new Set([...(latest?.forbiddenModels || []), scope])]
+            });
+          }
+        }
+      }
+
+      if (succeeded > 0 && !opts.signal?.aborted) {
+        try {
+          await refreshSingleAccountInternal(accountId, opts.signal);
+        } catch (err) {
+          if (opts.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+        }
+      }
+
+      const finalAccount = store.getAccount(accountId);
+      const ok = succeeded > 0;
+      return {
+        ok,
+        skipped: false,
+        reason: ok ? '' : (lastError || 'warmup_failed'),
+        error: ok ? undefined : (lastError || 'Warmup failed'),
+        account: finalAccount,
+        attempted,
+        succeeded,
+        failed,
+        results
+      };
+    } finally {
+      warmingAccountIds.delete(accountId);
+      notifyStateChanged(true);
+    }
+  }
+
+  /**
+   * @param {string} accountId
+   * @param {{ force?: boolean }} [opts]
+   */
+  async function warmupAccount(accountId, opts = {}) {
+    try {
+      return await warmupSingleAccountInternal(accountId, opts);
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+        attempted: 0,
+        succeeded: 0,
+        failed: 0,
+        results: []
+      };
+    }
+  }
+
+  /**
+   * @param {string[]} [targetIds]
+   * @param {{ force?: boolean }} [opts]
+   */
+  async function warmupAccounts(targetIds = [], opts = {}) {
+    if (activeWarmupAbort) {
+      return { ok: false, error: 'warmup_in_progress' };
+    }
+    const cfg = store.getConfig();
+    const all = store.listAccounts();
+    const idSet = Array.isArray(targetIds) && targetIds.length > 0 ? new Set(targetIds) : null;
+    const targets = all.filter((a) => (!idSet || idSet.has(a.id)) && quota.isAccountEligibleForWarmup(a));
+    if (targets.length === 0) {
+      return {
+        ok: true,
+        total: 0,
+        success: 0,
+        failed: 0,
+        skipped: 0,
+        triggered: 0,
+        attemptedModels: 0,
+        succeededModels: 0
+      };
+    }
+
+    const controller = new AbortController();
+    activeWarmupAbort = controller;
+    notifyStateChanged(false);
+
+    let skipped = 0;
+    let attemptedModels = 0;
+    let succeededModels = 0;
+
+    try {
+      const stats = await quota.runSlidingWindowBatch(targets, {
+        concurrency: Math.max(1, Math.min(3, Number(cfg.refreshConcurrency) || 3)),
+        slideDelaySecs: Math.max(0, Math.min(2, Number(cfg.refreshSlideDelaySecs) || 0)),
+        signal: controller.signal,
+        onProgress: (p) => {
+          try {
+            options.onWarmupProgress?.({
+              current: p.current,
+              total: p.total,
+              success: p.success,
+              failed: p.failed,
+              skipped,
+              triggered: Math.max(0, p.success - skipped),
+              currentEmail: p.item?.email || ''
+            });
+          } catch (_) {}
+          notifyBatchRefreshStateThrottled();
+        },
+        worker: async (acc) => {
+          const res = await warmupSingleAccountInternal(acc.id, {
+            signal: controller.signal,
+            force: Boolean(opts.force)
+          });
+          attemptedModels += Number(res.attempted || 0);
+          succeededModels += Number(res.succeeded || 0);
+          if (res.skipped) {
+            skipped += 1;
+            return true;
+          }
+          return res.ok === true;
+        }
+      });
+      return {
+        ok: !controller.signal.aborted,
+        aborted: controller.signal.aborted,
+        total: stats.total,
+        success: stats.success,
+        failed: stats.failed,
+        skipped,
+        triggered: Math.max(0, stats.success - skipped),
+        attemptedModels,
+        succeededModels
+      };
+    } finally {
+      if (activeWarmupAbort === controller) activeWarmupAbort = null;
+      notifyStateChanged(true);
+    }
+  }
+
+  function cancelWarmup() {
+    if (!activeWarmupAbort) return false;
+    activeWarmupAbort.abort();
+    return true;
+  }
+
   const scheduler = createAntigravityManagerScheduler({
     getConfig: () => store.getConfig(),
     getAccountCount: () => store.listAccounts().filter((a) => !a.disabled && !a.banned && a.hasToken).length,
@@ -484,6 +759,8 @@ function createAntigravityManagerService(options) {
     return {
       ...store.getStateForRenderer(),
       isRefreshing: scheduler.isRefreshing(),
+      isWarming: warmingAccountIds.size > 0 || activeWarmupAbort !== null,
+      warmingAccountIds: [...warmingAccountIds],
       lastRefreshAt: scheduler.getLastRefreshTimestamp(),
       isSwitching: switching,
       switchingAccountId,
@@ -1593,6 +1870,7 @@ function createAntigravityManagerService(options) {
       hubSyncTimer = null;
     }
     activeRefreshAbort?.abort();
+    activeWarmupAbort?.abort();
     activeOAuthAbort?.abort();
   }
 
@@ -1604,6 +1882,9 @@ function createAntigravityManagerService(options) {
     refreshAccounts,
     refreshAccount,
     cancelRefresh,
+    warmupAccounts,
+    warmupAccount,
+    cancelWarmup,
     startOAuthLogin,
     cancelOAuthLogin,
     importFromString,

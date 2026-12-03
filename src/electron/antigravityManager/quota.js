@@ -1,10 +1,13 @@
 // @ts-check
 'use strict';
 
+const crypto = require('node:crypto');
 const { ensureFreshToken } = require('./oauth');
 const { normalizeSubscriptionTier } = require('../../shared/antigravityManagerProtocol');
 
-const KNOWN_STABLE_VERSION = '2.35.2';
+const KNOWN_STABLE_VERSION = '4.3.0';
+const OFFICIAL_HUB_VERSION = '2.34.0';
+const OFFICIAL_HUB_CL = '1026637980';
 
 const CLOUD_CODE_LOAD_PROJECT_ENDPOINTS = Object.freeze([
   'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
@@ -21,6 +24,16 @@ const QUOTA_API_ENDPOINTS = Object.freeze([
 const QUOTA_SUMMARY_ENDPOINTS = Object.freeze([
   'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
   'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary'
+]);
+
+const V1_INTERNAL_STREAM_ENDPOINTS = Object.freeze([
+  'https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse',
+  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent?alt=sse'
+]);
+
+const V1_INTERNAL_GENERATE_ENDPOINTS = Object.freeze([
+  'https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent',
+  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:generateContent'
 ]);
 
 const BAN_REASON_CODES = Object.freeze([
@@ -56,7 +69,7 @@ const GENERIC_GEMINI_ROLE_TOKENS = new Set([
 function defaultEgressUserAgent(platform = process.platform, arch = process.arch) {
   const osPart = platform === 'win32' ? 'windows' : platform;
   const archPart = arch === 'x64' ? 'amd64' : arch;
-  return `antigravity/hub/${KNOWN_STABLE_VERSION} ${osPart}/${archPart}`;
+  return `antigravity/hub/${OFFICIAL_HUB_VERSION} (aidev_client; os_type=${osPart}; arch=${archPart}; cl=${OFFICIAL_HUB_CL})`;
 }
 
 /**
@@ -314,7 +327,11 @@ function matchQuotaGroupForModel(groups, nameLower, isUltra, knownCodenames, opt
 
   if (isClaudeOrGpt) {
     const matched = groups.find((g) => !isDedicatedG4Group(g, knownCodenames) && isClaudeOr3pGroup(g));
-    return matched ? { kind: 'matched', group: matched } : { kind: 'none' };
+    if (matched) return { kind: 'matched', group: matched };
+    if (Array.isArray(groups) && groups.some((g) => Array.isArray(g?.buckets) && g.buckets.length > 0)) {
+      return { kind: 'skipUnauthorized' };
+    }
+    return { kind: 'none' };
   }
 
   if (g4Codename) {
@@ -519,8 +536,9 @@ async function fetchProjectAndTier(accessToken, deps) {
  * @param {string} accessToken
  * @param {string} projectId
  * @param {{ fetch?: typeof fetch, healthTracker?: EndpointHealthTracker, signal?: AbortSignal, userAgent?: string }} deps
+ * @returns {Promise<{ kind: 'groups', groups: any[] } | { kind: 'blocked', classified: any, rawBody: string } | { kind: 'unavailable', groups: null }>}
  */
-async function fetchQuotaSummary(accessToken, projectId, deps) {
+async function fetchQuotaSummaryOutcome(accessToken, projectId, deps = {}) {
   const fetchFn = deps.fetch || fetch;
   const tracker = deps.healthTracker || new EndpointHealthTracker();
   const ua = deps.userAgent || defaultEgressUserAgent();
@@ -540,6 +558,14 @@ async function fetchQuotaSummary(accessToken, projectId, deps) {
         signal: deps.signal
       });
       if (!response.ok) {
+        if (response.status === 403) {
+          const text = await response.text().catch(() => '');
+          const classified = classify403Response(403, text);
+          if (classified.kind === 'validationRequired' || classified.kind === 'banned') {
+            return { kind: 'blocked', classified, rawBody: text };
+          }
+          break;
+        }
         if (shouldTryNextEndpointForUrl(response.status, url)) {
           tracker.markFailure(url);
           continue;
@@ -549,8 +575,8 @@ async function fetchQuotaSummary(accessToken, projectId, deps) {
       tracker.markSuccess(url);
       const data = await response.json().catch(() => null);
       const summary = data?.response || data?.summary || data;
-      if (!Array.isArray(summary?.groups)) return null;
-      return summary.groups.map((/** @type {any} */ g) => ({
+      if (!Array.isArray(summary?.groups)) return { kind: 'unavailable', groups: null };
+      const groups = summary.groups.map((/** @type {any} */ g) => ({
         displayName: String(g?.displayName || ''),
         description: g?.description ? String(g.description) : '',
         buckets: (Array.isArray(g?.buckets) ? g.buckets : []).flatMap((/** @type {any} */ b) => {
@@ -587,12 +613,23 @@ async function fetchQuotaSummary(accessToken, projectId, deps) {
           }];
         })
       }));
+      return { kind: 'groups', groups };
     } catch (error) {
       if (isAbortError(error, deps.signal)) throw error;
       tracker.markFailure(url);
     }
   }
-  return null;
+  return { kind: 'unavailable', groups: null };
+}
+
+/**
+ * @param {string} accessToken
+ * @param {string} projectId
+ * @param {{ fetch?: typeof fetch, healthTracker?: EndpointHealthTracker, signal?: AbortSignal, userAgent?: string }} deps
+ */
+async function fetchQuotaSummary(accessToken, projectId, deps) {
+  const outcome = await fetchQuotaSummaryOutcome(accessToken, projectId, deps);
+  return outcome.kind === 'groups' ? outcome.groups : null;
 }
 
 /**
@@ -657,8 +694,8 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
   const existingTier = account?.subscriptionTier && account.subscriptionTier !== 'UNKNOWN'
     ? account.subscriptionTier
     : 'UNKNOWN';
-  const subscriptionTier = loadRes.subscriptionTier || existingTier;
   const rawTier = loadRes.rawTier || account?.quota?.rawTier || '';
+  const subscriptionTier = loadRes.subscriptionTier || normalizeSubscriptionTier(existingTier, rawTier);
   const isUltra = subscriptionTier === 'ULTRA';
 
   // 3. fetchAvailableModels (Daily -> Sandbox only)
@@ -725,12 +762,25 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
         }
       }
 
-      const groups = (await fetchQuotaSummary(String(activeToken.accessToken || ''), projectId, {
+      const summaryOutcome = await fetchQuotaSummaryOutcome(String(activeToken.accessToken || ''), projectId, {
         fetch: fetchFn,
         healthTracker: tracker,
         signal: deps.signal,
         userAgent: ua
-      })) || [];
+      });
+      if (summaryOutcome.kind === 'blocked') {
+        const quota = {
+          lastUpdatedAt: nowMs(),
+          isForbidden: true,
+          forbiddenReason: summaryOutcome.classified.message || summaryOutcome.rawBody.slice(0, 512),
+          subscriptionTier,
+          rawTier,
+          groups: account?.quota?.groups || [],
+          models: account?.quota?.models || []
+        };
+        return { ok: true, quota, subscriptionTier, classification: summaryOutcome.classified, token: activeToken };
+      }
+      const groups = summaryOutcome.kind === 'groups' ? summaryOutcome.groups : [];
 
       /** @type {string[]} */
       const knownG4Codenames = [];
@@ -843,22 +893,396 @@ async function runSlidingWindowBatch(items, options) {
   return { total, success, failed };
 }
 
+/**
+ * @param {Record<string, any> | null | undefined} account
+ * @returns {boolean}
+ */
+function isAccountEligibleForWarmup(account) {
+  return Boolean(
+    account
+    && account.hasToken !== false
+    && !account.disabled
+    && !account.banned
+    && !account.validationBlocked
+    && !account.quota?.isForbidden
+  );
+}
+
+/**
+ * Prefer lightweight Flash non-thinking models first when triggering a quota reset window.
+ * @param {string} nameLower
+ * @returns {number}
+ */
+function warmupCandidateRank(nameLower) {
+  if (nameLower.includes('flash') && !nameLower.includes('thinking') && !nameLower.includes('image')) {
+    return 0;
+  }
+  if (!nameLower.includes('thinking') && !nameLower.includes('image') && !nameLower.includes('imagen')) {
+    return 1;
+  }
+  if (nameLower.includes('thinking')) {
+    return 2;
+  }
+  return 3;
+}
+
+/**
+ * Determine whether a quota group has an unactivated 5h/weekly window (100% or missing/expired resetTime)
+ * while still having usable quota (> 0% when active resetTime is in the future).
+ *
+ * @param {Record<string, any> | null | undefined} group
+ * @param {number} [nowMs]
+ * @returns {boolean}
+ */
+function groupNeedsWarmup(group, nowMs = Date.now()) {
+  const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+  const activeBuckets = buckets.filter((/** @type {any} */ b) => (
+    b && b.disabled !== true && typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction)
+  ));
+  if (activeBuckets.length === 0) return false;
+
+  const hasUsableBucket = activeBuckets.some((/** @type {any} */ b) => {
+    if (b.remainingFraction > 0.001) return true;
+    const resetMs = b.resetTime ? Date.parse(String(b.resetTime)) : NaN;
+    return !Number.isFinite(resetMs) || resetMs <= nowMs;
+  });
+  if (!hasUsableBucket) return false;
+
+  const allDepletedWithFutureReset = activeBuckets.every((/** @type {any} */ b) => {
+    const resetMs = b.resetTime ? Date.parse(String(b.resetTime)) : NaN;
+    return b.remainingFraction <= 0.001 && Number.isFinite(resetMs) && resetMs > nowMs;
+  });
+  if (allDepletedWithFutureReset) return false;
+
+  return activeBuckets.some((/** @type {any} */ b) => {
+    if (b.remainingFraction >= 0.999) return true;
+    const resetText = String(b.resetTime || '').trim();
+    if (!resetText) return true;
+    const resetMs = Date.parse(resetText);
+    return !Number.isFinite(resetMs) || resetMs <= nowMs;
+  });
+}
+
+/**
+ * Deduplicate and pick 1 representative model per quota group/series for manual quota cycle activation.
+ *
+ * @param {Record<string, any> | null | undefined} freshQuota
+ * @param {{ forbiddenModels?: string[], nowMs?: number, force?: boolean }} [options]
+ * @returns {Array<{ seriesKey: string, model: string, percentage: number }>}
+ */
+function selectModelsForManualWarmup(freshQuota, options = {}) {
+  const models = Array.isArray(freshQuota?.models) ? freshQuota.models : [];
+  if (models.length === 0) return [];
+
+  const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
+  const force = options.force === true;
+  const forbiddenSet = new Set(
+    (Array.isArray(options.forbiddenModels) ? options.forbiddenModels : [])
+      .map((m) => String(m || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const isUltra = String(freshQuota?.subscriptionTier || freshQuota?.subscription_tier || '').toUpperCase() === 'ULTRA';
+
+  /** @type {string[]} */
+  const knownCodenames = [];
+  for (const m of models) {
+    const code = extractGemini4Codename(String(m?.name || '').toLowerCase());
+    if (code && !knownCodenames.includes(code)) knownCodenames.push(code);
+  }
+
+  const groups = Array.isArray(freshQuota?.quota_groups) && freshQuota.quota_groups.length > 0
+    ? freshQuota.quota_groups
+    : (Array.isArray(freshQuota?.groups) && freshQuota.groups.length > 0 ? freshQuota.groups : null);
+
+  /** @type {Array<{ seriesKey: string, model: string, percentage: number, rank: number }>} */
+  const selected = [];
+
+  for (const m of models) {
+    const name = String(m?.name || '').trim();
+    if (!name || !isModelCompliantWithBaseline(name)) continue;
+    const lower = name.toLowerCase();
+    if (forbiddenSet.has(lower)) continue;
+
+    const pct = Number(m?.percentage ?? 0);
+    if (!Number.isFinite(pct) || pct <= 0) {
+      const resetMs = m?.resetTime ? Date.parse(String(m.resetTime)) : NaN;
+      if (!Number.isFinite(resetMs) || resetMs > nowMs) continue;
+    }
+
+    const fallbackSeriesKey = () => {
+      if (lower.startsWith('claude') || lower.startsWith('gpt')) return 'series:claude-3p';
+      const code = extractGemini4Codename(lower);
+      if (code) {
+        if (code === 'argon' && !isUltra) return null;
+        return `series:g4-${code}`;
+      }
+      if (lower.includes('image') || lower.includes('imagen')) return 'series:gemini-image';
+      if (lower.startsWith('gemini')) return 'series:gemini';
+      return `model:${lower}`;
+    };
+
+    /** @type {string | null} */
+    let seriesKey = null;
+    if (groups) {
+      const match = matchQuotaGroupForModel(groups, lower, isUltra, knownCodenames, { officialSupported: true });
+      if (match.kind === 'skipUnauthorized') continue;
+      if (match.kind === 'matched') {
+        const g = match.group;
+        const activeBuckets = (Array.isArray(g?.buckets) ? g.buckets : []).filter((/** @type {any} */ b) => (
+          b && b.disabled !== true && typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction)
+        ));
+        if (activeBuckets.length > 0) {
+          const allDepletedFuture = activeBuckets.every((/** @type {any} */ b) => {
+            const resetMs = b.resetTime ? Date.parse(String(b.resetTime)) : NaN;
+            return b.remainingFraction <= 0.001 && Number.isFinite(resetMs) && resetMs > nowMs;
+          });
+          if (allDepletedFuture) continue;
+          if (!force && !groupNeedsWarmup(g, nowMs)) continue;
+        } else if (!force) {
+          const resetText = String(m?.resetTime || '').trim();
+          const resetMs = resetText ? Date.parse(resetText) : NaN;
+          if (pct < 100 && resetText && Number.isFinite(resetMs) && resetMs > nowMs) continue;
+        }
+        const g4Code = extractGroupG4Codename(
+          String(g?.displayName || '').toLowerCase(),
+          '',
+          knownCodenames
+        );
+        if (g4Code) seriesKey = `group:g4-${g4Code}`;
+        else if (isClaudeOr3pGroup(g)) seriesKey = 'group:3p';
+        else if (String(g?.displayName || '').trim()) seriesKey = `group:${String(g.displayName).trim().toLowerCase()}`;
+        else seriesKey = 'group:gemini';
+      } else {
+        seriesKey = fallbackSeriesKey();
+        if (!seriesKey) continue;
+        if (!force) {
+          const resetText = String(m?.resetTime || '').trim();
+          const resetMs = resetText ? Date.parse(resetText) : NaN;
+          if (pct < 100 && resetText && Number.isFinite(resetMs) && resetMs > nowMs) continue;
+        }
+      }
+    } else {
+      seriesKey = fallbackSeriesKey();
+      if (!seriesKey) continue;
+      if (!force) {
+        const resetText = String(m?.resetTime || '').trim();
+        const resetMs = resetText ? Date.parse(resetText) : NaN;
+        if (pct < 100 && resetText && Number.isFinite(resetMs) && resetMs > nowMs) continue;
+      }
+    }
+
+    const rank = warmupCandidateRank(lower);
+    const existing = selected.find((entry) => entry.seriesKey === seriesKey);
+    if (existing) {
+      if (existing.rank > rank) {
+        existing.model = name;
+        existing.percentage = Math.max(0, Math.min(100, Math.round(pct)));
+        existing.rank = rank;
+      }
+    } else {
+      selected.push({
+        seriesKey,
+        model: name,
+        percentage: Math.max(0, Math.min(100, Math.round(pct))),
+        rank
+      });
+    }
+  }
+
+  return selected.map(({ seriesKey, model, percentage }) => ({ seriesKey, model, percentage }));
+}
+
+/**
+ * Build an official v1internal envelope aligned with Antigravity-Manager v5.0.5 (`align_official_envelope`)
+ * for minimal-token manual quota cycle activation.
+ *
+ * @param {{ modelName: string, projectId?: string | null, nowMs?: number }} params
+ */
+function buildWarmupEnvelope({ modelName, projectId = '', nowMs = Date.now() }) {
+  const model = String(modelName || '').trim();
+  const modelLower = model.toLowerCase();
+  const rawProject = String(projectId || '').trim();
+  const resolvedProject = rawProject && rawProject !== 'test-project' && rawProject !== 'project-id'
+    ? rawProject
+    : 'aicode-consumers';
+  const isCustomGcp = resolvedProject !== 'aicode-consumers';
+  const isClaude = modelLower.includes('claude');
+  const isImage = modelLower.includes('image') || modelLower.startsWith('imagen-');
+
+  const trajectoryId = crypto.randomUUID();
+  const conversationId = crypto.randomUUID();
+  const ts = Math.trunc(Number.isFinite(nowMs) ? nowMs : Date.now());
+  const requestId = `agent/${conversationId}/${ts}/${trajectoryId}/1`;
+
+  /** @type {Record<string, any>} */
+  const innerRequest = {
+    contents: [{ role: 'user', parts: [{ text: isClaude ? 'ping' : 'hi' }] }],
+    generationConfig: isImage
+      ? { maxOutputTokens: 8, temperature: 0, responseModalities: ['TEXT'] }
+      : { maxOutputTokens: 1, temperature: 0 },
+    labels: {
+      last_step_index: '0',
+      request_id: `${trajectoryId}-0`,
+      trajectory_id: trajectoryId,
+      used_claude: isClaude ? 'true' : 'false',
+      used_claude_conservative: isClaude ? 'true' : 'false'
+    }
+  };
+
+  /** @type {Record<string, any>} */
+  const envelope = {
+    project: resolvedProject,
+    requestId,
+    request: innerRequest,
+    model,
+    userAgent: 'antigravity'
+  };
+  if (isCustomGcp) {
+    envelope.enabledCreditTypes = ['GOOGLE_ONE_AI'];
+  }
+  return { envelope, isCustomGcp, isClaude, project: resolvedProject };
+}
+
+/**
+ * Send a minimal upstream generateContent / streamGenerateContent probe directly to activate
+ * the model pool's 5h/weekly quota reset timer without using any local proxy gateway.
+ *
+ * @param {{
+ *   accessToken: string,
+ *   projectId?: string | null,
+ *   modelName: string,
+ *   deps?: {
+ *     fetch?: typeof fetch,
+ *     healthTracker?: EndpointHealthTracker,
+ *     signal?: AbortSignal,
+ *     nowMs?: () => number,
+ *     userAgent?: string
+ *   }
+ * }} params
+ * @returns {Promise<{ ok: boolean, status?: number, isRetired?: boolean, classification?: any, error?: string }>}
+ */
+async function warmupModelDirectly({ accessToken, projectId = '', modelName, deps = {} }) {
+  const fetchFn = deps.fetch || fetch;
+  const tracker = deps.healthTracker || new EndpointHealthTracker();
+  const ua = deps.userAgent || defaultEgressUserAgent();
+  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+  const { envelope, isCustomGcp, isClaude, project } = buildWarmupEnvelope({ modelName, projectId, nowMs });
+
+  /** @type {Record<string, string>} */
+  const headers = {
+    authorization: `Bearer ${String(accessToken || '').trim()}`,
+    'content-type': 'application/json',
+    'user-agent': ua
+  };
+  if (isCustomGcp) {
+    headers['x-goog-user-project'] = project;
+  }
+  if (isClaude) {
+    headers['anthropic-beta'] = 'claude-code-20250219';
+  }
+
+  const bodyJson = JSON.stringify(envelope);
+  const modelLower = String(modelName || '').toLowerCase();
+  const preferNonStream = modelLower.includes('flash-lite') || modelLower.includes('2.5-pro');
+  const endpointGroups = preferNonStream
+    ? [V1_INTERNAL_GENERATE_ENDPOINTS]
+    : [V1_INTERNAL_STREAM_ENDPOINTS, V1_INTERNAL_GENERATE_ENDPOINTS];
+
+  let lastError = 'Warmup request failed';
+  let lastStatus;
+
+  for (const group of endpointGroups) {
+    const endpoints = tracker.getOrderedEndpoints(group);
+    let hitTerminal = false;
+    for (const url of endpoints) {
+      try {
+        const response = await fetchFn(url, {
+          method: 'POST',
+          headers,
+          body: bodyJson,
+          signal: deps.signal
+        });
+        lastStatus = response.status;
+        const text = await response.text().catch(() => '');
+        if (response.ok) {
+          tracker.markSuccess(url);
+          const lowerText = text.toLowerCase();
+          const isRetired = lowerText.includes('no longer available')
+            || lowerText.includes('is not available')
+            || lowerText.includes('is retired')
+            || lowerText.includes('please switch to');
+          if (isRetired) {
+            return {
+              ok: false,
+              status: response.status,
+              isRetired: true,
+              error: text.trim().slice(0, 256) || `Model ${modelName} is retired`
+            };
+          }
+          return { ok: true, status: response.status };
+        }
+        if (response.status === 403) {
+          const classification = classify403Response(403, text);
+          return {
+            ok: false,
+            status: 403,
+            classification,
+            error: classification.message || text.slice(0, 256) || 'HTTP 403'
+          };
+        }
+        if (response.status === 401) {
+          return {
+            ok: false,
+            status: 401,
+            error: text.slice(0, 256) || 'HTTP 401 Unauthorized'
+          };
+        }
+        lastError = `HTTP ${response.status}: ${text.slice(0, 256) || 'Upstream error'}`;
+        if (shouldTryNextEndpointForUrl(response.status, url)) {
+          tracker.markFailure(url);
+          continue;
+        }
+        hitTerminal = true;
+        break;
+      } catch (error) {
+        if (isAbortError(error, deps.signal)) throw error;
+        tracker.markFailure(url);
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (hitTerminal) break;
+  }
+
+  return { ok: false, status: lastStatus, error: lastError };
+}
+
 module.exports = {
   CLOUD_CODE_LOAD_PROJECT_ENDPOINTS,
   EndpointHealthTracker,
   KNOWN_STABLE_VERSION,
+  OFFICIAL_HUB_CL,
+  OFFICIAL_HUB_VERSION,
   QUOTA_API_ENDPOINTS,
   QUOTA_SUMMARY_ENDPOINTS,
+  V1_INTERNAL_GENERATE_ENDPOINTS,
+  V1_INTERNAL_STREAM_ENDPOINTS,
+  buildWarmupEnvelope,
   classify403Response,
   defaultEgressUserAgent,
   extractGemini4Codename,
   fetchAccountQuota,
   fetchProjectAndTier,
   fetchQuotaSummary,
+  fetchQuotaSummaryOutcome,
+  groupNeedsWarmup,
+  isAccountEligibleForWarmup,
   isModelCompliantWithBaseline,
   matchQuotaGroupForModel,
   modelQuotaPercentage,
   pickMostRestrictiveBucket,
   resolveEffectiveModelQuota,
-  runSlidingWindowBatch
+  runSlidingWindowBatch,
+  selectModelsForManualWarmup,
+  warmupCandidateRank,
+  warmupModelDirectly
 };

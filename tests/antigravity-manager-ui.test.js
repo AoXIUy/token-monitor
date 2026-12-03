@@ -792,3 +792,69 @@ test('antigravityManager supports global expand/collapse all models, per-card ov
   assert.equal(toggleModelsBtn.disabled, true);
   assert.equal(toggleBtnClasses.has('is-active'), false);
 });
+
+test('antigravityManager v5.0.5 capability priority, Claude/3P sanitization, and granular bucket sorting work cleanly', () => {
+  const js = readRenderer('antigravityManager.js');
+  const capSnippet = extractFunction(js, 'function inferCapabilityPills(', '\nfunction renderSummaryAndControls(');
+  const capCtx = {
+    GENERIC_CAPABILITY_WORDS: new Set(['pro', 'flash', 'lite', 'ultra', 'high', 'medium', 'low', 'xhigh', 'image', 'exp', 'preview', 'disabled', 'thinking', 'tiered', 'models'])
+  };
+  vm.runInNewContext(capSnippet, capCtx);
+
+  // Argon outranks Hydrogen, and active groups without Claude/3P suppress stale Claude/GPT pills
+  const pillsNoClaude = capCtx.inferCapabilityPills({
+    quota: {
+      groups: [{
+        displayName: 'Gemini Models',
+        buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.9 }]
+      }],
+      models: [
+        { name: 'gemini-4-hydrogen-xhigh' },
+        { name: 'gemini-4-argon-high' },
+        { name: 'gemini-4-neon-disabled' },
+        { name: 'claude-opus-5-5-high' }
+      ]
+    }
+  });
+  assert.deepEqual(Array.from(pillsNoClaude, (p) => p.label), ['Argon']);
+
+  // Granular 5h/weekly sort + PLUS tier rank
+  const sortSnippet = extractFunction(js, 'function filteredAccounts(', '\nconst SVG_NS');
+  const accs = [
+    {
+      id: 'plus-low-g5h-hi-cwk',
+      email: 'a@example.com',
+      subscriptionTier: 'PLUS',
+      quota: {
+        groups: [
+          { displayName: 'Gemini', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.2 }, { bucketId: 'g-wk', window: 'weekly', remainingFraction: 0.9 }] },
+          { displayName: 'Claude / GPT', buckets: [{ bucketId: 'c-5h', window: '5h', remainingFraction: 0.1 }, { bucketId: 'c-wk', window: 'weekly', remainingFraction: 0.95 }] }
+        ]
+      }
+    },
+    {
+      id: 'free-hi-g5h-low-cwk',
+      email: 'b@example.com',
+      subscriptionTier: 'FREE',
+      quota: {
+        groups: [
+          { displayName: 'Gemini', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.85 }, { bucketId: 'g-wk', window: 'weekly', remainingFraction: 0.4 }] },
+          { displayName: 'Claude / GPT', buckets: [{ bucketId: 'c-5h', window: '5h', remainingFraction: 0.7 }, { bucketId: 'c-wk', window: 'weekly', remainingFraction: 0.25 }] }
+        ]
+      }
+    }
+  ];
+  const sortBy = (sort) => {
+    const ctx = {
+      state: { search: '', filter: 'all', sort, manager: { accounts: accs } },
+      isAbnormalAccount: () => false
+    };
+    vm.runInNewContext(sortSnippet, ctx);
+    return Array.from(ctx.filteredAccounts(), (a) => a.id);
+  };
+  assert.deepEqual(sortBy('tier'), ['plus-low-g5h-hi-cwk', 'free-hi-g5h-low-cwk']);
+  assert.deepEqual(sortBy('gemini5h'), ['free-hi-g5h-low-cwk', 'plus-low-g5h-hi-cwk']);
+  assert.deepEqual(sortBy('geminiWeekly'), ['plus-low-g5h-hi-cwk', 'free-hi-g5h-low-cwk']);
+  assert.deepEqual(sortBy('claude5h'), ['free-hi-g5h-low-cwk', 'plus-low-g5h-hi-cwk']);
+  assert.deepEqual(sortBy('claudeWeekly'), ['plus-low-g5h-hi-cwk', 'free-hi-g5h-low-cwk']);
+});

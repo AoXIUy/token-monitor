@@ -24,9 +24,10 @@ const GENERIC_GEMINI_ROLE_TOKENS = new Set([
 
 /** @type {Record<string, number>} */
 const TIER_RANK = Object.freeze({
-  ULTRA: 4,
-  PRO: 3,
-  ENTERPRISE: 2,
+  ULTRA: 5,
+  PRO: 4,
+  ENTERPRISE: 4,
+  PLUS: 3,
   FREE: 1,
   UNKNOWN: 0
 });

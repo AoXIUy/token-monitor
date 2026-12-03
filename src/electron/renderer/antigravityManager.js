@@ -35,6 +35,8 @@ const state = {
   switchingId: '',
   refreshingIds: new Set(),
   refreshClickBusy: false,
+  warmingIds: new Set(),
+  warmupClickBusy: false,
   lastAutoSwitchSeenAt: null
 };
 
@@ -76,6 +78,10 @@ const els = {
   concurrencyInput: document.getElementById('agmConcurrencyInput'),
   slideDelayInput: document.getElementById('agmSlideDelayInput'),
   syncToHubInput: document.getElementById('agmSyncToHubInput'),
+  warmupSplit: document.getElementById('agmWarmupSplit'),
+  warmupNowBtn: document.getElementById('agmWarmupNowBtn'),
+  warmupNowLabel: document.getElementById('agmWarmupNowLabel'),
+  cancelWarmupBtn: document.getElementById('agmCancelWarmupBtn'),
   openImportBtn: document.getElementById('agmOpenImportBtn'),
   exportBtn: document.getElementById('agmExportBtn'),
   restoreDeviceBtn: document.getElementById('agmRestoreDeviceBtn'),
@@ -85,6 +91,8 @@ const els = {
   sortSelect: document.getElementById('agmSortSelect'),
   toggleModelsBtn: document.getElementById('agmToggleModelsBtn'),
   toggleModelsLabel: document.getElementById('agmToggleModelsLabel'),
+  toggleClaudeBtn: document.getElementById('agmToggleClaudeBtn'),
+  toggleClaudeLabel: document.getElementById('agmToggleClaudeLabel'),
   selectAllInput: document.getElementById('agmSelectAllInput'),
   selectedCount: document.getElementById('agmSelectedCount'),
   clearSelectionBtn: document.getElementById('agmClearSelectionBtn'),
@@ -342,6 +350,46 @@ function accountQuotaScore(acc) {
   return bestModelScore;
 }
 
+function accountBucketWindowScore(acc, family, period) {
+  if (!acc || acc?.hasToken === false || isAbnormalAccount(acc)) return -2;
+  const groups = Array.isArray(acc?.quota?.groups) ? acc.quota.groups : [];
+  const isClaudeGrp = (g) => {
+    const txt = `${g?.displayName || ''} ${(Array.isArray(g?.buckets) ? g.buckets : []).map((b) => `${b?.bucketId || ''} ${b?.displayName || ''}`).join(' ')}`.toLowerCase();
+    return txt.includes('claude') || txt.includes('gpt') || txt.includes('3p');
+  };
+  const isCodenameGrp = (g) => {
+    const txt = `${g?.displayName || ''} ${(Array.isArray(g?.buckets) ? g.buckets : []).map((b) => `${b?.bucketId || ''} ${b?.displayName || ''}`).join(' ')}`.toLowerCase();
+    return /\b(argon|neon|hydrogen|carbon|helium|wtu)\b/.test(txt);
+  };
+  const matchesPeriod = (b) => {
+    const win = String(b?.window || '').trim().toLowerCase();
+    const text = `${win} ${b?.bucketId || ''} ${b?.displayName || ''}`.toLowerCase();
+    const is5h = win === 'session' || text.includes('5h') || text.includes('5-hour') || text.includes('five-hour') || text.includes('five hour') || text.includes('hour');
+    const isWk = text.includes('week') || text.includes('7d');
+    return period === '5h' ? is5h : isWk;
+  };
+
+  const targetGroups = family === 'claude'
+    ? groups.filter((g) => isClaudeGrp(g))
+    : (() => {
+        const nonClaude = groups.filter((g) => !isClaudeGrp(g));
+        const primary = nonClaude.filter((g) => !isCodenameGrp(g));
+        return primary.length > 0 ? primary : nonClaude;
+      })();
+
+  let bestScore = -1;
+  for (const g of targetGroups) {
+    const buckets = Array.isArray(g?.buckets) ? g.buckets : [];
+    for (const b of buckets) {
+      if (b?.disabled === true || typeof b?.remainingFraction !== 'number' || !Number.isFinite(b.remainingFraction)) continue;
+      if (!matchesPeriod(b)) continue;
+      const clamped = Math.max(0, Math.min(1, b.remainingFraction));
+      if (clamped > bestScore) bestScore = clamped;
+    }
+  }
+  return bestScore;
+}
+
 function accountUpdatedMs(acc) {
   const raw = Number(acc?.quota?.lastUpdatedAt || acc?.lastUsedAt || 0);
   if (!Number.isFinite(raw) || raw <= 0) return 0;
@@ -351,14 +399,27 @@ function accountUpdatedMs(acc) {
 function sortAccounts(list) {
   const mode = state.sort || 'default';
   if (mode === 'default' || list.length <= 1) return list;
-  const tierRank = (tier) => (tier === 'ULTRA' ? 3 : (tier === 'PRO' ? 2 : (tier === 'FREE' ? 1 : 0)));
+  const tierRank = (tier) => (
+    tier === 'ULTRA' ? 5 : ((tier === 'PRO' || tier === 'ENTERPRISE') ? 4 : (tier === 'PLUS' ? 3 : (tier === 'FREE' ? 1 : 0)))
+  );
   const compareEmail = (a, b) => String(a?.email || a?.id || '').localeCompare(String(b?.email || b?.id || ''));
+  const compareBucketSort = (a, b, family, period) => {
+    const diff = accountBucketWindowScore(b, family, period) - accountBucketWindowScore(a, family, period);
+    if (diff !== 0) return diff;
+    const overallDiff = accountQuotaScore(b) - accountQuotaScore(a);
+    if (overallDiff !== 0) return overallDiff;
+    return compareEmail(a, b);
+  };
   return [...list].sort((a, b) => {
     if (mode === 'quota') {
       const diff = accountQuotaScore(b) - accountQuotaScore(a);
       if (diff !== 0) return diff;
       return compareEmail(a, b);
     }
+    if (mode === 'gemini5h') return compareBucketSort(a, b, 'gemini', '5h');
+    if (mode === 'geminiWeekly') return compareBucketSort(a, b, 'gemini', 'weekly');
+    if (mode === 'claude5h') return compareBucketSort(a, b, 'claude', '5h');
+    if (mode === 'claudeWeekly') return compareBucketSort(a, b, 'claude', 'weekly');
     if (mode === 'tier') {
       const diff = tierRank(b?.subscriptionTier) - tierRank(a?.subscriptionTier);
       if (diff !== 0) return diff;
@@ -437,6 +498,12 @@ function iconRefresh(extraClass = '') {
   return makeSvgIcon([
     ['path', { d: 'M21 12a9 9 0 1 1-2.64-6.36' }],
     ['polyline', { points: '21 3 21 9 15 9' }]
+  ], 12, extraClass);
+}
+
+function iconBolt(extraClass = '') {
+  return makeSvgIcon([
+    ['polygon', { points: '13 2 4 14 11 14 10 22 20 10 13 10 13 2' }]
   ], 12, extraClass);
 }
 
@@ -534,11 +601,20 @@ function inferCapabilityPills(acc) {
   const groups = Array.isArray(acc?.quota?.groups) ? acc.quota.groups : [];
   if (models.length === 0 && groups.length === 0) return [];
   const pills = [];
-  const g4Priority = ['neon', 'carbon', 'hydrogen', 'argon'];
+  const g4Priority = ['neon', 'carbon', 'argon', 'hydrogen'];
+
+  const activeGroups = groups.filter((g) => Array.isArray(g?.buckets) && g.buckets.length > 0);
+  const hasClaudeGroup = activeGroups.length === 0 || activeGroups.some((g) => {
+    const txt = `${g?.displayName || ''} ${(Array.isArray(g?.buckets) ? g.buckets : []).map((b) => `${b?.bucketId || ''} ${b?.displayName || ''}`).join(' ')}`.toLowerCase();
+    return txt.includes('claude') || txt.includes('gpt') || txt.includes('3p');
+  });
 
   const texts = [];
   for (const m of models) {
-    if (m?.name) texts.push(String(m.name).trim().toLowerCase());
+    if (m?.disabled === true || m?.isDisabled === true) continue;
+    const nameLower = String(m?.name || '').trim().toLowerCase();
+    if (nameLower.includes('-disabled') || nameLower.endsWith('_disabled')) continue;
+    if (nameLower) texts.push(nameLower);
     if (m?.displayName) texts.push(String(m.displayName).trim().toLowerCase());
   }
   for (const g of groups) {
@@ -577,7 +653,7 @@ function inferCapabilityPills(acc) {
       addG4Code(match[1]);
     }
 
-    if (/\bclaude\b|claude-/.test(text)) {
+    if (hasClaudeGroup && /\bclaude\b|claude-/.test(text)) {
       sawClaude = true;
       for (const verMatch of text.matchAll(/claude(?:[-_\s]+(?:sonnet|opus|haiku))?[-_\s]*(\d+)(?:[.-](\d+))?/g)) {
         const major = Number.parseInt(verMatch[1], 10);
@@ -590,7 +666,7 @@ function inferCapabilityPills(acc) {
       }
     }
 
-    if (/\bgpt\b|gpt-/.test(text)) {
+    if (hasClaudeGroup && /\bgpt\b|gpt-/.test(text)) {
       const sizeMatch = text.match(/(\d+[abkm])\b/i);
       const nextGpt = sizeMatch ? `GPT-${sizeMatch[1].toUpperCase()}` : 'GPT';
       if (!gptLabel || (gptLabel === 'GPT' && nextGpt !== 'GPT')) {
@@ -601,9 +677,11 @@ function inferCapabilityPills(acc) {
 
   const bestG4 = g4Priority.find((code) => g4Codes.includes(code)) || g4Codes[0] || '';
   if (bestG4) pills.push({ label: bestG4.charAt(0).toUpperCase() + bestG4.slice(1), tone: 'violet' });
-  if (bestClaude?.label) pills.push({ label: bestClaude.label, tone: 'amber' });
-  else if (sawClaude) pills.push({ label: 'Claude', tone: 'amber' });
-  if (gptLabel) pills.push({ label: gptLabel, tone: 'ok' });
+  if (hasClaudeGroup) {
+    if (bestClaude?.label) pills.push({ label: bestClaude.label, tone: 'amber' });
+    else if (sawClaude) pills.push({ label: 'Claude', tone: 'amber' });
+    if (gptLabel) pills.push({ label: gptLabel, tone: 'ok' });
+  }
   return pills.slice(0, 3);
 }
 
@@ -614,11 +692,13 @@ function renderSummaryAndControls() {
   const cfg = mgr.config || {};
   const active = mgr.activeAccounts || {};
 
-  const counts = { total: accounts.length, ULTRA: 0, PRO: 0, FREE: 0, abnormal: 0, available: 0, lowQuota: 0 };
+  const counts = { total: accounts.length, ULTRA: 0, PRO: 0, PLUS: 0, ENTERPRISE: 0, FREE: 0, abnormal: 0, available: 0, lowQuota: 0 };
   let hasSwitchable = false;
   for (const a of accounts) {
     if (a.subscriptionTier === 'ULTRA') counts.ULTRA += 1;
     else if (a.subscriptionTier === 'PRO') counts.PRO += 1;
+    else if (a.subscriptionTier === 'PLUS') counts.PLUS += 1;
+    else if (a.subscriptionTier === 'ENTERPRISE') counts.ENTERPRISE += 1;
     else if (a.subscriptionTier === 'FREE') counts.FREE += 1;
     const abnormal = isAbnormalAccount(a);
     if (abnormal) counts.abnormal += 1;
@@ -640,6 +720,8 @@ function renderSummaryAndControls() {
     all: counts.total,
     ULTRA: counts.ULTRA,
     PRO: counts.PRO,
+    PLUS: counts.PLUS,
+    ENTERPRISE: counts.ENTERPRISE,
     FREE: counts.FREE,
     abnormal: counts.abnormal
   };
@@ -648,8 +730,18 @@ function renderSummaryAndControls() {
     const val = chipCountMap[key];
     node.textContent = counts.total > 0 && typeof val === 'number' ? String(val) : '';
   }
+  if ((state.filter === 'PLUS' && counts.PLUS === 0) || (state.filter === 'ENTERPRISE' && counts.ENTERPRISE === 0)) {
+    state.filter = 'all';
+  }
   for (const chip of els.filterChips) {
-    if (chip.dataset.filter === 'abnormal') {
+    const fKey = chip.dataset.filter;
+    if (fKey === 'PLUS' || fKey === 'ENTERPRISE') {
+      chip.classList.toggle('hidden', !(chipCountMap[fKey] > 0));
+    }
+    const isActive = fKey === state.filter;
+    chip.classList.toggle('active', isActive);
+    chip.setAttribute('aria-pressed', String(isActive));
+    if (fKey === 'abnormal') {
       chip.classList.toggle('has-alert', counts.abnormal > 0);
     }
   }
@@ -746,12 +838,35 @@ function renderSummaryAndControls() {
   els.restoreDeviceBtn.classList.toggle('hidden', !mgr.hasOriginalDeviceBackup);
 
   const refreshing = mgr.isRefreshing === true || state.refreshClickBusy;
+  const warming = mgr.isWarming === true || state.warmupClickBusy;
   const selectedCount = state.selectedIds.size;
   els.refreshNowBtn.disabled = refreshing || accounts.length === 0;
   els.refreshNowLabel.textContent = refreshing
     ? t('agManager.refreshing')
     : (selectedCount > 0 ? t('agManager.refreshSelected', { count: selectedCount }) : t('agManager.refreshAll'));
   els.cancelRefreshBtn.classList.toggle('hidden', mgr.isRefreshing !== true);
+
+  if (els.warmupNowBtn) {
+    els.warmupNowBtn.disabled = warming || !hasSwitchable;
+  }
+  if (els.warmupNowLabel) {
+    els.warmupNowLabel.textContent = warming
+      ? t('agManager.warming')
+      : (selectedCount > 0 ? t('agManager.warmupSelected', { count: selectedCount }) : t('agManager.warmupAll'));
+  }
+  els.cancelWarmupBtn?.classList.toggle('hidden', mgr.isWarming !== true);
+  els.warmupSplit?.classList.toggle('has-cancel', mgr.isWarming === true);
+
+  const hideClaudeGpt = cfg.hideClaudeGptQuota === true;
+  if (els.toggleClaudeBtn) {
+    els.toggleClaudeBtn.classList.toggle('is-active', hideClaudeGpt);
+    els.toggleClaudeBtn.setAttribute('aria-pressed', String(hideClaudeGpt));
+  }
+  if (els.toggleClaudeLabel) {
+    els.toggleClaudeLabel.textContent = hideClaudeGpt
+      ? t('agManager.showClaudeQuota')
+      : t('agManager.hideClaudeQuota');
+  }
   const switchingBest = state.switchBestBusy || mgr.isAutoSwitching === true || (mgr.isSwitching === true && !state.switchingId);
   els.switchBestBtn.disabled = Boolean(state.switchBestBusy || state.switchingId || mgr.isSwitching || mgr.isAutoSwitching || !hasSwitchable);
   els.switchBestBtn.textContent = switchingBest ? t('agManager.switching') : t('agManager.switchBest');
@@ -975,7 +1090,8 @@ function renderQuotaGridCell({
 
 function renderQuotaGroups(acc, hasStatusMessage = false) {
   const groups = Array.isArray(acc?.quota?.groups) ? acc.quota.groups : [];
-  const models = Array.isArray(acc?.quota?.models) ? acc.quota.models : [];
+  const models = visibleModelsForAccount(acc);
+  const hideClaudeGpt = state.manager?.config?.hideClaudeGptQuota === true;
 
   if (groups.length > 0) {
     const claudeGroup = groups.find((g) => isClaudeOr3pGroup(g)) || null;
@@ -986,7 +1102,8 @@ function renderQuotaGroups(acc, hasStatusMessage = false) {
     const argonGroup = nonClaude.find((g) => g !== geminiGroup && `${g.displayName || ''} ${(g.buckets || []).map((b) => b.bucketId || '').join(' ')}`.toLowerCase().includes('argon'))
       || null;
     const extraGroups = groups.filter((g) => g !== geminiGroup && g !== claudeGroup && g !== argonGroup);
-    const orderedGroups = [geminiGroup, claudeGroup, argonGroup, ...extraGroups].filter(Boolean);
+    const orderedGroups = [geminiGroup, hideClaudeGpt ? null : claudeGroup, argonGroup, ...extraGroups]
+      .filter((g) => g && (!hideClaudeGpt || !isClaudeOr3pGroup(g)));
 
     const splitBuckets = (group) => {
       const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
@@ -1083,6 +1200,9 @@ function renderQuotaGroups(acc, hasStatusMessage = false) {
       container.append(...groupNodes);
       return container;
     }
+    if (hideClaudeGpt && groups.every((g) => isClaudeOr3pGroup(g))) {
+      return null;
+    }
   }
 
   if (models.length > 0) {
@@ -1126,8 +1246,24 @@ function isAnySwitchInFlight() {
   return Boolean(state.switchBestBusy || state.switchingId || state.manager?.isSwitching || state.manager?.isAutoSwitching);
 }
 
+function visibleModelsForAccount(acc) {
+  const rawModels = Array.isArray(acc?.quota?.models) ? acc.quota.models : [];
+  const groups = Array.isArray(acc?.quota?.groups) ? acc.quota.groups : [];
+  const activeGroups = groups.filter((g) => Array.isArray(g?.buckets) && g.buckets.length > 0);
+  const hasClaudeGroup = activeGroups.length === 0 || activeGroups.some((g) => isClaudeOr3pGroup(g));
+  const hideClaudeGpt = state.manager?.config?.hideClaudeGptQuota === true;
+  return rawModels.filter((m) => {
+    if (!m || m.disabled === true || m.isDisabled === true) return false;
+    const nl = String(m.name || '').trim().toLowerCase();
+    if (!nl || nl.includes('-disabled') || nl.endsWith('_disabled')) return false;
+    const isClaudeModel = nl.startsWith('claude') || nl.startsWith('gpt');
+    if (isClaudeModel && (!hasClaudeGroup || hideClaudeGpt)) return false;
+    return true;
+  });
+}
+
 function accountHasModels(acc) {
-  return Array.isArray(acc?.quota?.models) && acc.quota.models.length > 0;
+  return visibleModelsForAccount(acc).length > 0;
 }
 
 function isAccountModelsExpanded(accountId) {
@@ -1187,7 +1323,7 @@ function modelSectionDomId(accountId) {
 
 function buildCardSignature(acc, activeSlots) {
   const groups = Array.isArray(acc?.quota?.groups) ? acc.quota.groups : [];
-  const models = Array.isArray(acc?.quota?.models) ? acc.quota.models : [];
+  const models = visibleModelsForAccount(acc);
   const groupsKey = groups.map((g) => (
     `${g?.displayName || ''}|${g?.description || ''}:${(Array.isArray(g?.buckets) ? g.buckets : []).map((b) => (
       `${b?.bucketId || ''}|${b?.window || ''}|${b?.disabled ? 1 : 0}|${b?.remainingFraction ?? ''}|${b?.resetTime || ''}|${b?.description || ''}`
@@ -1197,6 +1333,10 @@ function buildCardSignature(acc, activeSlots) {
     `${m?.name || ''}|${m?.displayName || ''}|${m?.percentage ?? ''}|${m?.resetTime || ''}`
   )).join('/');
   const switchingId = effectiveSwitchingId();
+  const isWarmingCard = Boolean(
+    state.warmingIds?.has?.(acc.id)
+    || (Array.isArray(state.manager?.warmingAccountIds) && state.manager.warmingAccountIds.includes(acc.id))
+  );
   return [
     state.locale,
     acc.id,
@@ -1205,6 +1345,7 @@ function buildCardSignature(acc, activeSlots) {
     acc.subscriptionTier || '',
     acc.weight ?? 50,
     state.manager?.config?.selectionMode || 'auto',
+    state.manager?.config?.hideClaudeGptQuota ? 1 : 0,
     acc.disabled ? 1 : 0,
     acc.disabledReason || '',
     acc.banned ? 1 : 0,
@@ -1225,6 +1366,7 @@ function buildCardSignature(acc, activeSlots) {
     switchingId === acc.id ? 1 : 0,
     isAnySwitchInFlight() ? 1 : 0,
     state.refreshingIds.has(acc.id) ? 1 : 0,
+    isWarmingCard ? 1 : 0,
     groupsKey,
     modelsKey
   ].join('\x1f');
@@ -1271,6 +1413,10 @@ function renderAccountCard(acc, activeAccounts) {
   const isMenuOpen = state.openMoreId === acc.id;
   const isSwitchingThis = effectiveSwitchingId() === acc.id;
   const isRefreshingThis = state.refreshingIds.has(acc.id);
+  const isWarmingThis = Boolean(
+    state.warmingIds?.has?.(acc.id)
+    || (Array.isArray(state.manager?.warmingAccountIds) && state.manager.warmingAccountIds.includes(acc.id))
+  );
 
   const card = document.createElement('article');
   const isSelected = state.selectedIds.has(acc.id);
@@ -1367,6 +1513,8 @@ function renderAccountCard(acc, activeAccounts) {
   const tier = acc.subscriptionTier || 'UNKNOWN';
   if (tier === 'ULTRA') pills.appendChild(makePill('◆ ULTRA', 'tier-ultra', true));
   else if (tier === 'PRO') pills.appendChild(makePill('◆ PRO', 'tier-pro', true));
+  else if (tier === 'PLUS') pills.appendChild(makePill('◆ PLUS', 'tier-plus', true));
+  else if (tier === 'ENTERPRISE') pills.appendChild(makePill('◆ ENT', 'tier-enterprise', true));
   else pills.appendChild(makePill(tier, 'muted', true));
 
   const rawWeight = Number(acc.weight);
@@ -1469,7 +1617,7 @@ function renderAccountCard(acc, activeAccounts) {
   const quotaNode = renderQuotaGroups(acc, hasStatusMessage);
   if (quotaNode) card.appendChild(quotaNode);
 
-  const models = Array.isArray(acc?.quota?.models) ? acc.quota.models : [];
+  const models = visibleModelsForAccount(acc);
   const modelsExpanded = models.length > 0 && isAccountModelsExpanded(acc.id);
   if (models.length > 0) {
     const modelsSection = document.createElement('div');
@@ -1617,6 +1765,36 @@ function renderAccountCard(acc, activeAccounts) {
     }
   });
 
+  const warmupBtn = document.createElement('button');
+  warmupBtn.type = 'button';
+  warmupBtn.className = `agm-action-btn agm-action-warmup${isWarmingThis ? ' is-busy' : ''}`;
+  const warmupLabel = document.createElement('span');
+  warmupLabel.textContent = isWarmingThis ? t('agManager.warming') : t('agManager.warmupOne');
+  warmupBtn.append(isWarmingThis ? iconRefresh('agm-spin') : iconBolt(), warmupLabel);
+  warmupBtn.disabled = !acc.hasToken || acc.disabled || acc.banned || acc.validationBlocked || acc.quota?.isForbidden || isWarmingThis;
+  warmupBtn.addEventListener('click', async () => {
+    if (state.warmingIds.has(acc.id)) return;
+    state.warmingIds.add(acc.id);
+    renderAccounts();
+    const revBefore = state.stateRevision;
+    try {
+      const res = await agmApi().warmupAccount(acc.id);
+      if (res?.skipped && res?.reason === 'already_active') {
+        showToast(t('agManager.toast.warmupAlreadyActive', { email: acc.email || acc.id }));
+      } else if (res?.ok) {
+        showToast(t('agManager.toast.warmupOneOk', { email: acc.email || acc.id, count: res.succeeded || 0 }));
+      } else {
+        showToast(res?.error || t('agManager.toast.warmupFailed'), true);
+      }
+    } catch (err) {
+      showToast(err?.message || t('agManager.toast.warmupFailed'), true);
+    } finally {
+      state.warmingIds.delete(acc.id);
+      if (state.stateRevision === revBefore) await loadState();
+      else renderAll();
+    }
+  });
+
   const moreWrap = document.createElement('div');
   moreWrap.className = 'agm-more-wrap';
 
@@ -1663,6 +1841,31 @@ function renderAccountCard(acc, activeAccounts) {
         items[items.length - 1]?.focus();
       }
     });
+
+    if (!acc.disabled) {
+      const disableItem = document.createElement('button');
+      disableItem.type = 'button';
+      disableItem.className = 'agm-more-item';
+      disableItem.setAttribute('role', 'menuitem');
+      disableItem.textContent = t('agManager.disable');
+      disableItem.addEventListener('click', async () => {
+        state.openMoreId = '';
+        renderAccounts();
+        const revBefore = state.stateRevision;
+        try {
+          const res = await agmApi().setAccountDisabled(acc.id, true);
+          if (res && res.ok === false) {
+            showToast(res.error || t('agManager.toast.actionFailed'), true);
+          }
+        } catch (err) {
+          showToast(err?.message || t('agManager.toast.actionFailed'), true);
+        } finally {
+          if (state.stateRevision === revBefore) await loadState();
+          else renderAll();
+        }
+      });
+      menu.appendChild(disableItem);
+    }
 
     if (models.length > 0) {
       const expanded = isAccountModelsExpanded(acc.id);
@@ -1719,7 +1922,7 @@ function renderAccountCard(acc, activeAccounts) {
     moreWrap.appendChild(menu);
   }
 
-  actions.append(switchBtn, refreshBtn, toggleDisableBtn, moreWrap);
+  actions.append(switchBtn, refreshBtn, acc.disabled ? toggleDisableBtn : warmupBtn, moreWrap);
   card.appendChild(actions);
 
   return card;
@@ -1971,6 +2174,11 @@ function applyManagerState(nextState) {
       if (!validIds.has(id)) state.refreshingIds.delete(id);
     }
   }
+  if (state.warmingIds) {
+    for (const id of [...state.warmingIds]) {
+      if (!validIds.has(id)) state.warmingIds.delete(id);
+    }
+  }
   if (typeof cardCache !== 'undefined') {
     for (const id of [...cardCache.keys()]) {
       if (!validIds.has(id)) cardCache.delete(id);
@@ -1979,7 +2187,7 @@ function applyManagerState(nextState) {
   if (state.openMoreId && !validIds.has(state.openMoreId)) state.openMoreId = '';
   if (state.confirmDeleteId && !validIds.has(state.confirmDeleteId)) state.confirmDeleteId = '';
   if (state.selectedIds.size === 0) state.batchDeleteConfirm = false;
-  if (state.manager?.isRefreshing !== true && !state.importBusy) {
+  if (state.manager?.isRefreshing !== true && state.manager?.isWarming !== true && !state.importBusy) {
     hideProgressBar();
   }
   renderAll();
@@ -2167,6 +2375,36 @@ function wireEvents() {
 
   els.cancelRefreshBtn.addEventListener('click', () => {
     void agmApi().cancelRefresh();
+  });
+
+  els.warmupNowBtn?.addEventListener('click', async () => {
+    state.warmupClickBusy = true;
+    renderSummaryAndControls();
+    const revBefore = state.stateRevision;
+    try {
+      const ids = state.selectedIds.size > 0 ? Array.from(state.selectedIds) : [];
+      const res = ids.length > 0 ? await agmApi().warmupAccounts(ids) : await agmApi().warmupAll();
+      if (res?.ok) {
+        showToast(t('agManager.toast.warmupBatchDone', {
+          triggered: res.triggered ?? 0,
+          skipped: res.skipped ?? 0,
+          failed: res.failed ?? 0
+        }));
+      } else if (res?.error) {
+        showToast(res.error, true);
+      }
+    } catch (err) {
+      showToast(err?.message || t('agManager.toast.warmupFailed'), true);
+    } finally {
+      state.warmupClickBusy = false;
+      hideProgressBar();
+      if (state.stateRevision === revBefore) await loadState();
+      else renderAll();
+    }
+  });
+
+  els.cancelWarmupBtn?.addEventListener('click', () => {
+    void agmApi().cancelWarmup();
   });
 
   els.refreshMenuBtn.addEventListener('click', (ev) => {
@@ -2380,6 +2618,11 @@ function wireEvents() {
     toggleAllVisibleModels();
   });
 
+  els.toggleClaudeBtn?.addEventListener('click', () => {
+    const nextHidden = !(state.manager?.config?.hideClaudeGptQuota === true);
+    void persistConfigPatch({ hideClaudeGptQuota: nextHidden });
+  });
+
   els.clearSelectionBtn?.addEventListener('click', () => {
     state.selectedIds.clear();
     state.batchDeleteConfirm = false;
@@ -2590,6 +2833,14 @@ function wireEvents() {
   registerCleanup(agmApi().onRefreshProgress?.((p) => {
     if (!p || !p.total) return;
     showProgress(t('agManager.refreshProgress', {
+      current: p.current,
+      total: p.total,
+      email: p.currentEmail || ''
+    }), p.current, p.total);
+  }));
+  registerCleanup(agmApi().onWarmupProgress?.((p) => {
+    if (!p || !p.total) return;
+    showProgress(t('agManager.warmupProgress', {
       current: p.current,
       total: p.total,
       email: p.currentEmail || ''

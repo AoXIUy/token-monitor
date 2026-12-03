@@ -50,8 +50,8 @@ function getAllCandidateDbPaths(targetIde = null, deps = {}) {
   }
 
   const folderNames = targetIde === 'ide'
-    ? ['Antigravity IDE', 'antigravity-ide', 'antigravity_ide']
-    : ['Antigravity'];
+    ? ['Antigravity IDE', 'antigravity-ide', 'AntigravityIDE', 'antigravity_ide']
+    : ['Antigravity', 'antigravity'];
 
   if (platform === 'darwin' && home) {
     for (const folder of folderNames) {
@@ -255,11 +255,33 @@ function runInjectTokenTransaction(dbPath, payload, deps = {}) {
     if (currentTopic.length > 0) {
       try {
         topic = protobuf.removeUnifiedTopicEntry(currentTopic, 'oauthTokenInfoSentinelKey');
+        topic = protobuf.removeUnifiedTopicEntry(topic, 'authStateWithContextSentinelKey');
       } catch (_) {
         topic = Buffer.alloc(0);
       }
     }
-    topic = Buffer.concat([topic, protobuf.createUnifiedTopicEntry('oauthTokenInfoSentinelKey', oauthInfo)]);
+    const expiryNum = Number(payload.expiry || 0);
+    const expiryMs = expiryNum > 10_000_000_000 ? Math.trunc(expiryNum) : Math.trunc(expiryNum * 1000);
+    const pid = String(payload.projectId || '').trim();
+    const authStateJson = JSON.stringify({
+      state: 'signedIn',
+      context: {
+        project: pid || 'aicode-consumers',
+        showProjectError: false,
+        errorMessage: '',
+        ineligibleMessage: ''
+      },
+      token: {
+        accessToken: payload.accessToken,
+        refreshToken: payload.refreshToken,
+        expiry: expiryMs
+      }
+    });
+    topic = Buffer.concat([
+      topic,
+      protobuf.createUnifiedRawTopicEntry('authStateWithContextSentinelKey', Buffer.from(authStateJson, 'utf8')),
+      protobuf.createUnifiedTopicEntry('oauthTokenInfoSentinelKey', oauthInfo)
+    ]);
 
     const upsert = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
     upsert.run('antigravityUnifiedStateSync.oauthToken', topic.toString('base64'));
@@ -269,8 +291,22 @@ function runInjectTokenTransaction(dbPath, payload, deps = {}) {
       'antigravityUnifiedStateSync.userStatus',
       protobuf.createUnifiedStateEntry('userStatusSentinelKey', userStatusPayload)
     );
+    upsert.run(
+      'cloudcode.userState',
+      JSON.stringify({
+        state: 'signedIn',
+        context: {
+          project: pid,
+          showProjectError: false,
+          errorMessage: ''
+        },
+        user: {
+          email: payload.email,
+          name: payload.email
+        }
+      })
+    );
 
-    const pid = String(payload.projectId || '').trim();
     if (pid) {
       const prefPayload = protobuf.createStringValuePayload(pid);
       upsert.run(

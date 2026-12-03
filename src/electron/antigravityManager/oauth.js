@@ -402,25 +402,36 @@ async function runOAuthLogin(options) {
           res.end('Invalid request URL');
           return;
         }
+        if (reqUrl.pathname === '/favicon.ico') {
+          res.writeHead(204, baseHeaders);
+          res.end();
+          return;
+        }
         if (reqUrl.pathname !== '/callback' && reqUrl.pathname !== '/oauth-callback') {
           res.writeHead(404, { ...baseHeaders, 'content-type': 'text/plain; charset=utf-8' });
           res.end('Not found');
           return;
         }
         const incomingState = reqUrl.searchParams.get('state') || '';
+        const oauthError = reqUrl.searchParams.get('error');
+        const authCode = reqUrl.searchParams.get('code') || '';
+        if (!incomingState && !oauthError && !authCode) {
+          // Preconnect / blank probe: keep listener alive for the real OAuth callback
+          res.writeHead(204, baseHeaders);
+          res.end();
+          return;
+        }
         if (!incomingState || !timingSafeEqualStr(incomingState, state)) {
           res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
           res.end('<html><body><h3>Invalid OAuth state</h3></body></html>');
           return;
         }
-        const oauthError = reqUrl.searchParams.get('error');
         if (oauthError) {
           res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
           res.end('<html><body><h3>Authorization failed. You may close this tab.</h3></body></html>');
           finish(new Error(`Google OAuth denied: ${oauthError}`));
           return;
         }
-        const authCode = reqUrl.searchParams.get('code') || '';
         if (!authCode) {
           res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
           res.end('<html><body><h3>Missing authorization code</h3></body></html>');

@@ -144,6 +144,13 @@
           </div>
         </div>
 
+        <div class="agm-warmup-split" id="agmWarmupSplit">
+          <button id="agmWarmupNowBtn" class="agm-btn agm-btn-warmup" type="button" data-i18n-aria-label="agManager.aria.warmupNow" aria-label="Trigger quota reset cycle">
+            <span id="agmWarmupNowLabel" data-i18n="agManager.warmupAll">Kick Quota</span>
+          </button>
+          <button id="agmCancelWarmupBtn" class="agm-btn agm-btn-danger hidden" type="button" data-i18n="agManager.cancel">Cancel</button>
+        </div>
+
         <button id="agmOpenImportBtn" class="agm-btn" type="button" data-i18n="agManager.openImport">Import</button>
         <button id="agmExportBtn" class="agm-btn" type="button" data-i18n="agManager.exportJson">Export JSON</button>
         <button id="agmRestoreDeviceBtn" class="agm-btn hidden" type="button" data-i18n="agManager.restoreDevice">Restore Device</button>
@@ -158,6 +165,8 @@
         <button class="agm-chip active" type="button" data-filter="all" aria-pressed="true"><span data-i18n="agManager.filter.all">All</span><span class="agm-chip-count" data-count-for="all"></span></button>
         <button class="agm-chip" type="button" data-filter="ULTRA" aria-pressed="false"><span>Ultra</span><span class="agm-chip-count" data-count-for="ULTRA"></span></button>
         <button class="agm-chip" type="button" data-filter="PRO" aria-pressed="false"><span>Pro</span><span class="agm-chip-count" data-count-for="PRO"></span></button>
+        <button class="agm-chip hidden" type="button" data-filter="PLUS" aria-pressed="false"><span>Plus</span><span class="agm-chip-count" data-count-for="PLUS"></span></button>
+        <button class="agm-chip hidden" type="button" data-filter="ENTERPRISE" aria-pressed="false"><span>Enterprise</span><span class="agm-chip-count" data-count-for="ENTERPRISE"></span></button>
         <button class="agm-chip" type="button" data-filter="FREE" aria-pressed="false"><span>Free</span><span class="agm-chip-count" data-count-for="FREE"></span></button>
         <button class="agm-chip" type="button" data-filter="abnormal" aria-pressed="false"><span data-i18n="agManager.filter.abnormal">Abnormal</span><span class="agm-chip-count" data-count-for="abnormal"></span></button>
       </div>
@@ -166,6 +175,10 @@
         <select id="agmSortSelect" class="agm-select" data-i18n-aria-label="agManager.aria.sortAccounts" aria-label="Sort accounts">
           <option value="default" data-i18n="agManager.sort.default">Pool order</option>
           <option value="quota" data-i18n="agManager.sort.quota">Most quota left</option>
+          <option value="gemini5h" data-i18n="agManager.sort.gemini5h">Gemini 5h quota</option>
+          <option value="geminiWeekly" data-i18n="agManager.sort.geminiWeekly">Gemini Weekly quota</option>
+          <option value="claude5h" data-i18n="agManager.sort.claude5h">Claude/GPT 5h quota</option>
+          <option value="claudeWeekly" data-i18n="agManager.sort.claudeWeekly">Claude/GPT Weekly quota</option>
           <option value="tier" data-i18n="agManager.sort.tier">Plan tier</option>
           <option value="email" data-i18n="agManager.sort.email">Email (A–Z)</option>
           <option value="updated" data-i18n="agManager.sort.updated">Recently updated</option>
@@ -174,6 +187,9 @@
       <button id="agmToggleModelsBtn" class="agm-btn agm-toggle-models-btn" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleAllModels" aria-label="Expand or collapse all account models">
         <span class="agm-toggle-models-chevron" aria-hidden="true">▾</span>
         <span id="agmToggleModelsLabel" data-i18n="agManager.expandAllModels">Expand all models</span>
+      </button>
+      <button id="agmToggleClaudeBtn" class="agm-btn agm-toggle-claude-btn" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleClaudeQuota" aria-label="Show or hide Claude / GPT quota">
+        <span id="agmToggleClaudeLabel" data-i18n="agManager.hideClaudeQuota">Hide Claude/GPT</span>
       </button>
       <div class="agm-batch-bar">
         <label class="agm-select-all">

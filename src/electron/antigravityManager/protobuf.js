@@ -278,6 +278,24 @@ function createUnifiedTopicEntry(sentinelKey, payload) {
 }
 
 /**
+ * Create a raw (non-base64) unified-state Topic.data entry for JSON payloads
+ * such as `authStateWithContextSentinelKey` (Fixes #4026).
+ *
+ * @param {string} sentinelKey
+ * @param {Buffer | string} rawPayload
+ * @returns {Buffer}
+ */
+function createUnifiedRawTopicEntry(sentinelKey, rawPayload) {
+  const buf = Buffer.isBuffer(rawPayload) ? rawPayload : Buffer.from(String(rawPayload || ''), 'utf8');
+  const row = encodeLenDelimField(1, buf);
+  const entry = Buffer.concat([
+    encodeStringField(1, sentinelKey),
+    encodeLenDelimField(2, row)
+  ]);
+  return encodeLenDelimField(1, entry);
+}
+
+/**
  * @param {string} sentinelKey
  * @param {Buffer} payload
  * @returns {string}
@@ -410,6 +428,7 @@ module.exports = {
   createMinimalUserStatusPayload,
   createOAuthInfo,
   createStringValuePayload,
+  createUnifiedRawTopicEntry,
   createUnifiedStateEntry,
   createUnifiedTopicEntry,
   decodeUnifiedStateEntryWithTarget,

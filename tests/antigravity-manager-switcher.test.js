@@ -852,3 +852,38 @@ test('Windows app.asar version parser, stdin-bridge desktop restart, child-worke
   });
   assert.equal(asyncAttempts, 2);
 });
+
+test('parseRunningWslDistros and syncWslFileCredentialsAsync support UTF-16LE WSL output and existing .gemini dirs', async (t) => {
+  const utf16Out = Buffer.from('\uFEFFUbuntu\r\nDebian\r\n', 'utf16le');
+  assert.deepEqual(switcher.parseRunningWslDistros(utf16Out), ['Ubuntu', 'Debian']);
+  assert.deepEqual(switcher.parseRunningWslDistros('Alpine\nUbuntu\n'), ['Alpine', 'Ubuntu']);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-wsl-sync-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const writtenDirs = [];
+  const fakeRoot = '\\\\wsl.localhost\\Ubuntu';
+  const existingDirs = new Set([
+    `${fakeRoot}\\root\\.gemini`,
+    `${fakeRoot}\\home`,
+    `${fakeRoot}\\home\\alice\\.gemini`
+  ]);
+  const count = await switcher.syncWslFileCredentialsAsync(
+    { accessToken: 'ya29.wsl', refreshToken: '1//wsl', expiryTimestamp: 1800000000, email: 'wsl@example.com' },
+    {
+      platform: 'win32',
+      execWsl: async () => Buffer.from('Ubuntu\r\n', 'utf16le'),
+      fs: /** @type {any} */ ({
+        existsSync: (p) => existingDirs.has(String(p)),
+        statSync: () => ({ isDirectory: () => true }),
+        readdirSync: (p) => (String(p) === `${fakeRoot}\\home`
+          ? [{ name: 'alice', isDirectory: () => true }, { name: 'bob', isDirectory: () => true }]
+          : [])
+      }),
+      fileCredentials: {
+        writeFileCredentialsAsync: async (_tok, opts) => { writtenDirs.push(opts.geminiDir); }
+      }
+    }
+  );
+  assert.equal(count, 2);
+  assert.deepEqual(writtenDirs, [`${fakeRoot}\\root\\.gemini`, `${fakeRoot}\\home\\alice\\.gemini`]);
+});

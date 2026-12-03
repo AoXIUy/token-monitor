@@ -253,3 +253,15 @@ test('sanitizeAntigravityManagerSnapshot preserves disabled buckets with null re
   assert.equal(buckets[1].remainingFraction, 0.72);
   assert.equal(buckets[1].description, 'Resets in 6 days');
 });
+
+test('sanitizeAntigravityManagerSnapshot normalizes explicit PLUS and g1-plus-tier fallback rawTier', () => {
+  const clean = sanitizeAntigravityManagerSnapshot({
+    deviceId: 'host-plus',
+    accounts: [
+      { id: 'p1', email: 'explicit@example.com', subscriptionTier: 'PLUS', quota: { models: [] } },
+      { id: 'p2', email: 'fallback@example.com', subscriptionTier: 'FREE', quota: { rawTier: 'g1-plus-tier', models: [] } }
+    ]
+  });
+  assert.equal(clean.accounts[0].subscriptionTier, 'PLUS');
+  assert.equal(clean.accounts[1].subscriptionTier, 'PLUS');
+});

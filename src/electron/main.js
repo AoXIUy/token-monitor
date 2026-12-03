@@ -8998,6 +8998,11 @@ function ensureAntigravityManagerService() {
         try { antigravityManagerWindow.webContents.send('antigravityManager:refreshProgress', progress); } catch (_) {}
       }
     },
+    onWarmupProgress: (progress) => {
+      if (antigravityManagerWindow && !antigravityManagerWindow.isDestroyed()) {
+        try { antigravityManagerWindow.webContents.send('antigravityManager:warmupProgress', progress); } catch (_) {}
+      }
+    },
     onImportProgress: (progress) => {
       if (antigravityManagerWindow && !antigravityManagerWindow.isDestroyed()) {
         try { antigravityManagerWindow.webContents.send('antigravityManager:importProgress', progress); } catch (_) {}
@@ -11626,6 +11631,10 @@ app.whenReady().then(() => {
   ipcMain.handle('antigravityManager:refreshAccounts', (_event, ids) => ensureAntigravityManagerService().refreshAccounts(Array.isArray(ids) ? ids : []));
   ipcMain.handle('antigravityManager:refreshAll', () => ensureAntigravityManagerService().refreshAccounts([]));
   ipcMain.handle('antigravityManager:cancelRefresh', () => ensureAntigravityManagerService().cancelRefresh());
+  ipcMain.handle('antigravityManager:warmupAccount', (_event, id, opts) => ensureAntigravityManagerService().warmupAccount(id, opts || {}));
+  ipcMain.handle('antigravityManager:warmupAccounts', (_event, ids, opts) => ensureAntigravityManagerService().warmupAccounts(Array.isArray(ids) ? ids : [], opts || {}));
+  ipcMain.handle('antigravityManager:warmupAll', (_event, opts) => ensureAntigravityManagerService().warmupAccounts([], opts || {}));
+  ipcMain.handle('antigravityManager:cancelWarmup', () => ensureAntigravityManagerService().cancelWarmup());
   ipcMain.handle('antigravityManager:switchAccount', (_event, id, targetClient) => ensureAntigravityManagerService().switchAccountTo(id, targetClient));
   ipcMain.handle('antigravityManager:switchBestAccount', (_event, targetClient) => ensureAntigravityManagerService().switchBestAccount(targetClient));
   ipcMain.handle('antigravityManager:detectActiveClients', () => ensureAntigravityManagerService().detectActiveClientsAsync());

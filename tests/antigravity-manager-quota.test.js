@@ -164,10 +164,12 @@ test('fetchAccountQuota preserves UNKNOWN tier when loadCodeAssist fails', async
   assert.equal(res.subscriptionTier, 'UNKNOWN');
 });
 
-test('defaultEgressUserAgent uses antigravity/hub/2.35.2 and extractGemini4Codename covers Neon/Carbon/Hydrogen/Orchestrator', () => {
-  assert.equal(quota.KNOWN_STABLE_VERSION, '2.35.2');
-  assert.equal(quota.defaultEgressUserAgent('linux', 'x64'), 'antigravity/hub/2.35.2 linux/amd64');
-  assert.equal(quota.defaultEgressUserAgent('win32', 'x64'), 'antigravity/hub/2.35.2 windows/amd64');
+test('defaultEgressUserAgent uses v5.0.5 Hub metadata and extractGemini4Codename covers Neon/Carbon/Hydrogen/Orchestrator', () => {
+  assert.equal(quota.KNOWN_STABLE_VERSION, '4.3.0');
+  assert.equal(quota.OFFICIAL_HUB_VERSION, '2.34.0');
+  assert.equal(quota.OFFICIAL_HUB_CL, '1026637980');
+  assert.equal(quota.defaultEgressUserAgent('linux', 'x64'), 'antigravity/hub/2.34.0 (aidev_client; os_type=linux; arch=amd64; cl=1026637980)');
+  assert.equal(quota.defaultEgressUserAgent('win32', 'x64'), 'antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)');
 
   assert.equal(quota.extractGemini4Codename('gemini-4-neon-xhigh'), 'neon');
   assert.equal(quota.extractGemini4Codename('gemini-4-carbon-high'), 'carbon');
@@ -368,4 +370,143 @@ test('fetchAccountQuota and resolveEffectiveModelQuota prefer RetrieveUserQuotaS
     percentage: 68,
     resetTime: '2026-11-28T14:01:16Z'
   });
+});
+
+test('fetchAccountQuota maps g1-plus-tier to PLUS, omits unauthorized Claude/3P, and propagates summary 403 blocks', async () => {
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const plusRes = await quota.fetchAccountQuota(
+    { id: 'plus-1', email: 'plus@example.com' },
+    { accessToken: 'ya29.plus', refreshToken: '1//plus', expiryTimestamp: futureExp },
+    {
+      fetch: async (url) => {
+        if (String(url).includes('loadCodeAssist')) {
+          return new Response(JSON.stringify({
+            cloudaicompanionProject: { id: 'proj-plus' },
+            paidTier: { id: 'g1-plus-tier' }
+          }), { status: 200 });
+        }
+        if (String(url).includes('fetchAvailableModels')) {
+          return new Response(JSON.stringify({
+            models: {
+              'gemini-4-neon-high': { displayName: 'Gemini 4 Neon', quotaInfo: { remainingFraction: 0.9, resetTime: '2026-12-03T12:00:00Z' } },
+              'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5', quotaInfo: { remainingFraction: 0.5, resetTime: '2026-12-03T12:00:00Z' } }
+            }
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          response: {
+            groups: [
+              {
+                displayName: 'Gemini Models',
+                buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.9, resetTime: '2026-12-03T12:00:00Z' }]
+              }
+            ]
+          }
+        }), { status: 200 });
+      }
+    }
+  );
+  assert.equal(plusRes.ok, true);
+  assert.equal(plusRes.subscriptionTier, 'PLUS');
+  assert.equal(plusRes.quota.rawTier, 'g1-plus-tier');
+  assert.deepEqual(plusRes.quota.models.map((m) => m.name), ['gemini-4-neon-high']);
+
+  const blockedRes = await quota.fetchAccountQuota(
+    { id: 'blk-1', email: 'blocked@example.com' },
+    { accessToken: 'ya29.blk', refreshToken: '1//blk', expiryTimestamp: futureExp },
+    {
+      fetch: async (url) => {
+        if (String(url).includes('loadCodeAssist')) {
+          return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+        }
+        if (String(url).includes('fetchAvailableModels')) {
+          return new Response(JSON.stringify({ models: {} }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          error: {
+            code: 403,
+            message: 'Account validation required',
+            details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'VALIDATION_REQUIRED', metadata: { validation_url: 'https://accounts.google.com/v' } }]
+          }
+        }), { status: 403 });
+      }
+    }
+  );
+  assert.equal(blockedRes.classification.kind, 'validationRequired');
+  assert.equal(blockedRes.quota.isForbidden, true);
+});
+
+test('selectModelsForManualWarmup and warmupModelDirectly target direct v1internal endpoints safely', async () => {
+  const nowMs = Date.parse('2026-12-03T10:00:00Z');
+  const candidates = quota.selectModelsForManualWarmup({
+    subscriptionTier: 'PRO',
+    groups: [
+      {
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'g-5h', window: '5h', remainingFraction: 1, resetTime: '' },
+          { bucketId: 'g-wk', window: 'weekly', remainingFraction: 0.82, resetTime: '2026-12-09T10:00:00Z' }
+        ]
+      },
+      {
+        displayName: 'Claude and GPT models',
+        buckets: [
+          { bucketId: 'c-5h', window: '5h', remainingFraction: 0.5, resetTime: '2026-12-03T14:00:00Z' },
+          { bucketId: 'c-wk', window: 'weekly', remainingFraction: 0.5, resetTime: '2026-12-09T10:00:00Z' }
+        ]
+      }
+    ],
+    models: [
+      { name: 'gemini-3-flash', percentage: 99 },
+      { name: 'gemini-3.8-flash', percentage: 82 },
+      { name: 'gemini-4-neon-thinking', percentage: 82 },
+      { name: 'claude-sonnet-4-6', percentage: 50 }
+    ]
+  }, { nowMs });
+  assert.deepEqual(candidates.map((c) => c.model), ['gemini-3.8-flash']);
+
+  const consumerEnv = quota.buildWarmupEnvelope({ modelName: 'gemini-3.8-flash', projectId: '', nowMs });
+  assert.equal(consumerEnv.project, 'aicode-consumers');
+  assert.equal(consumerEnv.isCustomGcp, false);
+  assert.equal('enabledCreditTypes' in consumerEnv.envelope, false);
+  assert.equal('requestType' in consumerEnv.envelope, false);
+
+  const customEnv = quota.buildWarmupEnvelope({ modelName: 'claude-opus-4-6', projectId: 'my-gcp-proj', nowMs });
+  assert.equal(customEnv.isCustomGcp, true);
+  assert.deepEqual(customEnv.envelope.enabledCreditTypes, ['GOOGLE_ONE_AI']);
+
+  /** @type {Array<{ url: string, headers: Record<string, string>, body: any }>} */
+  const calls = [];
+  const consumerWarm = await quota.warmupModelDirectly({
+    accessToken: 'ya29.test',
+    projectId: '',
+    modelName: 'gemini-3.8-flash',
+    deps: {
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+        return new Response('data: {}\n\n', { status: 200 });
+      }
+    }
+  });
+  assert.equal(consumerWarm.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal('x-goog-user-project' in calls[0].headers, false);
+  assert.equal(calls[0].body.project, 'aicode-consumers');
+
+  calls.length = 0;
+  const gcpWarm = await quota.warmupModelDirectly({
+    accessToken: 'ya29.test',
+    projectId: 'my-gcp-proj',
+    modelName: 'gemini-2.5-pro',
+    deps: {
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+        return new Response('This model is no longer available.', { status: 200 });
+      }
+    }
+  });
+  assert.equal(gcpWarm.ok, false);
+  assert.equal(gcpWarm.isRetired, true);
+  assert.equal(calls[0].headers['x-goog-user-project'], 'my-gcp-proj');
+  assert.match(calls[0].url, /generateContent$/);
 });

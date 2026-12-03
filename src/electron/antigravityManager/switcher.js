@@ -1,6 +1,9 @@
 // @ts-check
 'use strict';
 
+const { execFile } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 const oauth = require('./oauth');
 const stateDb = require('./stateDb');
 const keyring = require('./keyring');
@@ -80,6 +83,13 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
     }
 
     try {
+      const dpApi = deps.deviceProfile || deviceProfile;
+      if (typeof dpApi.syncClassicAppStorageOnboarding === 'function') {
+        dpApi.syncClassicAppStorageOnboarding(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
+      }
+    } catch (_) {}
+
+    try {
       (deps.keyring || keyring).writeToSystemKeyring({
         accessToken: tokenData.accessToken,
         refreshToken: tokenData.refreshToken,
@@ -157,6 +167,13 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
       (deps.stateDb || stateDb).writeServiceMachineId(dbPath, account.deviceProfile.macMachineId, deps);
     } catch (_) {}
   }
+
+  try {
+    const dpApi = deps.deviceProfile || deviceProfile;
+    if (typeof dpApi.syncClassicAppStorageOnboarding === 'function') {
+      dpApi.syncClassicAppStorageOnboarding(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
+    }
+  } catch (_) {}
 
   try {
     (deps.fileCredentials || fileCredentials).writeFileCredentials({
@@ -284,6 +301,14 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
 
     await injectDb(Boolean(account.deviceProfile && storagePath));
 
+    try {
+      if (typeof dp.syncClassicAppStorageOnboardingAsync === 'function') {
+        await dp.syncClassicAppStorageOnboardingAsync(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
+      } else if (typeof dp.syncClassicAppStorageOnboarding === 'function') {
+        dp.syncClassicAppStorageOnboarding(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
+      }
+    } catch (_) {}
+
     await Promise.all([
       writeKeyringSafe().catch(() => {}),
       writeFilesSafe()
@@ -329,6 +354,14 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
       sdb.writeServiceMachineId(dbPath, account.deviceProfile.macMachineId, deps);
     } catch (_) {}
   }
+
+  try {
+    if (typeof dp.syncClassicAppStorageOnboardingAsync === 'function') {
+      await dp.syncClassicAppStorageOnboardingAsync(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
+    } else if (typeof dp.syncClassicAppStorageOnboarding === 'function') {
+      dp.syncClassicAppStorageOnboarding(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
+    }
+  } catch (_) {}
 
   await writeFilesSafe();
 }
@@ -425,6 +458,7 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
       throw new Error('Could not verify AGY CLI keyring credential write');
     }
     store.setActiveAccount('agy', activeAccount.id);
+    await syncWslFileCredentialsAsync(credPayload, { ...deps, syncAgyCli: true }).catch(() => 0);
     return { ok: true, target: 'agy', mode: 'cli', accountId: activeAccount.id };
   }
 
@@ -456,6 +490,7 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
       ? await pm.killAcpServersAsync(deps)
       : pm.killAcpServers(deps);
     store.setActiveAccount('acp', activeAccount.id);
+    await syncWslFileCredentialsAsync(acpFilePayload, deps).catch(() => 0);
     return { ok: true, target: 'acp', mode: 'acp', restartedProcesses: killedAcp, accountId: activeAccount.id };
   };
 
@@ -592,6 +627,13 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
   if (deps.syncAgyCli) {
     store.setActiveAccount('agy', activeAccount.id);
   }
+  await syncWslFileCredentialsAsync({
+    accessToken: freshToken.accessToken,
+    refreshToken: freshToken.refreshToken,
+    expiryTimestamp: freshToken.expiryTimestamp,
+    email: activeAccount.email,
+    idToken: freshToken.idToken
+  }, { ...deps, syncAgyCli: Boolean(deps.syncAgyCli) }).catch(() => 0);
   return {
     ok: true,
     target: activeSlot,
@@ -599,6 +641,118 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
     launched,
     accountId: activeAccount.id
   };
+}
+
+/**
+ * Parse `wsl.exe --list --running --quiet` stdout (UTF-16LE or UTF-8).
+ * @param {Buffer | string | null | undefined} stdout
+ * @returns {string[]}
+ */
+function parseRunningWslDistros(stdout) {
+  if (!stdout) return [];
+  const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout), 'utf8');
+  if (buf.length === 0) return [];
+  const text = buf.length >= 2 && buf.length % 2 === 0 && buf.includes(0)
+    ? buf.toString('utf16le')
+    : buf.toString('utf8');
+  const clean = text.replace(/^\uFEFF/, '');
+  /** @type {string[]} */
+  const out = [];
+  for (const line of clean.split(/\r?\n/)) {
+    const name = line.replace(/[\s\0]+/g, ' ').trim();
+    if (name && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/**
+ * Sync fallback credentials to already-existing `.gemini` directories inside running WSL distros
+ * (both `/root/.gemini` and `/home/<user>/.gemini`, Fixes #4032 & #4122).
+ * Stops at the first reachable UNC prefix (`\\wsl.localhost\<distro>` or `\\wsl$\<distro>`).
+ *
+ * @param {{
+ *   accessToken: string,
+ *   refreshToken: string,
+ *   expiryTimestamp: number,
+ *   email?: string,
+ *   idToken?: string | null
+ * }} tokenData
+ * @param {{
+ *   platform?: NodeJS.Platform,
+ *   syncAgyCli?: boolean,
+ *   fileCredentials?: typeof fileCredentials,
+ *   fs?: typeof fs,
+ *   execWsl?: () => Promise<Buffer | string>
+ * }} [deps]
+ */
+async function syncWslFileCredentialsAsync(tokenData, deps = {}) {
+  const platform = deps.platform || process.platform;
+  if (platform !== 'win32') return 0;
+  const fsApi = deps.fs || fs;
+  const fc = deps.fileCredentials || fileCredentials;
+
+  /** @type {string[]} */
+  let distros;
+  try {
+    const rawOut = typeof deps.execWsl === 'function'
+      ? await deps.execWsl()
+      : await new Promise((resolve) => {
+          execFile('wsl.exe', ['--list', '--running', '--quiet'], { encoding: 'buffer', timeout: 2000, windowsHide: true }, (err, stdout) => {
+            if (err) resolve(Buffer.alloc(0));
+            else resolve(stdout || Buffer.alloc(0));
+          });
+        });
+    distros = parseRunningWslDistros(rawOut);
+  } catch (_) {
+    return 0;
+  }
+
+  let syncedCount = 0;
+  for (const distro of distros) {
+    const roots = [`\\\\wsl.localhost\\${distro}`, `\\\\wsl$\\${distro}`];
+    /** @type {string[]} */
+    const targetGeminiDirs = [];
+    for (const root of roots) {
+      let rootHit = false;
+      const rootGemini = path.win32.join(root, 'root', '.gemini');
+      try {
+        if (fsApi.existsSync(rootGemini) && fsApi.statSync(rootGemini).isDirectory()) {
+          targetGeminiDirs.push(rootGemini);
+          rootHit = true;
+        }
+      } catch (_) {}
+
+      const homeBase = path.win32.join(root, 'home');
+      try {
+        if (fsApi.existsSync(homeBase) && fsApi.statSync(homeBase).isDirectory()) {
+          rootHit = true;
+          for (const entry of fsApi.readdirSync(homeBase, { withFileTypes: true })) {
+            if (!entry?.isDirectory?.()) continue;
+            const userGemini = path.win32.join(homeBase, entry.name, '.gemini');
+            try {
+              if (fsApi.existsSync(userGemini) && fsApi.statSync(userGemini).isDirectory()) {
+                targetGeminiDirs.push(userGemini);
+              }
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+
+      if (rootHit) break;
+    }
+
+    for (const geminiDir of targetGeminiDirs) {
+      try {
+        if (typeof fc.writeFileCredentialsAsync === 'function') {
+          await fc.writeFileCredentialsAsync(tokenData, { ...deps, geminiDir, syncAgyCli: Boolean(deps.syncAgyCli) });
+        } else {
+          fc.writeFileCredentials(tokenData, { ...deps, geminiDir, syncAgyCli: Boolean(deps.syncAgyCli) });
+        }
+        syncedCount += 1;
+      } catch (_) {}
+    }
+  }
+  return syncedCount;
 }
 
 /**
@@ -616,7 +770,9 @@ function pickBestAccount(accounts, options) {
 module.exports = {
   applyAccountCredentials,
   applyAccountCredentialsAsync,
+  parseRunningWslDistros,
   pickBestAccount,
   resolveEffectiveTarget,
-  switchAccount
+  switchAccount,
+  syncWslFileCredentialsAsync
 };

@@ -113,6 +113,15 @@ function writeFileCredentials(tokenData, options = {}) {
   // 1. Standalone / IDE fallback
   writePrivateJsonFile(path.join(geminiDir, 'jetski-standalone-oauth-token'), agyToken);
 
+  // 1.5 Hub desktop app (Antigravity 2.x) fallback credential inside ~/.gemini/antigravity/
+  // Only sync when the directory already exists (avoid creating unused dirs, Fixes #4149).
+  const hubAppDir = path.join(geminiDir, 'antigravity');
+  try {
+    if (fs.existsSync(hubAppDir) && fs.statSync(hubAppDir).isDirectory()) {
+      writePrivateJsonFile(path.join(hubAppDir, 'antigravity-oauth-token'), agyToken);
+    }
+  } catch (_) {}
+
   // 2. CLI-specific file (only when switching AGY CLI)
   if (options.syncAgyCli) {
     writePrivateJsonFile(path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token'), agyToken);
@@ -207,6 +216,7 @@ function readLocalCredentialFiles(options = {}) {
   const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home);
   const candidates = [
     { source: 'standalone-file', file: path.join(geminiDir, 'jetski-standalone-oauth-token') },
+    { source: 'hub-app-file', file: path.join(geminiDir, 'antigravity', 'antigravity-oauth-token') },
     { source: 'cli-file', file: path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token') },
     { source: 'acp-file', file: path.join(geminiDir, 'antigravity-acp', 'acp_token.json') },
     { source: 'oauth-creds', file: path.join(geminiDir, 'oauth_creds.json') }
@@ -239,6 +249,7 @@ async function readLocalCredentialFilesAsync(options = {}) {
   const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home);
   const candidates = [
     { source: 'standalone-file', file: path.join(geminiDir, 'jetski-standalone-oauth-token') },
+    { source: 'hub-app-file', file: path.join(geminiDir, 'antigravity', 'antigravity-oauth-token') },
     { source: 'cli-file', file: path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token') },
     { source: 'acp-file', file: path.join(geminiDir, 'antigravity-acp', 'acp_token.json') },
     { source: 'oauth-creds', file: path.join(geminiDir, 'oauth_creds.json') }
@@ -316,6 +327,15 @@ async function writeFileCredentialsAsync(tokenData, options = {}) {
   if (options.syncAgyCli) {
     writes.push(writePrivateJsonFileAsync(path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token'), agyToken));
   }
+  const hubAppDir = path.join(geminiDir, 'antigravity');
+  writes.push((async () => {
+    try {
+      const st = await fs.promises.stat(hubAppDir);
+      if (st.isDirectory()) {
+        await writePrivateJsonFileAsync(path.join(hubAppDir, 'antigravity-oauth-token'), agyToken);
+      }
+    } catch (_) {}
+  })());
   await Promise.all(writes);
 
   if (tokenData.email) {
