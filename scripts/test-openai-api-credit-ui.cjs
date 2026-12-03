@@ -39,7 +39,7 @@ const deadline=setTimeout(()=>{console.error('UI deadline',errors);app.exit(1);}
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 function defaults() {
   const source = fs.readFileSync(path.join(root, 'src/electron/main.js'), 'utf8');
-  const fn = source.slice(source.indexOf('function defaultSettings()'), source.indexOf('\nfunction normalizeCollectionMode('));
+  const fn = source.slice(source.indexOf('function normalizeHubHostBind('), source.indexOf('\nfunction normalizeCollectionMode('));
   return vm.runInNewContext(fn + ';defaultSettings()', {
     process: { env: {} }, HUB_DEFAULT_PORT: 17321, HOME_LIMIT_ACCOUNT_COUNT_DEFAULT: 3,
     ...require('../src/shared/limits/collector'), ...require('../src/shared/currency'),
@@ -48,6 +48,7 @@ function defaults() {
     ...require('../src/electron/renderer/viewDisplayPreferences'), ...require('../src/electron/renderer/homeModulePreferences'),
     ...require('../src/electron/limits/accountSettings'),
     ...require('../src/shared/aiReportAnalyzer'),
+    ...require('../src/electron/macBackdropMode'),
     normalizeAntigravityMatcher: require('../src/shared/approvalHooks').normalizeAntigravityMatcher,
     fontSettingsApi: require('../src/shared/fontSettings'), pluginPlacements: require('../src/shared/plugins/placements'),
     normalizeHistoryIntervalMs: () => 60000, defaultDeviceId: () => 'fixture', defaultLimitProviderOrder: () => ''

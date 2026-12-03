@@ -101,6 +101,10 @@ function localDayKey(date = new Date()) {
 
 function makeRichDevice(deviceId = 'mac-1', dayKey = localDayKey()) {
   const nowIso = new Date().toISOString();
+  const [y, m, d] = dayKey.split('-').map(Number);
+  const dayStartIso = new Date(y, m - 1, d, 0, 0, 0, 0).toISOString();
+  const dayEndIso = new Date(Math.max(new Date(y, m - 1, d + 1, 0, 0, 0, 0).getTime(), Date.now() + 3_600_000)).toISOString();
+  const monthStartIso = new Date(y, m - 1, 1, 0, 0, 0, 0).toISOString();
   const tokens = 120_000;
   return {
     deviceId,
@@ -122,8 +126,8 @@ function makeRichDevice(deviceId = 'mac-1', dayKey = localDayKey()) {
       }
     },
     periodWindows: {
-      today: { key: dayKey, start: `${dayKey}T00:00:00.000Z`, endsAt: `${dayKey}T23:59:59.999Z` },
-      month: { key: dayKey.slice(0, 7), start: `${dayKey.slice(0, 7)}-01T00:00:00.000Z` }
+      today: { key: dayKey, start: dayStartIso, endsAt: dayEndIso },
+      month: { key: dayKey.slice(0, 7), start: monthStartIso }
     },
     periods: {
       today: {
