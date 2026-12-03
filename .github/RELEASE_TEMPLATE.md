@@ -4,21 +4,20 @@
 
 <!-- app-update-notes:en:start -->
 ### Added
-- **Built-in WeChat ClawBot runtime:** Embeds direct Tencent iLink long-polling, active notifications, and automatic QR pairing (`builtin-weixin`) so Desktop and Node Hub work with WeChat out of the box — no external `openclaw` CLI or Gateway required.
-- **Two-way WeChat commands and keywords:** Supports instant slash commands (`/help`, `/usage`, `/today`, `/month`, `/projects`, `/models`, `/tools`, `/limits`, `/sessions`, `/rate`, `/subscriptions`, `/devices`, `/status`, `/report`, `/reset`) and natural-language keyword lookups even when no AI API key is configured.
-- **Built-in AI conversational Q&A:** Runs a 9-tool read-only Q&A loop over WeChat using either OpenAI-compatible or Anthropic Messages APIs, inheriting Third-Party AI Report Analysis by default or allowing a dedicated custom model and isolated API key override.
-- **Runtime diagnostics and reconnect controls:** Adds live built-in ClawBot connection status and a one-click Reconnect action across Desktop `local`, `host`, and connected `client` modes via `/api/integrations/openclaw/runtime` and `/api/integrations/openclaw/runtime/restart`.
+- **Manual quota-cycle activation in Antigravity Account Manager:** Triggers minimal-token direct `v1internal` upstream requests for single, selected, or all eligible accounts via lightweight non-thinking models, automatically refreshes quotas afterward to surface new 5h/weekly `resetTime` countdowns, and skips pools whose cycles are already active without altering proxy traffic.
+- **Google AI Plus tier and granular quota controls:** Recognizes `PLUS` (`g1-plus-tier`) and `ENTERPRISE` subscriptions across Hub snapshots and tier filters/ranking, adds persistent **Hide Claude/GPT** quota visibility toggles, and adds per-pool, per-window sorting (`Gemini 5h`, `Gemini Weekly`, `Claude/GPT 5h`, `Claude/GPT Weekly`).
 
 ### Improved
-- **Single-poller handoff and CLI compatibility:** Automatically pauses local polling when switching into Desktop `host` mode and shares `~/.openclaw/openclaw-weixin/` state files so switching to or from an external OpenClaw Gateway works without re-scanning QR codes.
-- **OpenClaw Settings experience:** Adapts cleanly to `builtin-weixin` mode across all 7 UI languages, collapsing external Gateway fields while surfacing clear connection status and QR guidance.
+- **Quota accuracy, stale-snapshot protection, and 403 handling:** Propagates `retrieveUserQuotaSummary` 403 verification/ban classifications, preserves newer active quota buckets against older expired snapshots, filters unauthorized Claude/3P or `-disabled` models when backend groups exclude them, and ranks `Argon` ahead of `Hydrogen` in capability badges.
+- **IDE credential sync and multi-environment switching:** Injects `authStateWithContextSentinelKey` and `cloudcode.userState`, syncs existing `~/.gemini/antigravity/antigravity-oauth-token` and IDE `app_storage.json` onboarding files, discovers `.config/antigravity` / `AntigravityIDE` paths cleanly, and mirrors fallback credentials into running Windows WSL distros.
+- **Hardened OAuth callback server:** Ignores `/favicon.ico` and empty browser preconnect sockets so background probes never terminate active Google OAuth loopback sign-in listeners.
 <!-- app-update-notes:en:end -->
 ## Download
 
-- **Windows Installer** — [Token-Monitor-Setup-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-Setup-0.110.0.exe) (recommended)
-- **Windows Portable** — [Token-Monitor-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0.exe) (no install required)
-- **Linux amd64** — [Token-Monitor-0.110.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.110.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-x86_64.AppImage)
+- **Windows Installer** — [Token-Monitor-Setup-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-Setup-0.111.0.exe) (recommended)
+- **Windows Portable** — [Token-Monitor-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0.exe) (no install required)
+- **Linux amd64** — [Token-Monitor-0.111.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.111.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-x86_64.AppImage)
 
 <details>
 <summary><strong>First launch and other notes</strong></summary>
@@ -27,7 +26,7 @@
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.110.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.110.0-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.111.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.111.0-x86_64.AppImage` then run it.
 
 ### Other notes
 
@@ -47,22 +46,21 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 <!-- app-update-notes:zh:start -->
 ### 新增
-- **内置微信 ClawBot 运行时：** 原生集成腾讯 iLink 长轮询、主动通知推送与扫码自动配置（`builtin-weixin`），无需安装外部 `openclaw` CLI 或独立 Gateway 即可开箱即用。
-- **微信双向快捷指令与关键词直查：** 支持 `/help`、`/usage`、`/today`、`/month`、`/projects`、`/models`、`/tools`、`/limits`、`/sessions`、`/rate`、`/subscriptions`、`/devices`、`/status`、`/report`、`/reset` 等斜杠指令，以及未配置 AI 模型时仍可用的中英文关键词直查。
-- **内置 AI 工具调用智能问答：** 支持基于 OpenAI 兼容协议或 Anthropic Messages 协议的 9 工具只读实时问答，默认沿用第三方 AI 报告分析配置，也支持独立指定自定义模型与隔离存储的 API Key。
-- **内置运行时诊断与重连控制：** 在桌面端 `local`、`host` 及已连接的 `client` 模式设置中展示实时连接状态与一键重连按钮，并提供 `/api/integrations/openclaw/runtime` 与 `/api/integrations/openclaw/runtime/restart` 接口。
+- **Antigravity 账号管理手动蹬额度：** 支持为单个、勾选或全部可用账号直连上游 `v1internal` 发送极小 Token 请求，优先选取轻量化非思考模型触发 5h/周重置周期并在完成后自动刷新最新倒计时；已处于倒计时周期的额度池自动跳过且不涉及代理转发。
+- **Google AI Plus 分层与细粒度筛选排序：** 支持识别 `PLUS`（`g1-plus-tier`）与 `ENTERPRISE` 套餐并同步至 Hub 脱敏快照与切号优先级，新增持久化「隐藏 Claude/GPT」配额开关及分池分周期排序（`Gemini 5h`、`Gemini 周`、`Claude/GPT 5h`、`Claude/GPT 周`）。
 
 ### 改进
-- **单轮询无感切换与外置 CLI 兼容：** 在桌面端 `local` 与 `host` 模式切换时自动安全交接微信长轮询避免抢占更新，并完全兼容 `~/.openclaw/openclaw-weixin/` 磁盘状态，与外置 OpenClaw Gateway 互切无需重复扫码。
-- **OpenClaw 设置面板体验：** 在 `builtin-weixin` 模式下自动收纳外置 Gateway 表单项，并在全部 7 种界面语言中提供清晰的内置状态与扫码引导文案。
+- **配额准确性、防旧快照回写与 403 状态同步：** 透传 `retrieveUserQuotaSummary` 的 403 验证与封禁分类，防止较旧过期快照覆盖较新活跃窗口，剔除后端未授权的 Claude/3P 及 `-disabled` 模型展示，并在能力徽章中将 `Argon` 优先级排在 `Hydrogen` 之前。
+- **IDE 凭据同步与多环境切号兼容性：** 补充写入 `authStateWithContextSentinelKey` 与 `cloudcode.userState`，按需同步 `~/.gemini/antigravity/antigravity-oauth-token` 与已有 `app_storage.json` 引导状态，完善 `.config/antigravity` / `AntigravityIDE` 路径发现及 Windows WSL 实例 `/root/.gemini` / `/home/*/.gemini` 凭据同步。
+- **OAuth 本地回调服务端加固：** 自动对 `/favicon.ico` 与浏览器空预连接返回 204，避免探测连接误中断正在进行的 Google 授权监听。
 <!-- app-update-notes:zh:end -->
 
 ## 下载
 
-- **Windows 安装版** — [Token-Monitor-Setup-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-Setup-0.110.0.exe)（推荐）
-- **Windows 便携版** — [Token-Monitor-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0.exe)（免安装）
-- **Linux amd64** — [Token-Monitor-0.110.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.110.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-x86_64.AppImage)
+- **Windows 安装版** — [Token-Monitor-Setup-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-Setup-0.111.0.exe)（推荐）
+- **Windows 便携版** — [Token-Monitor-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0.exe)（免安装）
+- **Linux amd64** — [Token-Monitor-0.111.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.111.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-x86_64.AppImage)
 
 <details>
 <summary><strong>首次启动与其他说明</strong></summary>
@@ -71,7 +69,7 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.110.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.110.0-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.111.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.111.0-x86_64.AppImage` then run it.
 
 ### 其他说明
 
@@ -86,7 +84,7 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ---
 
 <details>
-<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.109.1...v0.110.0">v0.109.1...v0.110.0</a></summary>
+<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.110.0...v0.111.0">v0.110.0...v0.111.0</a></summary>
 
 <!-- github-generated-release-notes -->
 
@@ -104,22 +102,21 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:zh-TW:start -->
 ### 新增
-- **內建微信 ClawBot 執行階段：** 原生整合騰訊 iLink 長輪詢、主動通知推播與掃碼自動設定（`builtin-weixin`），無需安裝外部 `openclaw` CLI 或獨立 Gateway 即可開箱即用。
-- **微信雙向快捷指令與關鍵詞直查：** 支援 `/help`、`/usage`、`/today`、`/month`、`/projects`、`/models`、`/tools`、`/limits`、`/sessions`、`/rate`、`/subscriptions`、`/devices`、`/status`、`/report`、`/reset` 等斜線指令，以及未設定 AI 模型時仍可用的中英文關鍵詞直查。
-- **內建 AI 工具呼叫智慧問答：** 支援基於 OpenAI 相容協定或 Anthropic Messages 協定的 9 工具唯讀即時問答，預設沿用第三方 AI 報告分析設定，也支援獨立指定自訂模型與隔離儲存的 API Key。
-- **內建執行階段診斷與重新連線控制：** 在桌面端 `local`、`host` 及已連線的 `client` 模式設定中顯示即時連線狀態與一鍵重新連線按鈕，並提供 `/api/integrations/openclaw/runtime` 與 `/api/integrations/openclaw/runtime/restart` 介面。
+- **Antigravity 帳號管理手動蹬額度：** 支援為單個、勾選或全部可用帳號直連上游 `v1internal` 發送極小 Token 請求，優先選取輕量化非思考模型觸發 5h/週重置週期並在完成後自動重新整理最新倒數計時；已處於倒數計時週期的額度池自動略過且不涉及代理轉發。
+- **Google AI Plus 分層與細粒度篩選排序：** 支援辨識 `PLUS`（`g1-plus-tier`）與 `ENTERPRISE` 方案並同步至 Hub 脫敏快照與切號優先級，新增持久化「隱藏 Claude/GPT」配額開關及分池分週期排序（`Gemini 5h`、`Gemini 週`、`Claude/GPT 5h`、`Claude/GPT 週`）。
 
 ### 改進
-- **單一輪詢無縫交接與外置 CLI 相容：** 在桌面端 `local` 與 `host` 模式切換時自動安全交接微信長輪詢避免搶佔更新，並完全相容 `~/.openclaw/openclaw-weixin/` 磁碟狀態，與外置 OpenClaw Gateway 互切無需重複掃碼。
-- **OpenClaw 設定面板體驗：** 在 `builtin-weixin` 模式下自動收納外置 Gateway 表單項目，並在全部 7 種介面語言中提供清晰的內建狀態與掃碼引導文案。
+- **配額準確性、防舊快照回寫與 403 狀態同步：** 透傳 `retrieveUserQuotaSummary` 的 403 驗證與封禁分類，防止較舊過期快照覆蓋較新活躍視窗，剔除後端未授權的 Claude/3P 及 `-disabled` 模型顯示，並在能力徽章中將 `Argon` 優先級排在 `Hydrogen` 之前。
+- **IDE 憑證同步與多環境切號相容性：** 補充寫入 `authStateWithContextSentinelKey` 與 `cloudcode.userState`，按需同步 `~/.gemini/antigravity/antigravity-oauth-token` 與既有 `app_storage.json` 引導狀態，完善 `.config/antigravity` / `AntigravityIDE` 路徑探索及 Windows WSL 執行個體 `/root/.gemini` / `/home/*/.gemini` 憑證同步。
+- **OAuth 本地回呼服務端加固：** 自動對 `/favicon.ico` 與瀏覽器空預連線回傳 204，避免探測連線誤中斷正在進行的 Google 授權監聽。
 <!-- app-update-notes:zh-TW:end -->
 
 ## 下載
 
-- **Windows 安裝版** — [Token-Monitor-Setup-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-Setup-0.110.0.exe)（推薦）
-- **Windows 便攜版** — [Token-Monitor-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0.exe)（免安裝）
-- **Linux amd64** — [Token-Monitor-0.110.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.110.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-x86_64.AppImage)
+- **Windows 安裝版** — [Token-Monitor-Setup-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-Setup-0.111.0.exe)（推薦）
+- **Windows 便攜版** — [Token-Monitor-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0.exe)（免安裝）
+- **Linux amd64** — [Token-Monitor-0.111.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.111.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-x86_64.AppImage)
 
 </details>
 
@@ -132,22 +129,21 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:ko:start -->
 ### 추가
-- **내장 위챗 ClawBot 런타임:** 텐센트 iLink 롱폴링, 능동 알림 전송, 자동 QR 페어링(`builtin-weixin`)을 내장하여 외부 `openclaw` CLI나 별도 Gateway 없이 바로 위챗 연동을 사용할 수 있습니다.
-- **양방향 위챗 슬래시 명령어 및 키워드 조회:** AI API 키가 없어도 `/help`, `/usage`, `/today`, `/month`, `/projects`, `/models`, `/tools`, `/limits`, `/sessions`, `/rate`, `/subscriptions`, `/devices`, `/status`, `/report`, `/reset` 명령과 자연어 키워드 조회를 바로 응답합니다.
-- **내장 AI 대화형 Q&A:** OpenAI 호환 및 Anthropic Messages API 기반 9개 읽기 전용 도구 루프를 실행하며, 기본으로 서드파티 AI 보고서 분석 모델을 상속하거나 전용 모델 및 분리된 API 키를 재정의할 수 있습니다.
-- **런타임 진단 및 재연결 제어:** 데스크톱 `local`, `host`, 연결된 `client` 모드 설정에서 실시간 연결 상태와 원클릭 다시 연결 버튼을 제공하며 `/api/integrations/openclaw/runtime` 및 `/api/integrations/openclaw/runtime/restart` 엔드포인트를 추가했습니다.
+- **Antigravity 계정 관리 수동 할당량 활성화:** 단일, 선택 또는 전체 사용 가능 계정에 대해 경량 비사고 모델로 `v1internal` 상향 최소 토큰 요청을 직접 보내 5시간/주간 초기화 주기를 활성화하고 완료 후 최신 카운트다운을 자동 갱신하며, 이미 활성화된 풀은 건너뛰어 프록시 트래픽을 변경하지 않습니다.
+- **Google AI Plus 등급 및 세분화된 할당량 제어:** Hub 스냅샷과 등급 필터/우선순위 전반에서 `PLUS`(`g1-plus-tier`) 및 `ENTERPRISE` 요금제를 인식하고 영구 **Claude/GPT 숨기기** 토글과 풀·기간별 정렬(`Gemini 5h`, `Gemini 주간`, `Claude/GPT 5h`, `Claude/GPT 주간`)을 추가했습니다.
 
 ### 개선
-- **단일 폴러 전환 및 외부 CLI 호환성:** 데스크톱 `local`에서 `host` 모드로 전환할 때 로컬 폴링을 자동으로 안전하게 중지하며 `~/.openclaw/openclaw-weixin/` 상태 파일과 호환되어 QR 재스캔 없이 외부 Gateway와 오갈 수 있습니다.
-- **OpenClaw 설정 화면:** 7개 UI 언어 모두에서 `builtin-weixin` 모드에 맞춰 외부 Gateway 입력란을 접고 내장 상태와 QR 안내 문구를 명확히 표시합니다.
+- **할당량 정확도, 오래된 스냅샷 방지 및 403 처리:** `retrieveUserQuotaSummary` 403 인증/차단 상태를 상위로 전파하고, 만료된 과거 스냅샷이 최신 활성 버킷을 덮어쓰지 않도록 보호하며, 미지원 Claude/3P 및 `-disabled` 모델을 제외하고 기능 배지에서 `Argon`을 `Hydrogen`보다 우선 표시합니다.
+- **IDE 자격 증명 동기화 및 다중 환경 전환:** `authStateWithContextSentinelKey` 및 `cloudcode.userState`를 함께 주입하고 기존 `~/.gemini/antigravity/antigravity-oauth-token`과 `app_storage.json` 온보딩 파일, `.config/antigravity` / `AntigravityIDE` 경로 탐색 및 실행 중인 Windows WSL 배포판 동기화를 지원합니다.
+- **OAuth 로컬 콜백 서버 강화:** `/favicon.ico` 및 빈 브라우저 사전 연결 소켓에 204를 응답해 백그라운드 프로브가 진행 중인 Google OAuth 로그인 수신을 중단하지 않도록 개선했습니다.
 <!-- app-update-notes:ko:end -->
 
 ## 다운로드
 
-- **Windows 설치 버전** — [Token-Monitor-Setup-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-Setup-0.110.0.exe) (권장)
-- **Windows 포터블 버전** — [Token-Monitor-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0.exe) (설치 필요 없음)
-- **Linux amd64** — [Token-Monitor-0.110.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.110.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-x86_64.AppImage)
+- **Windows 설치 버전** — [Token-Monitor-Setup-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-Setup-0.111.0.exe) (권장)
+- **Windows 포터블 버전** — [Token-Monitor-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0.exe) (설치 필요 없음)
+- **Linux amd64** — [Token-Monitor-0.111.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.111.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-x86_64.AppImage)
 
 </details>
 
@@ -160,22 +156,21 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 
 <!-- app-update-notes:ja:start -->
 ### 追加
-- **内蔵 WeChat ClawBot ランタイム:** Tencent iLink のロングポーリング、プッシュ通知、自動 QR ペアリング（`builtin-weixin`）を内蔵し、外部の `openclaw` CLI や Gateway なしでそのまま WeChat と連携できます。
-- **双方向 WeChat コマンド・キーワード応答:** AI API キーが未設定でも、`/help`、`/usage`、`/today`、`/month`、`/projects`、`/models`、`/tools`、`/limits`、`/sessions`、`/rate`、`/subscriptions`、`/devices`、`/status`、`/report`、`/reset` や自然言語キーワードによる即時照会に対応します。
-- **内蔵 AI 対話型 Q&A:** OpenAI 互換または Anthropic Messages API を用いた 9 種類の読み取り専用ツール呼び出しに対応し、既定でサードパーティ AI レポート分析モデルを継承しつつ、専用モデルと独立保存された API キーで上書きできます。
-- **ランタイム診断と再接続操作:** デスクトップの `local`・`host`・接続済み `client` モード設定でリアルタイム接続状態とワンクリック再接続ボタンを表示し、`/api/integrations/openclaw/runtime` と `/api/integrations/openclaw/runtime/restart` エンドポイントを追加しました。
+- **Antigravity アカウント管理の手動枠リセット起動：** 単体・選択・全対象アカウントに対し軽量非推論モデルで `v1internal` 上流へ最小トークンリクエストを直接送信し、5時間/週間のリセット周期を起動後に自動更新して最新カウントダウンを表示します。既に有効なプールは自動でスキップされ、プロキシ経路は変更しません。
+- **Google AI Plus プラン対応と詳細ソート：** Hub スナップショットおよびプラン絞り込み/優先順位で `PLUS`（`g1-plus-tier`）と `ENTERPRISE` を認識し、永続的な **Claude/GPT を非表示** トグルと枠別ソート（`Gemini 5時間枠`、`Gemini 週間枠`、`Claude/GPT 5時間枠`、`Claude/GPT 週間枠`）を追加しました。
 
 ### 改善
-- **単一ポーラー引き継ぎと外部 CLI 互換性:** デスクトップの `local` から `host` モードへ切り替える際にローカルポーリングを自動で安全停止し、`~/.openclaw/openclaw-weixin/` 状態ファイルを共有するため、QR 再スキャンなしで外部 OpenClaw Gateway と切り替えられます。
-- **OpenClaw 設定画面:** 全 7 言語の UI で `builtin-weixin` モード時に外部 Gateway 入力欄を折りたたみ、内蔵ランタイムの状態と QR 案内を分かりやすく表示します。
+- **クォータ精度・古いスナップショット保護・403 伝播：** `retrieveUserQuotaSummary` の 403 認証/停止判定を伝播し、期限切れの古いスナップショットが新しい有効バケットを上書きするのを防止、未契約の Claude/3P や `-disabled` モデルを除外し、機能バッジで `Argon` を `Hydrogen` より優先表示します。
+- **IDE 資格情報同期とマルチ環境切替互換：** `authStateWithContextSentinelKey` と `cloudcode.userState` を書き込み、既存の `~/.gemini/antigravity/antigravity-oauth-token` や `app_storage.json` のオンボーディング状態、`.config/antigravity` / `AntigravityIDE` 探索、実行中の Windows WSL ディストリビューション同期に対応しました。
+- **OAuth ローカルコールバックサーバーの堅牢化：** `/favicon.ico` や空の事前接続ソケットに 204 を返すことで、背景プローブによる Google OAuth 待機の中断を防ぎます。
 <!-- app-update-notes:ja:end -->
 
 ## ダウンロード
 
-- **Windows インストーラー** — [Token-Monitor-Setup-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-Setup-0.110.0.exe)（推奨）
-- **Windows ポータブル版** — [Token-Monitor-0.110.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0.exe)（インストール不要）
-- **Linux amd64** — [Token-Monitor-0.110.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.110.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.110.0/Token-Monitor-0.110.0-x86_64.AppImage)
+- **Windows インストーラー** — [Token-Monitor-Setup-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-Setup-0.111.0.exe)（推奨）
+- **Windows ポータブル版** — [Token-Monitor-0.111.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0.exe)（インストール不要）
+- **Linux amd64** — [Token-Monitor-0.111.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.111.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.111.0/Token-Monitor-0.111.0-x86_64.AppImage)
 
 </details>
 
