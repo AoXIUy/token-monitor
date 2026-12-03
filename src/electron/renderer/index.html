@@ -1863,23 +1863,24 @@
                     <label class="reports-field">
                       <span class="settings-note" data-i18n="settings.reports.openclawMode">Delivery mode</span>
                       <select id="reportsOpenClawModeInput">
+                        <option value="builtin-weixin" data-i18n="settings.reports.openclawModeBuiltin">Built-in WeChat ClawBot (Direct, no CLI)</option>
                         <option value="openclaw-agent" data-i18n="settings.reports.openclawModeAgent">OpenClaw Agent (/hooks/agent → WeChat)</option>
                         <option value="openclaw-wake" data-i18n="settings.reports.openclawModeWake">OpenClaw Wake (/hooks/wake)</option>
                         <option value="generic-webhook" data-i18n="settings.reports.openclawModeWebhook">Generic Webhook</option>
                       </select>
                     </label>
-                    <label class="reports-field">
+                    <label id="reportsOpenClawWebhookUrlField" class="reports-field">
                       <span class="settings-note" data-i18n="settings.reports.openclawWebhookUrl">Gateway Webhook URL</span>
                       <input id="reportsOpenClawWebhookUrlInput" type="url" spellcheck="false" placeholder="http://127.0.0.1:18789/hooks/agent" />
                     </label>
-                    <label class="reports-field">
+                    <label id="reportsOpenClawHookTokenField" class="reports-field">
                       <span class="settings-note" data-i18n="settings.reports.openclawHookToken">Hook token</span>
                       <div class="reports-secret-row">
                         <input id="reportsOpenClawHookTokenInput" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.reports.secretPlaceholder" placeholder="Enter token (stored in Main/Hub)" />
                         <button id="reportsOpenClawClearTokenButton" type="button" class="settings-mini-button" data-i18n="settings.reports.clearSecret" hidden>Clear</button>
                       </div>
                     </label>
-                    <label class="reports-field">
+                    <label id="reportsOpenClawChannelField" class="reports-field">
                       <span class="settings-note" data-i18n="settings.reports.openclawChannel">WeChat channel</span>
                       <input id="reportsOpenClawChannelInput" type="text" spellcheck="false" placeholder="openclaw-weixin" />
                     </label>
@@ -1887,7 +1888,7 @@
                       <span class="settings-note" data-i18n="settings.reports.openclawTarget">Recipient target (to)</span>
                       <input id="reportsOpenClawToInput" type="text" spellcheck="false" placeholder="WeChat OpenID / session target" />
                     </label>
-                    <label class="reports-field">
+                    <label id="reportsOpenClawAgentIdField" class="reports-field">
                       <span class="settings-note" data-i18n="settings.reports.openclawAgentId">OpenClaw agent ID</span>
                       <input id="reportsOpenClawAgentIdInput" type="text" spellcheck="false" placeholder="main" />
                     </label>
@@ -1899,6 +1900,53 @@
                       <span class="settings-item-text"><span class="settings-item-title" data-i18n="settings.reports.openclawIncludeLimits">Include live &amp; third-party quotas</span></span>
                       <input id="reportsOpenClawIncludeLimitsInput" type="checkbox" checked />
                     </label>
+                  </div>
+                  <div id="reportsOpenClawBuiltinSection" class="reports-openclaw-subsection" hidden>
+                    <div class="reports-openclaw-builtin-head">
+                      <span class="reports-openclaw-subsection-title" data-i18n="settings.reports.openclawBuiltinTitle">Built-in WeChat ClawBot &amp; Q&amp;A</span>
+                      <button id="reportsOpenClawBuiltinRestartButton" type="button" class="settings-mini-button" data-i18n="settings.reports.openclawBuiltinRestart">Reconnect</button>
+                    </div>
+                    <p id="reportsOpenClawBuiltinStatusText" class="settings-note reports-openclaw-builtin-status"></p>
+                    <label class="checkbox-label settings-item">
+                      <span class="settings-item-text"><span class="settings-item-title" data-i18n="settings.reports.openclawBuiltinAutoConnect">Keep WeChat long-poll connected in background</span></span>
+                      <input id="reportsOpenClawBuiltinAutoConnectInput" type="checkbox" checked />
+                    </label>
+                    <label class="checkbox-label settings-item">
+                      <span class="settings-item-text"><span class="settings-item-title" data-i18n="settings.reports.openclawBuiltinReply">Reply to WeChat slash commands &amp; Q&amp;A</span></span>
+                      <input id="reportsOpenClawBuiltinReplyInput" type="checkbox" checked />
+                    </label>
+                    <label class="reports-field">
+                      <span class="settings-note" data-i18n="settings.reports.openclawBuiltinAiSource">Conversational Q&amp;A AI model</span>
+                      <select id="reportsOpenClawBuiltinAiSourceInput">
+                        <option value="inherit" data-i18n="settings.reports.openclawBuiltinAiInherit">Inherit AI Report Analysis model</option>
+                        <option value="custom" data-i18n="settings.reports.openclawBuiltinAiCustom">Custom AI model override</option>
+                        <option value="disabled" data-i18n="settings.reports.openclawBuiltinAiDisabled">Commands &amp; keyword routing only (no AI)</option>
+                      </select>
+                    </label>
+                    <div id="reportsOpenClawBuiltinAiCustomFields" class="reports-openclaw-subgrid" hidden>
+                      <label class="reports-field">
+                        <span class="settings-note" data-i18n="settings.reports.aiProtocol">Protocol</span>
+                        <select id="reportsOpenClawBuiltinAiProtocolInput">
+                          <option value="openai-compatible" data-i18n="settings.reports.aiProtocolOpenAI">OpenAI Compatible (/chat/completions)</option>
+                          <option value="anthropic-messages" data-i18n="settings.reports.aiProtocolAnthropic">Anthropic (/v1/messages)</option>
+                        </select>
+                      </label>
+                      <label class="reports-field">
+                        <span class="settings-note" data-i18n="settings.reports.aiBaseUrl">API Base URL</span>
+                        <input id="reportsOpenClawBuiltinAiBaseUrlInput" type="url" spellcheck="false" placeholder="https://api.openai.com/v1" />
+                      </label>
+                      <label class="reports-field">
+                        <span class="settings-note" data-i18n="settings.reports.aiModel">Model</span>
+                        <input id="reportsOpenClawBuiltinAiModelInput" type="text" spellcheck="false" placeholder="gpt-4o-mini / deepseek-chat / claude-3-5-haiku" />
+                      </label>
+                      <label class="reports-field">
+                        <span class="settings-note" data-i18n="settings.reports.aiApiKey">API Key</span>
+                        <div class="reports-secret-row">
+                          <input id="reportsOpenClawBuiltinAiApiKeyInput" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.reports.secretPlaceholder" placeholder="Enter API key (stored in Main/Hub)" />
+                          <button id="reportsOpenClawBuiltinAiClearKeyButton" type="button" class="settings-mini-button" data-i18n="settings.reports.clearSecret" hidden>Clear</button>
+                        </div>
+                      </label>
+                    </div>
                   </div>
                   <div id="reportsOpenClawEventsSection" class="reports-openclaw-subsection">
                     <div class="reports-openclaw-subsection-title" data-i18n="settings.reports.openclawEventsTitle">Event triggers</div>

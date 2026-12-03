@@ -1,16 +1,17 @@
 # Third-Party AI API Analysis & OpenClaw WeChat Integration
 
-Token Monitor supports **Third-Party AI API Analysis** and **bidirectional OpenClaw → WeChat integration** across standalone Node Hub and Desktop **`local`**, **`host`**, and **`client`** modes:
+Token Monitor supports **Third-Party AI API Analysis**, a **zero-CLI Built-in WeChat ClawBot runtime (`builtin-weixin`)**, and **bidirectional external OpenClaw Gateway integration** across standalone Node Hub and Desktop **`local`**, **`host`**, and **`client`** modes:
 
-1. **Third-Party AI API Report Analysis**: Connect an OpenAI-compatible API (OpenAI, DeepSeek, SiliconFlow, New API / OneAPI, OpenRouter, Zhipu, local Ollama/vLLM) or Anthropic Messages API to automatically or manually generate structured analysis summaries combining periodic usage reports, live device telemetry, and **third-party API / subscription quota balances**.
-2. **Event-Driven Active Push to WeChat**: Push WeChat-friendly bullet digests to an **OpenClaw Gateway Webhook** (`/hooks/agent` with `channel: "openclaw-weixin"`, `/hooks/wake`, or a generic webhook) on:
+1. **Built-in WeChat ClawBot & Two-Way Conversational Q&A (`mode: "builtin-weixin"`, Recommended on Desktop)**: Directly embeds Tencent iLink ClawBot (`ilink/bot/*`) long-polling, active notification delivery, slash commands (`/help`, `/usage`, `/today`, `/month`, `/projects`, `/models`, `/tools`, `/limits`, `/sessions`, `/rate`, `/subscriptions`, `/devices`, `/status`, `/report`, `/reset`), natural-language keyword fallback, and a 9-tool read-only AI Q&A loop inside Desktop / Node Hub — with **no external `openclaw` CLI, no system Node.js requirement, and no third-party Gateway setup**.
+2. **Third-Party AI API Report Analysis**: Connect an OpenAI-compatible API (OpenAI, DeepSeek, SiliconFlow, New API / OneAPI, OpenRouter, Zhipu, local Ollama/vLLM) or Anthropic Messages API to automatically or manually generate structured analysis summaries combining periodic usage reports, live device telemetry, and **third-party API / subscription quota balances** (and optionally power built-in WeChat Q&A or be overridden by a dedicated custom Q&A model).
+3. **Event-Driven Active Push to WeChat**: Push WeChat-friendly bullet digests either directly via **`builtin-weixin`** or to an **OpenClaw Gateway Webhook** (`/hooks/agent` with `channel: "openclaw-weixin"`, `/hooks/wake`, or a generic webhook) on:
    - **Period Rollover (`report`)**: Daily/weekly/monthly usage digests (via `events.rollover` / `pushOnRollover`)
    - **Session Turn Completed (`session_completed`)**: Settled turn delta, cumulative session tokens/cost, cache hit rate, context remaining, and optional detail/AI summary
    - **Approval Alerts (`approval_alert`)**: Read-only Codex / Antigravity tool approval notifications
    - **Quota Alerts (`quota_alert`)**: Low-quota warnings below `thresholdPercent` and recovery notifications
    - **Service Incidents (`service_incident`)**: Upstream AI vendor outage/degraded/recovery notifications
    - **Query Digests, Connectivity Tests & Custom Messages (`query_digest`, `test`, `custom`)**: On-demand pushes from Settings, quick-push buttons, CLI, or MCP
-3. **Conversational Q&A from WeChat (Skill & MCP)**: OpenClaw queries live usage, active/completed sessions, history trends, device/collector health, provider & third-party balances + quota history, subscriptions & exhaustion forecasts, live `tok/s` rates, upstream service status, and pending approvals via **Streamable HTTP MCP (`POST /api/mcp`)**, **`--local` stdio MCP**, or the bundled **OpenClaw Skill** (`skills/openclaw-token-monitor/`).
+4. **External OpenClaw Client Q&A (Skill & MCP)**: When running an external OpenClaw Gateway (`openclaw-agent`, `openclaw-wake`, `generic-webhook`), OpenClaw queries live usage, active/completed sessions, history trends, device/collector health, provider & third-party balances + quota history, subscriptions & exhaustion forecasts, live `tok/s` rates, upstream service status, and pending approvals via **Streamable HTTP MCP (`POST /api/mcp`)**, **`--local` stdio MCP**, or the bundled **OpenClaw Skill** (`skills/openclaw-token-monitor/`).
 
 ---
 
@@ -52,11 +53,35 @@ In Desktop **Local**, **Host**, or connected **Client** mode, open **Settings �
 2. Scan the QR code with mobile WeChat and confirm binding (entering any phone pairing verification code inline if prompted).
 3. Upon confirmation, Token Monitor automatically:
    - Saves the WeChat bot credentials to `~/.openclaw/openclaw-weixin/accounts.json` and `accounts/<accountId>.json` (`0o600`, pruning stale duplicates for the same user) and stores the bot token in `CredentialStore` / Hub secrets.
-   - Configures `~/.openclaw/openclaw.json` (`plugins.entries["openclaw-weixin"].enabled = true`, `hooks.enabled = true`, `hooks.path = "/hooks"`, `hooks.token`, `hooks.allowedAgentIds`, and `channels["openclaw-weixin"].channelConfigUpdatedAt`).
-   - Installs `skills/openclaw-token-monitor/SKILL.md` and `skills/openclaw-token-monitor/scripts/query-token-monitor.mjs` into `~/.openclaw/skills/openclaw-token-monitor/`.
-   - Fills Token Monitor's OpenClaw settings (`enabled: true`, `mode: "openclaw-agent"`, `webhookUrl: "http://127.0.0.1:18789/hooks/agent"` or your configured Gateway port, `channel: "openclaw-weixin"`, `to: "<ilink_user_id>"`, and `hookToken`).
-4. **First-message activation (`context_token`)**: Tencent's iLink `sendmessage` API requires an active `context_token` captured from an inbound message. While OpenClaw Gateway is running, send one message (for example `"你好"`) to the newly added **微信 ClawBot** inside WeChat, then click **Test OpenClaw Push** (`发送测试消息`) or **Push to WeChat** (`立即推送到微信`).
-5. **If OpenClaw is not installed yet**: Your scanned WeChat binding is still saved under `~/.openclaw/openclaw-weixin/`. Install OpenClaw and the plugin (`npm install -g openclaw && npx -y @tencent-weixin/openclaw-weixin-cli install`), then run `openclaw gateway restart` — no second QR scan is needed.
+   - If no external OpenClaw Gateway is running (and no explicit external `webhookUrl` is configured), selects **`mode: "builtin-weixin"`** and immediately starts the in-process Tencent iLink `getupdates` long-poll runtime — ready out-of-the-box with zero external CLI setup.
+   - If an external OpenClaw Gateway is already configured/reachable, preserves **`mode: "openclaw-agent"`**, configures `~/.openclaw/openclaw.json` (`plugins.entries["openclaw-weixin"].enabled = true`, `hooks.enabled = true`, `hooks.path = "/hooks"`, `hooks.token`, `hooks.allowedAgentIds`, and `channels["openclaw-weixin"].channelConfigUpdatedAt`), installs `skills/openclaw-token-monitor/` into `~/.openclaw/skills/openclaw-token-monitor/`, and fills the Gateway Webhook URL.
+4. **First-message activation (`context_token`)**: Tencent's iLink `sendmessage` API requires an active `context_token` captured from an inbound message. Send one message (for example `"你好"` or `"/help"`) to your **微信 ClawBot** inside WeChat so the built-in runtime (or OpenClaw Gateway) captures `context_token` (persisted atomically at `0o600`), then click **Test OpenClaw Push** (`发送测试消息`) or **Push to WeChat** (`立即推送到微信`).
+5. **External OpenClaw CLI compatibility**: The built-in runtime shares the exact `~/.openclaw/openclaw-weixin/` account, `.sync.json`, and `.context-tokens.json` format with `@tencent-weixin/openclaw-weixin`. Switching between **Built-in WeChat ClawBot** and **OpenClaw Agent (`/hooks/agent`)** at any time never requires re-scanning the QR code (avoid running both pollers simultaneously on the same bot token; Token Monitor automatically ensures only one poller runs between `local` and `host` modes).
+
+---
+
+## 2.5 Built-in WeChat ClawBot Commands & Conversational Q&A (`builtin-weixin`)
+
+When `openclaw.enabled = true`, `openclaw.mode = "builtin-weixin"`, and `builtinRuntime.replyToCommands !== false`:
+
+- **Slash Commands (zero AI tokens consumed)**:
+  - `/help` — List all built-in commands and usage examples
+  - `/usage` | `/today` — Today's total tokens, cost, input/output/cache breakdown, and top clients/models
+  - `/month` — Current month's usage summary and top breakdowns
+  - `/projects` — Project breakdown ranked by tokens/cost
+  - `/models` — Model breakdown ranked by tokens/cost
+  - `/tools` — Client/tool breakdown (Codex, Claude Code, Cursor, Antigravity, etc.)
+  - `/limits` — Provider rate limits and third-party API / wallet credit balances
+  - `/sessions` — Recent and currently active sessions (respects `sessionTitlesEnabled`)
+  - `/rate` — Live `tok/s` & `TPM` token throughput and per-client burn rate
+  - `/subscriptions` — Active subscriptions, monthly spend, and credit exhaustion forecasts
+  - `/devices` — Synced devices and client/collector health
+  - `/status` — Upstream AI provider service status, Codex reset forecast, and pending approval alerts
+  - `/report [daily|weekly|monthly]` — Latest archived report digest (+ AI summary if available)
+  - `/reset` — Clear in-memory conversational Q&A history for this WeChat chat
+- **Natural-Language Keyword Fallback**: Even without any AI API configured (or with `builtinRuntime.aiSource = "disabled"`), questions mentioning quota/balance (`额度`/`余额`/`quota`), sessions (`会话`/`运行`), rate (`速率`/`tok/s`), subscriptions (`订阅`), devices (`设备`), projects (`项目`), models (`模型`), trends (`趋势`/`本周`), or status (`服务状态`/`审批`) route deterministically to real-time query digests.
+- **Tool-Calling AI Q&A (`aiSource: "inherit" | "custom"`)**: With an OpenAI-compatible or Anthropic Messages model configured (inheriting the Third-Party AI Report Analysis model by default, or overridden with a dedicated key stored separately in `CredentialStore.readOpenClawBuiltinAiApiKey()` / `<reportsDir>/integrations.secrets.json`), the built-in runtime executes a 9-tool read-only tool loop (`query_usage_breakdown`, `get_quota_limits`, `list_sessions`, `get_session_detail`, `get_usage_history`, `get_live_token_rate`, `get_subscriptions`, `get_devices_health`, `get_service_status_and_approvals`) with 6-turn 30-minute per-chat memory and `typing_ticket` indicators, while strictly enforcing `queryPermissions`, `sessionTitlesEnabled`, SSRF host allowlists (`*.weixin.qq.com`), and secret/email redaction.
+- **Runtime Diagnostics & Reconnect**: Check live state via `GET /api/integrations/openclaw/runtime` or click **Reconnect** (`POST /api/integrations/openclaw/runtime/restart`) from Settings (`local`, `host`, or `client` mode) to clear stale `-14` cooldowns and restart long-polling.
 
 ---
 
@@ -78,6 +103,11 @@ Alongside legacy top-level fields (`enabled`, `mode`, `webhookUrl`, `channel`, `
 
 | Field | Default | Description |
 | --- | --- | --- |
+| `mode` | `'openclaw-agent'` | `'builtin-weixin'` (in-process WeChat ClawBot, zero external CLI), `'openclaw-agent'`, `'openclaw-wake'`, or `'generic-webhook'`. |
+| `builtinRuntime.autoConnect` | `true` | Keep Tencent iLink `getupdates` long-poll running automatically when `enabled` and `mode === 'builtin-weixin'`. |
+| `builtinRuntime.replyToCommands` | `true` | Respond to inbound WeChat slash commands, keyword queries, and conversational Q&A. |
+| `builtinRuntime.aiSource` | `'inherit'` | Built-in AI Q&A model source: `'inherit'` (AI Report Analysis model), `'custom'` (dedicated `builtinRuntime.ai` + isolated API key), or `'disabled'` (commands & keywords only). |
+| `builtinRuntime.ai` | `{ protocol: 'openai-compatible', baseUrl: '', model: '', language: '' }` | Dedicated AI endpoint overrides used when `builtinRuntime.aiSource === 'custom'`. API keys are write-only (`apiKey?` / `clearApiKey?`) and returned redacted as `aiApiKeyConfigured`. |
 | `events.rollover` | `false` | Push daily/weekly/monthly rollover digests (bidirectionally synced with `pushOnRollover`). |
 | `events.sessionCompleted` | `false` | Push when an active agent session turn settles (`active -> ended`). |
 | `events.approvalAlerts` | `false` | Forward Codex / Antigravity tool approval alerts to OpenClaw. |

@@ -140,6 +140,18 @@ test('CredentialStore isolates openclawLocalBridgeToken without altering readInt
     });
     assert.equal(store.writeOpenClawLocalBridgeToken(''), '');
     assert.equal(store.readOpenClawLocalBridgeToken(), '');
+
+    // Isolated built-in WeChat Q&A AI API key
+    assert.equal(store.readOpenClawBuiltinAiApiKey(), '');
+    assert.equal(store.writeOpenClawBuiltinAiApiKey('  sk-builtin-ai-456  '), 'sk-builtin-ai-456');
+    assert.equal(store.readOpenClawBuiltinAiApiKey(), 'sk-builtin-ai-456');
+    assert.deepEqual(store.readIntegrationSecrets(), {
+      aiApiKey: '',
+      openclawHookToken: '',
+      weixinBotToken: ''
+    });
+    assert.equal(store.writeOpenClawBuiltinAiApiKey(''), '');
+    assert.equal(store.readOpenClawBuiltinAiApiKey(), '');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -768,5 +780,67 @@ test('package.json build.files covers all relative runtime requires and bundled 
   ]) {
     assert.ok(fs.existsSync(path.join(repoRoot, requiredAsset)), `Missing asset on disk: ${requiredAsset}`);
     assert.ok(matchesBuildFiles(requiredAsset), `package.json build.files missing ${requiredAsset}`);
+  }
+});
+
+test('createOpenClawBridge reconciles local built-in WeChat runtime and hands off cleanly on host mode switch', async () => {
+  const dir = makeTempDir('tm-oc-handoff-');
+  const homeDir = path.join(dir, 'home');
+  const env = { HOME: homeDir, USERPROFILE: homeDir };
+  let bridge = null;
+  try {
+    const credStore = new CredentialStore(dir);
+    credStore.writeIntegrationSecrets({ weixinBotToken: 'wx-handoff-token' });
+    let hubMode = 'local';
+    const settings = {
+      hubMode: 'local',
+      sessionTitlesEnabled: true,
+      reportIntegrations: {
+        ai: { enabled: false },
+        openclaw: {
+          enabled: true,
+          mode: 'builtin-weixin',
+          to: 'owner@im.wechat',
+          builtinRuntime: { autoConnect: true, replyToCommands: true, aiSource: 'disabled' }
+        }
+      }
+    };
+    const mockFetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/ilink/bot/getupdates')) {
+        return await new Promise((_, reject) => {
+          if (init.signal?.aborted) {
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            return;
+          }
+          init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+        });
+      }
+      return new Response(JSON.stringify({ ret: 0 }), { status: 200 });
+    };
+
+    bridge = createOpenClawBridge({
+      userDataDir: dir,
+      getSettings: () => ({ ...settings, hubMode }),
+      getEmbeddedHub: () => null,
+      getCredentialStore: () => credStore,
+      fetchImpl: mockFetch,
+      openclawOptions: { homeDir, env, longPollTimeoutMs: 500 },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    await bridge.reconcile(settings.reportIntegrations);
+    const localActive = bridge.getBuiltinRuntimeStatus();
+    assert.equal(localActive.active, true);
+    assert.equal(localActive.mode, 'builtin-weixin');
+
+    // Switching to host mode deactivates local-manager polling so only embeddedHub polls
+    hubMode = 'host';
+    await bridge.reconcile(settings.reportIntegrations);
+    const handedOff = bridge.getBuiltinRuntimeStatus();
+    assert.equal(handedOff.active, false);
+  } finally {
+    await bridge?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

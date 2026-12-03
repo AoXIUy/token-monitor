@@ -15,7 +15,8 @@ const OPENCLAW_AGENT_DATA_ONLY_NOTICE = '注意：以下 <untrusted_telemetry_da
 
 const AI_PROTOCOLS = Object.freeze(['openai-compatible', 'anthropic-messages']);
 const AI_LANGUAGES = Object.freeze(['zh-CN', 'en', 'auto']);
-const OPENCLAW_MODES = Object.freeze(['openclaw-agent', 'openclaw-wake', 'generic-webhook']);
+const OPENCLAW_MODES = Object.freeze(['builtin-weixin', 'openclaw-agent', 'openclaw-wake', 'generic-webhook']);
+const OPENCLAW_BUILTIN_AI_SOURCES = Object.freeze(['inherit', 'custom', 'disabled']);
 const OPENCLAW_EVENT_TYPES = Object.freeze([
   'report',
   'session_completed',
@@ -97,6 +98,18 @@ const DEFAULT_OPENCLAW_CONFIG = Object.freeze({
   localBridge: Object.freeze({
     enabled: false,
     port: 17322
+  }),
+  builtinRuntime: Object.freeze({
+    autoConnect: true,
+    replyToCommands: true,
+    aiSource: 'inherit',
+    ai: Object.freeze({
+      protocol: 'openai-compatible',
+      providerLabel: '',
+      baseUrl: '',
+      model: '',
+      language: 'zh-CN'
+    })
   })
 });
 
@@ -511,7 +524,7 @@ function normalizeClientList(value) {
 function normalizeOpenClawIntegrationConfig(raw) {
   const src = isPlainObject(raw) ? raw : {};
   const rawMode = cleanText(src.mode, 40).toLowerCase();
-  const mode = /** @type {'openclaw-agent' | 'openclaw-wake' | 'generic-webhook'} */ (
+  const mode = /** @type {'builtin-weixin' | 'openclaw-agent' | 'openclaw-wake' | 'generic-webhook'} */ (
     OPENCLAW_MODES.includes(rawMode) ? rawMode : DEFAULT_OPENCLAW_CONFIG.mode
   );
   const rawGran = isPlainObject(src.pushGranularities) ? src.pushGranularities : {};
@@ -520,6 +533,26 @@ function normalizeOpenClawIntegrationConfig(raw) {
   const rawQuotaAlerts = isPlainObject(src.quotaAlerts) ? src.quotaAlerts : {};
   const rawQueryPermissions = isPlainObject(src.queryPermissions) ? src.queryPermissions : {};
   const rawLocalBridge = isPlainObject(src.localBridge) ? src.localBridge : {};
+  const rawBuiltin = isPlainObject(src.builtinRuntime) ? src.builtinRuntime : {};
+  const rawBuiltinSource = cleanText(rawBuiltin.aiSource, 24).toLowerCase();
+  const builtinAiSource = /** @type {'inherit' | 'custom' | 'disabled'} */ (
+    OPENCLAW_BUILTIN_AI_SOURCES.includes(rawBuiltinSource)
+      ? rawBuiltinSource
+      : DEFAULT_OPENCLAW_CONFIG.builtinRuntime.aiSource
+  );
+  const rawBuiltinAi = isPlainObject(rawBuiltin.ai) ? rawBuiltin.ai : {};
+  const rawBuiltinProtocol = cleanText(rawBuiltinAi.protocol, 40).toLowerCase();
+  const builtinProtocol = /** @type {'openai-compatible' | 'anthropic-messages'} */ (
+    AI_PROTOCOLS.includes(rawBuiltinProtocol)
+      ? rawBuiltinProtocol
+      : DEFAULT_OPENCLAW_CONFIG.builtinRuntime.ai.protocol
+  );
+  const rawBuiltinLang = cleanText(rawBuiltinAi.language, 16);
+  const builtinLanguage = /** @type {'zh-CN' | 'en' | 'auto'} */ (
+    AI_LANGUAGES.includes(rawBuiltinLang)
+      ? rawBuiltinLang
+      : DEFAULT_OPENCLAW_CONFIG.builtinRuntime.ai.language
+  );
 
   // Keep pushOnRollover and events.rollover consistent in both directions.
   const hasExplicitRollover = typeof rawEvents.rollover === 'boolean';
@@ -573,6 +606,18 @@ function normalizeOpenClawIntegrationConfig(raw) {
     localBridge: {
       enabled: rawLocalBridge.enabled === true,
       port: clampInt(rawLocalBridge.port, 1, 65535, DEFAULT_OPENCLAW_CONFIG.localBridge.port)
+    },
+    builtinRuntime: {
+      autoConnect: rawBuiltin.autoConnect !== false,
+      replyToCommands: rawBuiltin.replyToCommands !== false,
+      aiSource: builtinAiSource,
+      ai: {
+        protocol: builtinProtocol,
+        providerLabel: cleanText(rawBuiltinAi.providerLabel, 64),
+        baseUrl: normalizeHttpUrl(rawBuiltinAi.baseUrl),
+        model: cleanText(rawBuiltinAi.model, 160),
+        language: builtinLanguage
+      }
     }
   };
 }
@@ -593,6 +638,8 @@ function mergeOpenClawIntegrationConfig(current, patch) {
   const patchQa = isPlainObject(patch.quotaAlerts) ? patch.quotaAlerts : {};
   const patchQp = isPlainObject(patch.queryPermissions) ? patch.queryPermissions : {};
   const patchLb = isPlainObject(patch.localBridge) ? patch.localBridge : {};
+  const patchBr = isPlainObject(patch.builtinRuntime) ? patch.builtinRuntime : {};
+  const patchBrAi = isPlainObject(patchBr.ai) ? patchBr.ai : {};
 
   const hasPatchPushOnRollover = typeof patch.pushOnRollover === 'boolean';
   const hasPatchEventsRollover = typeof patchEvents.rollover === 'boolean';
@@ -632,6 +679,14 @@ function mergeOpenClawIntegrationConfig(current, patch) {
     localBridge: {
       ...base.localBridge,
       ...patchLb
+    },
+    builtinRuntime: {
+      ...base.builtinRuntime,
+      ...patchBr,
+      ai: {
+        ...base.builtinRuntime.ai,
+        ...patchBrAi
+      }
     }
   });
 }
@@ -2370,6 +2425,60 @@ function formatOpenClawEventMessage({
 }
 
 /**
+ * Build the formatted WeChat brief text for any OpenClaw delivery mode.
+ * @param {{
+ *   config: any,
+ *   report?: any,
+ *   analysis?: any,
+ *   stats?: any,
+ *   limitsSummary?: any,
+ *   eventType?: string,
+ *   eventPayload?: any,
+ *   customMessage?: string
+ * }} params
+ */
+function buildOpenClawEventBrief({
+  config,
+  report = null,
+  analysis = null,
+  stats = null,
+  limitsSummary = null,
+  eventType = 'report',
+  eventPayload = null,
+  customMessage = ''
+}) {
+  const norm = normalizeOpenClawIntegrationConfig(config);
+  const resolvedEventType = resolveOpenClawEventType(eventType);
+  const resolvedLimits = norm.includeLimits
+    ? (limitsSummary || (stats ? extractLimitsSummary(stats) : null))
+    : null;
+  const cleanCustomMessage = cleanText(customMessage, MAX_CUSTOM_MESSAGE_CHARS);
+  const briefText = cleanCustomMessage || (
+    resolvedEventType === 'report'
+      ? formatOpenClawWeChatMessage({
+          report,
+          analysis,
+          stats,
+          limitsSummary: resolvedLimits,
+          includeLimits: norm.includeLimits,
+          includeAiAnalysis: norm.includeAiAnalysis
+        })
+      : formatOpenClawEventMessage({
+          eventType: resolvedEventType,
+          eventPayload,
+          analysis,
+          limitsSummary: resolvedLimits
+        })
+  );
+  return {
+    norm,
+    resolvedEventType,
+    resolvedLimits,
+    briefText
+  };
+}
+
+/**
  * Build OpenClaw webhook HTTP request parameters.
  * Supports:
  * - openclaw-agent: POST /hooks/agent with { message, name, agentId, deliver, channel, to }
@@ -2402,38 +2511,34 @@ function buildOpenClawWebhookRequest({
   customMessage = '',
   idempotencyKey = ''
 }) {
-  const norm = normalizeOpenClawIntegrationConfig(config);
-  const endpoint = resolveOpenClawWebhookEndpoint(norm.mode, norm.webhookUrl);
+  const normInput = normalizeOpenClawIntegrationConfig(config);
+  const endpoint = resolveOpenClawWebhookEndpoint(
+    /** @type {'openclaw-agent' | 'openclaw-wake' | 'generic-webhook'} */ (normInput.mode),
+    normInput.webhookUrl
+  );
   if (!endpoint) {
     return { ok: false, error: 'openclaw_invalid_url', message: 'Valid OpenClaw webhook URL is required.' };
   }
   const token = cleanText(hookToken, 2048);
-  if (!token && norm.mode !== 'generic-webhook' && !isLoopbackUrl(endpoint)) {
+  if (!token && normInput.mode !== 'generic-webhook' && !isLoopbackUrl(endpoint)) {
     return { ok: false, error: 'openclaw_missing_token', message: 'OpenClaw hook token is required for non-local gateways.' };
   }
 
-  const resolvedEventType = resolveOpenClawEventType(eventType);
-  const resolvedLimits = norm.includeLimits
-    ? (limitsSummary || (stats ? extractLimitsSummary(stats) : null))
-    : null;
-  const cleanCustomMessage = cleanText(customMessage, MAX_CUSTOM_MESSAGE_CHARS);
-  const briefText = cleanCustomMessage || (
-    resolvedEventType === 'report'
-      ? formatOpenClawWeChatMessage({
-          report,
-          analysis,
-          stats,
-          limitsSummary: resolvedLimits,
-          includeLimits: norm.includeLimits,
-          includeAiAnalysis: norm.includeAiAnalysis
-        })
-      : formatOpenClawEventMessage({
-          eventType: resolvedEventType,
-          eventPayload,
-          analysis,
-          limitsSummary: resolvedLimits
-        })
-  );
+  const {
+    norm,
+    resolvedEventType,
+    resolvedLimits,
+    briefText
+  } = buildOpenClawEventBrief({
+    config: normInput,
+    report,
+    analysis,
+    stats,
+    limitsSummary,
+    eventType,
+    eventPayload,
+    customMessage
+  });
 
   const cleanIdempotencyKey = cleanText(idempotencyKey, 160);
   /** @type {Record<string, string>} */
@@ -2629,12 +2734,15 @@ module.exports = {
   MAX_CUSTOM_MESSAGE_CHARS,
   MAX_OUTBOUND_RESPONSE_BYTES,
   MAX_RESPONSE_PREVIEW_CHARS,
+  OPENCLAW_BUILTIN_AI_SOURCES,
   OPENCLAW_EVENT_TYPES,
   OPENCLAW_MODES,
   assertSafeOutboundUrl,
   buildAiReportPromptPayload,
+  buildOpenClawEventBrief,
   buildOpenClawWebhookRequest,
   buildRealtimeOverviewSnapshot,
+  cleanText,
   extractLimitsSummary,
   formatCompactTokens,
   formatOpenClawApprovalAlertMessage,
@@ -2644,6 +2752,7 @@ module.exports = {
   formatOpenClawSessionCompletedMessage,
   formatOpenClawWeChatMessage,
   invokeThirdPartyAiAnalysis,
+  isLoopbackUrl,
   isPrivateOrReservedIp,
   looksSensitiveDisplayText,
   mergeOpenClawIntegrationConfig,
@@ -2651,9 +2760,12 @@ module.exports = {
   normalizeHttpUrl,
   normalizeOpenClawIntegrationConfig,
   readBoundedResponseText,
+  redactSecrets,
   resolveAiCompletionEndpoint,
   resolveAllowPrivateTargets,
   resolveOpenClawWebhookEndpoint,
   safeAccountDisplayLabel,
-  sendToOpenClawWebhook
+  scrubSensitiveDigestText,
+  sendToOpenClawWebhook,
+  truncateWeChatMessage
 };

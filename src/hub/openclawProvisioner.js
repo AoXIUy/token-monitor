@@ -467,6 +467,36 @@ function sanitizeLocalBridgeDetection(info) {
 }
 
 /**
+ * Sanitize built-in OpenClaw WeChat runtime status so secrets or paths never leak.
+ * @param {any} info
+ */
+function sanitizeBuiltinRuntimeDetection(info) {
+  if (!isPlainObject(info)) return null;
+  return {
+    supported: info.supported !== false,
+    active: info.active === true,
+    state: typeof info.state === 'string' && info.state.trim() ? info.state.trim() : 'idle',
+    mode: typeof info.mode === 'string' && info.mode.trim() ? info.mode.trim() : '',
+    enabled: info.enabled === true,
+    autoConnect: info.autoConnect !== false,
+    replyToCommands: info.replyToCommands !== false,
+    aiSource: typeof info.aiSource === 'string' && info.aiSource.trim() ? info.aiSource.trim() : 'inherit',
+    aiConfigured: info.aiConfigured === true,
+    aiModel: typeof info.aiModel === 'string' ? info.aiModel.trim() : '',
+    accountId: typeof info.accountId === 'string' ? info.accountId.trim() : '',
+    boundUserId: typeof info.boundUserId === 'string' ? info.boundUserId.trim() : '',
+    hasBotToken: info.hasBotToken === true,
+    hasContextToken: info.hasContextToken === true,
+    lastPollAt: typeof info.lastPollAt === 'string' ? info.lastPollAt : null,
+    lastInboundAt: typeof info.lastInboundAt === 'string' ? info.lastInboundAt : null,
+    lastOutboundAt: typeof info.lastOutboundAt === 'string' ? info.lastOutboundAt : null,
+    lastError: typeof info.lastError === 'string' && info.lastError.trim() ? info.lastError.trim() : null,
+    pausedUntil: typeof info.pausedUntil === 'string' ? info.pausedUntil : null,
+    consecutiveFailures: Number.isInteger(info.consecutiveFailures) ? info.consecutiveFailures : 0
+  };
+}
+
+/**
  * Inspect local OpenClaw installation, plugin status, hooks, gateway reachability,
  * and bound WeChat accounts. Never returns raw tokens. Absolute host paths
  * (`stateDir`, `cliPath`) are omitted unless `includePaths: true` is explicitly passed.
@@ -478,6 +508,7 @@ function sanitizeLocalBridgeDetection(info) {
  *   probePort?: (port: number) => Promise<boolean>,
  *   cliPath?: string | null,
  *   localBridge?: any,
+ *   builtinRuntime?: any,
  *   mcpEndpoint?: string | null,
  *   includePaths?: boolean
  * }} [options]
@@ -534,6 +565,7 @@ async function detectOpenClawEnvironment(options = {}) {
   const skillHelperInstalled = fsApi.existsSync(path.join(skillDir, 'scripts', 'query-token-monitor.mjs'));
   const accounts = listBoundWeixinAccounts(stateDir, fsApi);
   const localBridge = sanitizeLocalBridgeDetection(options.localBridge);
+  const builtinRuntime = sanitizeBuiltinRuntimeDetection(options.builtinRuntime);
   const mcpEndpoint = typeof options.mcpEndpoint === 'string' && options.mcpEndpoint.trim()
     ? options.mcpEndpoint.trim()
     : (localBridge?.endpointUrl || null);
@@ -558,6 +590,7 @@ async function detectOpenClawEnvironment(options = {}) {
     skillHelperInstalled,
     accounts,
     ...(localBridge ? { localBridge } : {}),
+    ...(builtinRuntime ? { builtinRuntime } : {}),
     ...(mcpEndpoint ? { mcpEndpoint } : {})
   };
 }
@@ -797,6 +830,7 @@ function defaultExecFile(cliPath, args, options = {}) {
  *   probePort?: (port: number) => Promise<boolean>,
  *   cliPath?: string | null,
  *   localBridge?: any,
+ *   builtinRuntime?: any,
  *   mcpEndpoint?: string | null,
  *   includePaths?: boolean
  * }} [runtimeOptions]
@@ -941,6 +975,7 @@ async function configureOpenClawHost(configOptions = {}, runtimeOptions = {}) {
     probePort: runtimeOptions.probePort,
     cliPath: resolvedCli,
     localBridge: runtimeOptions.localBridge,
+    builtinRuntime: runtimeOptions.builtinRuntime,
     mcpEndpoint: runtimeOptions.mcpEndpoint,
     includePaths: runtimeOptions.includePaths === true
   });
@@ -974,8 +1009,12 @@ module.exports = {
   parseOpenClawJson5,
   persistWeixinBinding,
   probeGatewayPort,
+  readIndexedWeixinAccountIds,
   readLocalWeixinTokens,
   readOpenClawHookSecrets,
+  readWeixinAccountRecord,
   resolveOpenClawStateDir,
-  sanitizeProvisionWarning
+  sanitizeBuiltinRuntimeDetection,
+  sanitizeProvisionWarning,
+  writePrivateJsonAtomic
 };

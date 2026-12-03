@@ -262,6 +262,8 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
   getOpenClawLocalBridgeStatus: () => ipcRenderer.invoke('openclaw:getLocalBridgeStatus'),
   copyLocalBridgeConfig: (options) => ipcRenderer.invoke('openclaw:copyLocalBridgeConfig', options),
   regenerateOpenClawLocalBridgeToken: () => ipcRenderer.invoke('openclaw:regenerateLocalBridgeToken'),
+  getOpenClawRuntimeStatus: () => ipcRenderer.invoke('openclaw:getRuntimeStatus'),
+  restartOpenClawRuntime: () => ipcRenderer.invoke('openclaw:restartRuntime'),
   getTokscaleStatus: () => ipcRenderer.invoke('tokscale:getStatus'),
   getAppUpdateState: () => ipcRenderer.invoke('appUpdate:getState'),
   checkAppUpdateNow: () => ipcRenderer.invoke('appUpdate:checkNow'),

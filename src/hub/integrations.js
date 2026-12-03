@@ -32,6 +32,7 @@ const {
 } = require('../shared/openclawQueries');
 const { normalizeClientName } = require('../shared/usage');
 const { createWeixinQrLoginManager } = require('../shared/openclawWeixinQr');
+const { createOpenClawBuiltinRuntime } = require('./openclawBuiltinRuntime');
 const {
   configureOpenClawHost,
   detectOpenClawEnvironment,
@@ -190,26 +191,27 @@ function cleanSecret(value) {
 /**
  * @param {string} secretsPath
  * @param {{ error?: (...args: any[]) => void }} [logger]
- * @returns {{ aiApiKey: string, openclawHookToken: string, weixinBotToken: string }}
+ * @returns {{ aiApiKey: string, openclawHookToken: string, weixinBotToken: string, openclawBuiltinAiApiKey: string }}
  */
-function readIntegrationSecretsFile(secretsPath, logger = console) {
+function readIntegrationSecretsDocument(secretsPath, logger = console) {
   try {
     const raw = readPrivateTextNoFollow(secretsPath);
     const parsed = JSON.parse(raw);
     return {
       aiApiKey: cleanSecret(parsed?.aiApiKey),
       openclawHookToken: cleanSecret(parsed?.openclawHookToken),
-      weixinBotToken: cleanSecret(parsed?.weixinBotToken)
+      weixinBotToken: cleanSecret(parsed?.weixinBotToken),
+      openclawBuiltinAiApiKey: cleanSecret(parsed?.openclawBuiltinAiApiKey)
     };
   } catch (error) {
     if (/** @type {any} */ (error)?.code === 'ENOENT') {
-      return { aiApiKey: '', openclawHookToken: '', weixinBotToken: '' };
+      return { aiApiKey: '', openclawHookToken: '', weixinBotToken: '', openclawBuiltinAiApiKey: '' };
     }
     (typeof logger?.error === 'function' ? logger.error.bind(logger) : console.error)(
       error,
       'failed to read integration secrets'
     );
-    return { aiApiKey: '', openclawHookToken: '', weixinBotToken: '' };
+    return { aiApiKey: '', openclawHookToken: '', weixinBotToken: '', openclawBuiltinAiApiKey: '' };
   }
 }
 
@@ -224,7 +226,12 @@ function readIntegrationSecretsFile(secretsPath, logger = console) {
 function syncIntegrationSecretsFile(dataFile, secretPatch = {}, reportsDir = '', logger = console) {
   const resolvedReportsDir = String(reportsDir || '').trim() || path.join(path.dirname(dataFile), 'reports');
   const secretsPath = path.join(resolvedReportsDir, 'integrations.secrets.json');
-  const current = readIntegrationSecretsFile(secretsPath, logger);
+  const doc = readIntegrationSecretsDocument(secretsPath, logger);
+  const current = {
+    aiApiKey: doc.aiApiKey,
+    openclawHookToken: doc.openclawHookToken,
+    weixinBotToken: doc.weixinBotToken
+  };
   if (!isPlainObject(secretPatch)) return current;
 
   let changed = false;
@@ -240,10 +247,36 @@ function syncIntegrationSecretsFile(dataFile, secretPatch = {}, reportsDir = '',
   if (changed) {
     writePrivateJson(secretsPath, {
       version: SECRETS_VERSION,
-      ...next
+      ...next,
+      ...(doc.openclawBuiltinAiApiKey ? { openclawBuiltinAiApiKey: doc.openclawBuiltinAiApiKey } : {})
     });
   }
   return next;
+}
+
+/**
+ * Synchronize the isolated OpenClaw built-in AI API key into `<reportsDir>/integrations.secrets.json`.
+ * @param {string} dataFile
+ * @param {string} [apiKey]
+ * @param {string} [reportsDir]
+ * @param {{ error?: (...args: any[]) => void }} [logger]
+ * @returns {string}
+ */
+function syncOpenClawBuiltinAiSecretFile(dataFile, apiKey = '', reportsDir = '', logger = console) {
+  const resolvedReportsDir = String(reportsDir || '').trim() || path.join(path.dirname(dataFile), 'reports');
+  const secretsPath = path.join(resolvedReportsDir, 'integrations.secrets.json');
+  const doc = readIntegrationSecretsDocument(secretsPath, logger);
+  const cleaned = cleanSecret(apiKey);
+  if (cleaned !== doc.openclawBuiltinAiApiKey) {
+    writePrivateJson(secretsPath, {
+      version: SECRETS_VERSION,
+      aiApiKey: doc.aiApiKey,
+      openclawHookToken: doc.openclawHookToken,
+      weixinBotToken: doc.weixinBotToken,
+      ...(cleaned ? { openclawBuiltinAiApiKey: cleaned } : {})
+    });
+  }
+  return cleaned;
 }
 
 /**
@@ -403,6 +436,8 @@ function buildCompletionDetailSummary(detail, secretValues) {
  *   sessionTitlesEnabled?: boolean | (() => boolean),
  *   initialConfig?: any,
  *   initialSecrets?: { aiApiKey?: string, openclawHookToken?: string, weixinBotToken?: string } | null,
+ *   initialBuiltinAiApiKey?: string | null,
+ *   builtinRuntimeActive?: boolean,
  *   openclawOptions?: any,
  *   fetchImpl?: typeof fetch,
  *   allowPrivateTargets?: boolean,
@@ -425,6 +460,8 @@ function createIntegrationManager({
   sessionTitlesEnabled = true,
   initialConfig = null,
   initialSecrets = null,
+  initialBuiltinAiApiKey = null,
+  builtinRuntimeActive = true,
   openclawOptions = null,
   fetchImpl,
   allowPrivateTargets = undefined,
@@ -476,7 +513,12 @@ function createIntegrationManager({
   const persistedConfig = readJson(configPath, null);
   const persistedState = readJson(statePath, null);
 
-  const fileSecrets = readIntegrationSecretsFile(secretsPath, logger);
+  const rawFileSecrets = readIntegrationSecretsDocument(secretsPath, logger);
+  const fileSecrets = {
+    aiApiKey: rawFileSecrets.aiApiKey,
+    openclawHookToken: rawFileSecrets.openclawHookToken,
+    weixinBotToken: rawFileSecrets.weixinBotToken
+  };
   const initSecretsObj = isPlainObject(initialSecrets) ? initialSecrets : null;
   const hasExplicitInitSecret = (/** @type {'aiApiKey' | 'openclawHookToken' | 'weixinBotToken'} */ key) => (
     Boolean(initSecretsObj && Object.hasOwn(initSecretsObj, key))
@@ -492,8 +534,17 @@ function createIntegrationManager({
       ? cleanSecret(initSecretsObj?.weixinBotToken)
       : fileSecrets.weixinBotToken
   };
+  const hasExplicitBuiltinAiApiKey = typeof initialBuiltinAiApiKey === 'string';
+  let builtinAiApiKey = hasExplicitBuiltinAiApiKey
+    ? cleanSecret(initialBuiltinAiApiKey)
+    : rawFileSecrets.openclawBuiltinAiApiKey;
 
-  const currentSecretValues = () => [secrets.aiApiKey, secrets.openclawHookToken, secrets.weixinBotToken].filter(Boolean);
+  const currentSecretValues = () => [
+    secrets.aiApiKey,
+    secrets.openclawHookToken,
+    secrets.weixinBotToken,
+    builtinAiApiKey
+  ].filter(Boolean);
 
   let config = {
     ai: normalizeAiIntegrationConfig(initialConfig?.ai ?? persistedConfig?.ai ?? envDefaults.config.ai),
@@ -575,14 +626,16 @@ function createIntegrationManager({
       version: SECRETS_VERSION,
       aiApiKey: secrets.aiApiKey,
       openclawHookToken: secrets.openclawHookToken,
-      weixinBotToken: secrets.weixinBotToken
+      weixinBotToken: secrets.weixinBotToken,
+      ...(builtinAiApiKey ? { openclawBuiltinAiApiKey: builtinAiApiKey } : {})
     });
   }
 
   // Keep disk secrets aligned if initialSecrets explicitly cleared stale persisted keys.
   if (
-    isPlainObject(initialSecrets)
-    && SECRET_KEYS.some((key) => hasExplicitInitSecret(key) && secrets[key] !== fileSecrets[key])
+    (isPlainObject(initialSecrets)
+      && SECRET_KEYS.some((key) => hasExplicitInitSecret(key) && secrets[key] !== fileSecrets[key]))
+    || (hasExplicitBuiltinAiApiKey && builtinAiApiKey !== rawFileSecrets.openclawBuiltinAiApiKey)
   ) {
     try {
       saveSecrets();
@@ -612,6 +665,45 @@ function createIntegrationManager({
     ...(typeof resolvedOpenClawOpts.ilinkBaseUrl === 'string' ? { ilinkBaseUrl: resolvedOpenClawOpts.ilinkBaseUrl } : {}),
     ...(typeof resolvedOpenClawOpts.botType === 'string' ? { botType: resolvedOpenClawOpts.botType } : {}),
     ...(resolvedOpenClawOpts.pollTimeoutMs ? { pollTimeoutMs: resolvedOpenClawOpts.pollTimeoutMs } : {})
+  });
+
+  const builtinRuntime = createOpenClawBuiltinRuntime({
+    getOpenClawConfig: () => config.openclaw,
+    getAiConfig: () => config.ai,
+    getSecrets: () => secrets,
+    getBuiltinAiApiKey: () => builtinAiApiKey,
+    getStats,
+    executeQuery: (queryType, params, openclawCfg) => (
+      typeof executeQuery === 'function'
+        ? executeQuery(queryType, params, openclawCfg)
+        : runFallbackQuery(queryType, params)
+    ),
+    buildWeChatBrief: (opts) => buildWeChatBrief(opts),
+    onOwnerDiscovered: (userId) => {
+      const cleanUser = cleanSecret(userId);
+      if (!cleanUser || config.openclaw.to) return;
+      config.openclaw = mergeOpenClawIntegrationConfig(config.openclaw, { to: cleanUser });
+      try {
+        saveConfig();
+      } catch (error) {
+        logError(error, 'failed to persist discovered WeChat owner');
+      }
+    },
+    fetchImpl: httpFetch,
+    allowPrivateTargets,
+    dnsLookup,
+    allowCustomIlinkOrigin: resolvedOpenClawOpts.allowCustomIlinkOrigin === true,
+    env: resolvedOpenClawOpts.env,
+    fsApi: resolvedOpenClawOpts.fsApi,
+    homeDir: resolvedOpenClawOpts.homeDir,
+    ...(typeof resolvedOpenClawOpts.ilinkBaseUrl === 'string' ? { ilinkBaseUrl: resolvedOpenClawOpts.ilinkBaseUrl } : {}),
+    ...(resolvedOpenClawOpts.pollTimeoutMs ? { longPollTimeoutMs: resolvedOpenClawOpts.pollTimeoutMs } : {}),
+    ...(resolvedOpenClawOpts.retryDelayMs ? { retryDelayMs: resolvedOpenClawOpts.retryDelayMs } : {}),
+    ...(resolvedOpenClawOpts.backoffDelayMs ? { backoffDelayMs: resolvedOpenClawOpts.backoffDelayMs } : {}),
+    ...(resolvedOpenClawOpts.sessionPauseDurationMs ? { sessionPauseDurationMs: resolvedOpenClawOpts.sessionPauseDurationMs } : {}),
+    initialActive: builtinRuntimeActive !== false,
+    now,
+    logger
   });
 
   /**
@@ -665,6 +757,10 @@ function createIntegrationManager({
       },
       openclaw: {
         ...config.openclaw,
+        builtinRuntime: {
+          ...config.openclaw.builtinRuntime,
+          aiApiKeyConfigured: Boolean(builtinAiApiKey)
+        },
         hookTokenConfigured: Boolean(secrets.openclawHookToken),
         weixinBotConfigured: Boolean(secrets.weixinBotToken)
       },
@@ -677,6 +773,26 @@ function createIntegrationManager({
    */
   function getSecrets() {
     return { ...secrets };
+  }
+
+  /**
+   * In-process only for Desktop Host CredentialStore synchronization. Never expose over HTTP.
+   */
+  function getBuiltinAiApiKey() {
+    return builtinAiApiKey;
+  }
+
+  /**
+   * @param {string | null | undefined} apiKey
+   */
+  function setBuiltinAiApiKey(apiKey = '') {
+    const val = cleanSecret(apiKey);
+    if (val !== builtinAiApiKey) {
+      builtinAiApiKey = val;
+      saveSecrets();
+      void builtinRuntime.reconcile();
+    }
+    return builtinAiApiKey;
   }
 
   /**
@@ -776,6 +892,7 @@ function createIntegrationManager({
 
     if (isPlainObject(patch.openclaw)) {
       const prevOcOrigin = urlOrigin(config.openclaw.webhookUrl);
+      const prevBuiltinAiOrigin = urlOrigin(config.openclaw.builtinRuntime?.ai?.baseUrl);
       const sanitizedPatch = { ...patch.openclaw };
       delete sanitizedPatch.hookToken;
       delete sanitizedPatch.hookTokenConfigured;
@@ -783,11 +900,18 @@ function createIntegrationManager({
       delete sanitizedPatch.clearHookToken;
       delete sanitizedPatch.localBridgeToken;
       delete sanitizedPatch.localBridgeTokenConfigured;
+      if (isPlainObject(sanitizedPatch.builtinRuntime)) {
+        sanitizedPatch.builtinRuntime = { ...sanitizedPatch.builtinRuntime };
+        delete sanitizedPatch.builtinRuntime.apiKey;
+        delete sanitizedPatch.builtinRuntime.clearApiKey;
+        delete sanitizedPatch.builtinRuntime.aiApiKeyConfigured;
+      }
       if (!allowQueryPermissionMutation) {
         delete sanitizedPatch.queryPermissions;
       }
       config.openclaw = mergeOpenClawIntegrationConfig(config.openclaw, sanitizedPatch);
       const nextOcOrigin = urlOrigin(config.openclaw.webhookUrl);
+      const nextBuiltinAiOrigin = urlOrigin(config.openclaw.builtinRuntime?.ai?.baseUrl);
       configChanged = true;
 
       const hasNewHookToken = typeof patch.openclaw.hookToken === 'string' && patch.openclaw.hookToken.trim().length > 0;
@@ -804,11 +928,31 @@ function createIntegrationManager({
         secrets.openclawHookToken = '';
         secretsChanged = true;
       }
+
+      const patchBr = isPlainObject(patch.openclaw.builtinRuntime) ? patch.openclaw.builtinRuntime : null;
+      const hasNewBuiltinKey = typeof patchBr?.apiKey === 'string' && patchBr.apiKey.trim().length > 0;
+      if (patchBr?.clearApiKey === true) {
+        if (builtinAiApiKey) {
+          builtinAiApiKey = '';
+          secretsChanged = true;
+        }
+      } else if (hasNewBuiltinKey) {
+        builtinAiApiKey = cleanSecret(patchBr.apiKey);
+        secretsChanged = true;
+      } else if (nextBuiltinAiOrigin !== prevBuiltinAiOrigin && builtinAiApiKey) {
+        // Clear stored built-in AI API key whenever destination origin changes without a new explicit key.
+        builtinAiApiKey = '';
+        secretsChanged = true;
+      }
+
       syncCompletionTrackerOptions();
     }
 
     if (configChanged) saveConfig();
     if (secretsChanged) saveSecrets();
+    if (configChanged || secretsChanged) {
+      void builtinRuntime.reconcile();
+    }
 
     return { ok: true, ...getStatus() };
   }
@@ -828,7 +972,10 @@ function createIntegrationManager({
         changed = true;
       }
     }
-    if (changed) saveSecrets();
+    if (changed) {
+      saveSecrets();
+      void builtinRuntime.reconcile();
+    }
   }
 
   /**
@@ -1087,22 +1234,35 @@ function createIntegrationManager({
 
     const executeDispatch = async () => {
       /** @type {any} */
-      const pushResult = await trackTask(runWithOutboundSlot(() => sendToOpenClawWebhook({
-        config: config.openclaw,
-        hookToken: secrets.openclawHookToken,
-        report,
-        analysis,
-        stats,
-        limitsSummary,
-        eventType: cleanEventType,
-        eventPayload: payload,
-        promptPrefix: typeof promptPrefix === 'string' ? promptPrefix : '',
-        customMessage: typeof text === 'string' ? text.slice(0, MAX_CUSTOM_MESSAGE_CHARS) : '',
-        idempotencyKey: cleanKey,
-        fetchImpl: httpFetch,
-        ...outboundSafetyOptions,
-        now
-      })));
+      const pushResult = await trackTask(runWithOutboundSlot(/** @type {() => Promise<any>} */ (() => (
+        config.openclaw.mode === 'builtin-weixin'
+          ? builtinRuntime.deliverEvent({
+              config: config.openclaw,
+              report,
+              analysis,
+              stats,
+              limitsSummary,
+              eventType: cleanEventType,
+              eventPayload: payload,
+              customMessage: typeof text === 'string' ? text.slice(0, MAX_CUSTOM_MESSAGE_CHARS) : ''
+            })
+          : sendToOpenClawWebhook({
+              config: config.openclaw,
+              hookToken: secrets.openclawHookToken,
+              report,
+              analysis,
+              stats,
+              limitsSummary,
+              eventType: cleanEventType,
+              eventPayload: payload,
+              promptPrefix: typeof promptPrefix === 'string' ? promptPrefix : '',
+              customMessage: typeof text === 'string' ? text.slice(0, MAX_CUSTOM_MESSAGE_CHARS) : '',
+              idempotencyKey: cleanKey,
+              fetchImpl: httpFetch,
+              ...outboundSafetyOptions,
+              now
+            })
+      ))));
 
       const atIso = now().toISOString();
       const ok = pushResult.ok === true;
@@ -1842,6 +2002,7 @@ function createIntegrationManager({
   async function getOpenClawEnv(options = {}) {
     return detectOpenClawEnvironment({
       ...resolvedOpenClawOpts,
+      builtinRuntime: builtinRuntime.getStatus(),
       includePaths: options?.includePaths === true
     });
   }
@@ -1915,18 +2076,22 @@ function createIntegrationManager({
       }
     }
 
-    const openclawEnv = provisionRes?.env || await getOpenClawEnv();
+    const preEnv = provisionRes?.env || await detectOpenClawEnvironment({
+      ...resolvedOpenClawOpts
+    });
     const matchedUserId = qrResult.userId
-      || openclawEnv.accounts?.find((/** @type {any} */ a) => a.userId)?.userId
+      || preEnv.accounts?.find((/** @type {any} */ a) => a.userId)?.userId
       || config.openclaw.to;
+    const useBuiltinMode = config.openclaw.mode === 'builtin-weixin'
+      || (!config.openclaw.webhookUrl && !preEnv.gatewayReachable);
     const resolvedWebhookUrl = config.openclaw.webhookUrl
       || provisionRes?.webhookUrl
-      || openclawEnv.suggestedWebhookUrl
+      || preEnv.suggestedWebhookUrl
       || 'http://127.0.0.1:18789/hooks/agent';
 
     config.openclaw = mergeOpenClawIntegrationConfig(config.openclaw, {
       enabled: true,
-      mode: 'openclaw-agent',
+      mode: useBuiltinMode ? 'builtin-weixin' : (config.openclaw.mode || 'openclaw-agent'),
       channel: 'openclaw-weixin',
       to: matchedUserId || config.openclaw.to,
       webhookUrl: resolvedWebhookUrl,
@@ -1937,6 +2102,9 @@ function createIntegrationManager({
     } catch (error) {
       logError(error, 'failed to persist OpenClaw QR integration config');
     }
+
+    await builtinRuntime.reconcile();
+    const openclawEnv = await getOpenClawEnv();
 
     const { botToken: _omitBotToken, rawAccountId: _omitRawId, ...safeQr } = qrResult;
     return {
@@ -2008,7 +2176,7 @@ function createIntegrationManager({
       bumpChannelReload: options?.bumpChannelReload !== false,
       hookToken: ensureHooks ? (secrets.openclawHookToken || hookSecrets.hookToken || undefined) : undefined,
       agentId: config.openclaw.agentId || 'main'
-    }, { ...resolvedOpenClawOpts, now }));
+    }, { ...resolvedOpenClawOpts, builtinRuntime: builtinRuntime.getStatus(), now }));
 
     if (provisionRes.ok === false) {
       const { resolvedHookToken: _omitHookToken, ...safeProvision } = provisionRes;
@@ -2046,6 +2214,9 @@ function createIntegrationManager({
     }
 
     const { resolvedHookToken: _omitHookToken, ...safeProvision } = provisionRes;
+    if (nextEnabled && config.openclaw.mode === 'builtin-weixin') {
+      void builtinRuntime.reconcile();
+    }
     return {
       ...safeProvision,
       ...getStatus()
@@ -2106,14 +2277,22 @@ function createIntegrationManager({
     completionTracker?.stop();
     completionTracker = null;
     qrManager.cancelAll();
+    await builtinRuntime.stop();
     if (pendingTasks.size > 0) {
       await Promise.allSettled([...pendingTasks]);
     }
   }
 
+  void builtinRuntime.reconcile();
+
   return {
     getStatus,
     getSecrets,
+    getBuiltinAiApiKey,
+    setBuiltinAiApiKey,
+    getBuiltinRuntimeStatus: () => builtinRuntime.getStatus(),
+    restartBuiltinRuntime: () => builtinRuntime.restart(),
+    setBuiltinRuntimeActive: (/** @type {boolean} */ active) => builtinRuntime.setOwnerActive(active),
     updateConfig,
     setSecrets,
     readCachedAnalysis,
@@ -2140,5 +2319,6 @@ function createIntegrationManager({
 
 module.exports = {
   createIntegrationManager,
-  syncIntegrationSecretsFile
+  syncIntegrationSecretsFile,
+  syncOpenClawBuiltinAiSecretFile
 };

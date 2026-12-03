@@ -298,6 +298,7 @@ function summarizeDetailForCompletion(detail, options = {}) {
  *   createSurface?: typeof createOpenClawEndpointSurface,
  *   createManager?: typeof createIntegrationManager,
  *   createTracker?: typeof createSessionCompletionTracker,
+ *   openclawOptions?: any,
  *   servicePollIntervalMs?: number,
  *   now?: () => number,
  *   logger?: { log?: (...args: any[]) => void, warn?: (...args: any[]) => void, error?: (...args: any[]) => void }
@@ -322,6 +323,7 @@ function createOpenClawBridge({
   createSurface = createOpenClawEndpointSurface,
   createManager = createIntegrationManager,
   createTracker = createSessionCompletionTracker,
+  openclawOptions = null,
   servicePollIntervalMs = DEFAULT_SERVICE_POLL_INTERVAL_MS,
   now = () => Date.now(),
   logger = console
@@ -417,6 +419,18 @@ function createOpenClawBridge({
       return store.readIntegrationSecrets();
     } catch (_) {
       return { aiApiKey: '', openclawHookToken: '', weixinBotToken: '' };
+    }
+  }
+
+  function readStoredBuiltinAiApiKey() {
+    const store = getCredentialStore?.();
+    if (!store || typeof store.readOpenClawBuiltinAiApiKey !== 'function') {
+      return '';
+    }
+    try {
+      return String(store.readOpenClawBuiltinAiApiKey() || '');
+    } catch (_) {
+      return '';
     }
   }
 
@@ -547,6 +561,8 @@ function createOpenClawBridge({
         getPushHistory: () => getLocalManager().getPushHistory(),
         buildWeChatBrief: (/** @type {any} */ opts) => getLocalManager().buildWeChatBrief(opts),
         getOpenClawEnv: () => getLocalManager().getOpenClawEnv(),
+        getOpenClawRuntimeStatus: () => getLocalManager().getBuiltinRuntimeStatus(),
+        restartOpenClawRuntime: () => getLocalManager().restartBuiltinRuntime(),
         mcpServerInfo: { name: 'token-monitor-desktop', version: '1.0.0' }
       });
     }
@@ -577,6 +593,9 @@ function createOpenClawBridge({
       sessionTitlesEnabled: resolveSessionTitlesAllowed(),
       initialConfig: settingsIntegrations || null,
       initialSecrets: readStoredSecrets(),
+      initialBuiltinAiApiKey: readStoredBuiltinAiApiKey(),
+      builtinRuntimeActive: currentMode() === 'local',
+      ...(openclawOptions ? { openclawOptions } : {}),
       ...(typeof fetchImpl === 'function' ? { fetchImpl } : {}),
       now: () => new Date(now()),
       logger
@@ -1196,6 +1215,13 @@ function createOpenClawBridge({
    */
   function reconcile(reportIntegrations = null) {
     if (stopped) return bridgeChain;
+    const mode = currentMode();
+    const incomingOpenClaw = reportIntegrations?.openclaw !== undefined
+      ? normalizeOpenClawIntegrationConfig(reportIntegrations.openclaw)
+      : resolveEffectiveConfigs().openclaw;
+    if (!localManager && mode === 'local' && incomingOpenClaw.enabled === true && incomingOpenClaw.mode === 'builtin-weixin') {
+      getLocalManager();
+    }
     if (localManager && reportIntegrations && isPlainObject(reportIntegrations)) {
       const current = localManager.getStatus();
       const nextAi = reportIntegrations.ai !== undefined
@@ -1213,10 +1239,23 @@ function createOpenClawBridge({
     }
     if (localManager) {
       localManager.setSecrets(readStoredSecrets());
+      localManager.setBuiltinAiApiKey?.(readStoredBuiltinAiApiKey());
     }
     syncTrackerConfig();
     reconcileServicePolling();
-    return reconcileLocalBridge();
+    const activeForLocal = mode === 'local';
+    bridgeChain = bridgeChain
+      .then(async () => {
+        if (localManager && typeof localManager.setBuiltinRuntimeActive === 'function') {
+          await localManager.setBuiltinRuntimeActive(activeForLocal);
+        }
+        return applyLocalBridgeReconcile();
+      })
+      .catch((error) => {
+        bridgeError = errMessage(error) || 'bridge_reconcile_failed';
+        return getLocalBridgeStatus();
+      });
+    return bridgeChain;
   }
 
   /**
@@ -1253,6 +1292,15 @@ function createOpenClawBridge({
       store.writeIntegrationSecrets(secretPatch);
     }
 
+    const patchBr = isPlainObject(patch?.openclaw?.builtinRuntime) ? patch.openclaw.builtinRuntime : null;
+    if (store && typeof store.writeOpenClawBuiltinAiApiKey === 'function') {
+      if (patchBr?.clearApiKey === true) {
+        store.writeOpenClawBuiltinAiApiKey('');
+      } else if (typeof patchBr?.apiKey === 'string' && patchBr.apiKey.trim()) {
+        store.writeOpenClawBuiltinAiApiKey(patchBr.apiKey.trim());
+      }
+    }
+
     const sanitizedPatch = {
       ...(isPlainObject(patch?.ai) ? { ai: { ...patch.ai } } : {}),
       ...(isPlainObject(patch?.openclaw) ? { openclaw: { ...patch.openclaw } } : {})
@@ -1269,12 +1317,20 @@ function createOpenClawBridge({
       delete sanitizedPatch.openclaw.weixinBotToken;
       delete sanitizedPatch.openclaw.clearWeixinBotToken;
       delete sanitizedPatch.openclaw.weixinBotConfigured;
+      if (isPlainObject(sanitizedPatch.openclaw.builtinRuntime)) {
+        sanitizedPatch.openclaw.builtinRuntime = { ...sanitizedPatch.openclaw.builtinRuntime };
+        delete sanitizedPatch.openclaw.builtinRuntime.apiKey;
+        delete sanitizedPatch.openclaw.builtinRuntime.clearApiKey;
+        delete sanitizedPatch.openclaw.builtinRuntime.aiApiKeyConfigured;
+      }
       if (!allowQueryPermissionMutation) {
         delete sanitizedPatch.openclaw.queryPermissions;
       }
     }
 
     const mgr = getLocalManager();
+    mgr.setSecrets(readStoredSecrets());
+    mgr.setBuiltinAiApiKey?.(readStoredBuiltinAiApiKey());
     const updated = mgr.updateConfig(sanitizedPatch, { allowQueryPermissionMutation });
     if (updated?.ok === false) return updated;
     if (Object.keys(secretPatch).length > 0) {
@@ -1282,6 +1338,13 @@ function createOpenClawBridge({
     } else if (store && typeof store.writeIntegrationSecrets === 'function') {
       store.writeIntegrationSecrets(mgr.getSecrets());
     }
+    if (store && typeof store.writeOpenClawBuiltinAiApiKey === 'function' && typeof mgr.getBuiltinAiApiKey === 'function') {
+      const finalBuiltinKey = mgr.getBuiltinAiApiKey();
+      if (finalBuiltinKey !== readStoredBuiltinAiApiKey()) {
+        store.writeOpenClawBuiltinAiApiKey(finalBuiltinKey);
+      }
+    }
+    void mgr.setBuiltinRuntimeActive?.(currentMode() === 'local');
     syncTrackerConfig();
     reconcileServicePolling();
     void reconcileLocalBridge();
@@ -1291,7 +1354,56 @@ function createOpenClawBridge({
   function getLocalIntegrationsStatus() {
     const mgr = getLocalManager();
     mgr.setSecrets(readStoredSecrets());
+    mgr.setBuiltinAiApiKey?.(readStoredBuiltinAiApiKey());
     return mgr.getStatus();
+  }
+
+  function getBuiltinRuntimeStatus() {
+    const hubMgr = getActiveHubManager();
+    if (hubMgr && typeof hubMgr.getBuiltinRuntimeStatus === 'function') {
+      return hubMgr.getBuiltinRuntimeStatus();
+    }
+    if (localManager && typeof localManager.getBuiltinRuntimeStatus === 'function') {
+      return localManager.getBuiltinRuntimeStatus();
+    }
+    const { openclaw } = resolveEffectiveConfigs();
+    if (currentMode() === 'local' && openclaw.enabled === true && openclaw.mode === 'builtin-weixin') {
+      return getLocalManager().getBuiltinRuntimeStatus();
+    }
+    return {
+      supported: true,
+      active: false,
+      state: 'idle',
+      mode: openclaw.mode,
+      enabled: openclaw.enabled === true,
+      autoConnect: openclaw.builtinRuntime?.autoConnect !== false,
+      replyToCommands: openclaw.builtinRuntime?.replyToCommands !== false,
+      aiSource: openclaw.builtinRuntime?.aiSource || 'inherit',
+      aiConfigured: false,
+      aiModel: '',
+      accountId: '',
+      boundUserId: openclaw.to || '',
+      hasBotToken: Boolean(readStoredSecrets().weixinBotToken),
+      hasContextToken: false,
+      lastPollAt: null,
+      lastInboundAt: null,
+      lastOutboundAt: null,
+      lastError: null,
+      pausedUntil: null,
+      consecutiveFailures: 0
+    };
+  }
+
+  async function restartBuiltinRuntime() {
+    const hubMgr = getActiveHubManager();
+    if (hubMgr && typeof hubMgr.restartBuiltinRuntime === 'function') {
+      return hubMgr.restartBuiltinRuntime();
+    }
+    const mgr = getLocalManager();
+    mgr.setSecrets(readStoredSecrets());
+    mgr.setBuiltinAiApiKey?.(readStoredBuiltinAiApiKey());
+    await mgr.setBuiltinRuntimeActive?.(currentMode() === 'local');
+    return mgr.restartBuiltinRuntime();
   }
 
   /**
@@ -1463,6 +1575,7 @@ function createOpenClawBridge({
     analyzeWithAi,
     copyLocalBridgeConfig,
     flush,
+    getBuiltinRuntimeStatus,
     getLiveRateSnapshot,
     getLocalBridgeStatus,
     getLocalIntegrationsStatus,
@@ -1476,6 +1589,7 @@ function createOpenClawBridge({
     pushReport,
     reconcile,
     regenerateLocalBridgeToken,
+    restartBuiltinRuntime,
     saveLocalIntegrations,
     stop,
     testPush

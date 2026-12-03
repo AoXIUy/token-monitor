@@ -470,6 +470,23 @@ class CredentialStore {
     return cleaned;
   }
 
+  readOpenClawBuiltinAiApiKey(document = this.readDocument()) {
+    const key = valueAt(document.credentials, ['integrations', 'reports', 'openclawBuiltinAiApiKey']);
+    return typeof key === 'string' ? key : '';
+  }
+
+  writeOpenClawBuiltinAiApiKey(apiKey = '') {
+    const document = this.readDocument();
+    const cleaned = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (cleaned) {
+      setValueAt(document.credentials, ['integrations', 'reports', 'openclawBuiltinAiApiKey'], cleaned);
+    } else {
+      deleteValueAt(document.credentials, ['integrations', 'reports', 'openclawBuiltinAiApiKey']);
+    }
+    this.writeDocument(document);
+    return cleaned;
+  }
+
   readHubTlsPassphrase(options = {}) {
     const document = options.document || this.readDocument();
     const stored = valueAt(document.credentials, ['hub', 'tls', 'passphrase']);

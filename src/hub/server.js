@@ -423,6 +423,8 @@ function createOpenClawEndpointSurface({
   getPushHistory = null,
   buildWeChatBrief = null,
   getOpenClawEnv = null,
+  getOpenClawRuntimeStatus = null,
+  restartOpenClawRuntime = null,
   startOpenClawWeixinQr = null,
   pollOpenClawWeixinQrStatus = null,
   submitOpenClawWeixinVerifyCode = null,
@@ -445,6 +447,8 @@ function createOpenClawEndpointSurface({
   const resolvedGetPushHistory = getPushHistory || (integrationManager ? () => integrationManager.getPushHistory() : null);
   const resolvedBuildBrief = buildWeChatBrief || (integrationManager ? (o) => integrationManager.buildWeChatBrief(o) : null);
   const resolvedGetEnv = getOpenClawEnv || (integrationManager ? (o) => integrationManager.getOpenClawEnv(o) : null);
+  const resolvedGetRuntimeStatus = getOpenClawRuntimeStatus || (integrationManager ? () => integrationManager.getBuiltinRuntimeStatus() : null);
+  const resolvedRestartRuntime = restartOpenClawRuntime || (integrationManager ? () => integrationManager.restartBuiltinRuntime() : null);
   const resolvedQrStart = startOpenClawWeixinQr || (integrationManager ? () => integrationManager.startOpenClawWeixinQr() : null);
   const resolvedQrStatus = pollOpenClawWeixinQrStatus || (integrationManager ? (id, o) => integrationManager.pollOpenClawWeixinQrStatus(id, o) : null);
   const resolvedQrVerify = submitOpenClawWeixinVerifyCode || (integrationManager ? (id, code) => integrationManager.submitOpenClawWeixinVerifyCode(id, code) : null);
@@ -1357,6 +1361,35 @@ function createOpenClawEndpointSurface({
       return true;
     }
 
+    if (url.pathname === '/api/integrations/openclaw/runtime') {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { error: 'invalid_request' });
+        return true;
+      }
+      if (typeof resolvedGetRuntimeStatus !== 'function') {
+        sendJson(res, 501, { ok: false, error: 'not_implemented' });
+        return true;
+      }
+      const runtime = await resolvedGetRuntimeStatus();
+      sendJson(res, 200, { ok: true, runtime });
+      return true;
+    }
+
+    if (url.pathname === '/api/integrations/openclaw/runtime/restart') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'invalid_request' });
+        return true;
+      }
+      if (rejectRemoteAdmin()) return true;
+      if (typeof resolvedRestartRuntime !== 'function') {
+        sendJson(res, 501, { ok: false, error: 'not_implemented' });
+        return true;
+      }
+      const runtime = await resolvedRestartRuntime();
+      sendJson(res, 200, { ok: true, runtime });
+      return true;
+    }
+
     if (url.pathname === '/api/integrations/openclaw/qr/start') {
       if (req.method !== 'POST') {
         sendJson(res, 405, { error: 'invalid_request' });
@@ -1709,6 +1742,7 @@ function createHub({
   reportsDir = '',
   integrations = undefined,
   integrationSecrets = null,
+  integrationBuiltinAiApiKey = null,
   integrationFetch = undefined,
   openclawOptions = undefined,
   getEnhancedQueryContext = null,
@@ -1946,6 +1980,7 @@ function createHub({
     sessionTitlesEnabled: serverTitlesEnabled,
     initialConfig: integrations,
     initialSecrets: integrationSecrets,
+    initialBuiltinAiApiKey: integrationBuiltinAiApiKey,
     openclawOptions,
     fetchImpl: integrationFetch,
     logger
@@ -2945,6 +2980,10 @@ function createHub({
     generateReport: (options) => reportManager.generateReport(options),
     getIntegrationsStatus: () => integrationManager.getStatus(),
     getIntegrationSecrets: () => integrationManager.getSecrets(),
+    getOpenClawBuiltinAiApiKey: () => integrationManager.getBuiltinAiApiKey(),
+    setOpenClawBuiltinAiApiKey: (apiKey) => integrationManager.setBuiltinAiApiKey(apiKey),
+    getOpenClawRuntimeStatus: () => integrationManager.getBuiltinRuntimeStatus(),
+    restartOpenClawRuntime: () => integrationManager.restartBuiltinRuntime(),
     updateIntegrationsConfig: (patch, options) => integrationManager.updateConfig(patch, options),
     setIntegrationSecrets: (secrets) => integrationManager.setSecrets(secrets),
     analyzeReportWithAi: (options) => integrationManager.analyzeReport(options),

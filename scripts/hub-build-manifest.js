@@ -64,6 +64,7 @@ const NODE_RUNTIME_SOURCE_FILES = Object.freeze([
   'src/hub/reports.js',
   'src/hub/integrations.js',
   'src/hub/openclawProvisioner.js',
+  'src/hub/openclawBuiltinRuntime.js',
   'src/shared/usageReport.js',
   'src/shared/aiReportAnalyzer.js',
   'src/shared/openclawWeixinQr.js',

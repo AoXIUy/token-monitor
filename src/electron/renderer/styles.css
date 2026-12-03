@@ -11463,7 +11463,9 @@ html.native-liquid-glass .view-switcher-menu-item { border-radius: 9px; }
 .reports-openclaw-bridge-actions,
 .reports-openclaw-action-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
 .reports-openclaw-actions-row { padding-top: 6px; border-top: 1px solid rgba(var(--line-rgb), 0.08); }
+.reports-openclaw-builtin-head,
 .reports-openclaw-history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.reports-openclaw-builtin-status { margin: 0; overflow-wrap: anywhere; }
 .reports-openclaw-history-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .reports-openclaw-history-item { display: grid; gap: 2px; padding: 6px 8px; border: 1px solid rgba(var(--line-rgb), 0.1); border-radius: 7px; background: rgba(var(--overlay-rgb), 0.03); font-size: 0.625rem; min-width: 0; }
 .reports-openclaw-history-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }

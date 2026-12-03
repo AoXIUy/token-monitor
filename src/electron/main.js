@@ -190,7 +190,7 @@ const {
   projectModelAliasHistory
 } = require('./modelAliasPresentation');
 const { createHub } = require('../hub/server');
-const { syncIntegrationSecretsFile } = require('../hub/integrations');
+const { syncIntegrationSecretsFile, syncOpenClawBuiltinAiSecretFile } = require('../hub/integrations');
 const {
   configureOpenClawHost,
   detectOpenClawEnvironment,
@@ -3427,6 +3427,12 @@ function mergeReportIntegrationsConfig(current = {}, patch = {}) {
     delete sanitizedPatch.weixinBotToken;
     delete sanitizedPatch.weixinBotConfigured;
     delete sanitizedPatch.clearWeixinBotToken;
+    if (sanitizedPatch.builtinRuntime && typeof sanitizedPatch.builtinRuntime === 'object') {
+      sanitizedPatch.builtinRuntime = { ...sanitizedPatch.builtinRuntime };
+      delete sanitizedPatch.builtinRuntime.apiKey;
+      delete sanitizedPatch.builtinRuntime.clearApiKey;
+      delete sanitizedPatch.builtinRuntime.aiApiKeyConfigured;
+    }
     mergeOpenClaw = mergeOpenClawIntegrationConfig(current?.openclaw || {}, sanitizedPatch);
   }
   if (mergeAi && typeof mergeAi === 'object') {
@@ -3512,6 +3518,14 @@ function ensureLocalWeixinQrManager() {
   return localWeixinQrManager;
 }
 
+function safeUrlOrigin(rawUrl) {
+  try {
+    return new URL(String(rawUrl || '').trim()).origin;
+  } catch {
+    return '';
+  }
+}
+
 function redactOpenClawIpcPayload(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
   const {
@@ -3521,6 +3535,7 @@ function redactOpenClawIpcPayload(payload) {
     weixinBotToken: _weixinBotToken,
     openclawHookToken: _openclawHookToken,
     openclawLocalBridgeToken: _openclawLocalBridgeToken,
+    openclawBuiltinAiApiKey: _openclawBuiltinAiApiKey,
     aiApiKey: _aiApiKey,
     ...safe
   } = payload;
@@ -3710,6 +3725,9 @@ async function startEmbeddedHub() {
     const integrationSecrets = typeof ensureCredentialStore === 'function'
       ? ensureCredentialStore().readIntegrationSecrets()
       : null;
+    const integrationBuiltinAiApiKey = typeof ensureCredentialStore === 'function'
+      ? ensureCredentialStore().readOpenClawBuiltinAiApiKey()
+      : '';
     const bindHost = typeof normalizeHubHostBind === 'function'
       ? normalizeHubHostBind(settings.hubHostBind)
       : '0.0.0.0';
@@ -3734,6 +3752,7 @@ async function startEmbeddedHub() {
       reportsDir: settings.reportsDir || '',
       integrations: settings.reportIntegrations,
       integrationSecrets,
+      integrationBuiltinAiApiKey,
       ...(typeof buildOpenClawEnhancedQueryContext === 'function' ? { getEnhancedQueryContext: buildOpenClawEnhancedQueryContext } : {}),
       ...(typeof hubReportsFetch === 'function' ? { integrationFetch: hubReportsFetch } : {}),
       dataFile: hubDataFile(),
@@ -6035,12 +6054,19 @@ function reportIntegrationsForRenderer(currentSettings = settings) {
   const storedSecrets = (() => {
     try { return ensureCredentialStore().readIntegrationSecrets(); } catch (_) { return { aiApiKey: '', openclawHookToken: '', weixinBotToken: '' }; }
   })();
+  const storedBuiltinAiKey = (() => {
+    try { return ensureCredentialStore().readOpenClawBuiltinAiApiKey(); } catch (_) { return ''; }
+  })();
   const ai = normalizeAiIntegrationConfig(currentSettings?.reportIntegrations?.ai);
   const openclaw = normalizeOpenClawIntegrationConfig(currentSettings?.reportIntegrations?.openclaw);
   return {
     ai: { ...ai, apiKeyConfigured: Boolean(storedSecrets.aiApiKey) },
     openclaw: {
       ...openclaw,
+      builtinRuntime: {
+        ...openclaw.builtinRuntime,
+        aiApiKeyConfigured: Boolean(storedBuiltinAiKey)
+      },
       hookTokenConfigured: Boolean(storedSecrets.openclawHookToken),
       weixinBotConfigured: Boolean(storedSecrets.weixinBotToken)
     },
@@ -7375,6 +7401,9 @@ function startMode() {
     await stopIcloudRuntime();
     if (settings.hubMode === 'host') {
       await stopEmbeddedHub();
+      if (typeof ensureOpenClawBridge === 'function') {
+        await ensureOpenClawBridge().reconcile(settings.reportIntegrations);
+      }
       const handle = await startEmbeddedHub();
       if (settings.hubMode !== 'host') {
         await stopEmbeddedHub();
@@ -10313,9 +10342,29 @@ app.whenReady().then(() => {
             }
           }
           let nextConfig = mergeReportIntegrationsConfig(settings.reportIntegrations, patch);
+          const patchBuiltinRuntime = patch?.openclaw?.builtinRuntime && typeof patch.openclaw.builtinRuntime === 'object'
+            ? patch.openclaw.builtinRuntime
+            : null;
+          const prevBuiltinAiOrigin = safeUrlOrigin(settings?.reportIntegrations?.openclaw?.builtinRuntime?.ai?.baseUrl);
+          const nextBuiltinAiOrigin = safeUrlOrigin(nextConfig?.openclaw?.builtinRuntime?.ai?.baseUrl);
+          if (patchBuiltinRuntime?.clearApiKey === true) {
+            ensureCredentialStore().writeOpenClawBuiltinAiApiKey('');
+            if (!embeddedHub?.hub) syncOpenClawBuiltinAiSecretFile(hubDataFile(), '', settings.reportsDir || '');
+          } else if (typeof patchBuiltinRuntime?.apiKey === 'string' && patchBuiltinRuntime.apiKey.trim()) {
+            const nextKey = patchBuiltinRuntime.apiKey.trim();
+            ensureCredentialStore().writeOpenClawBuiltinAiApiKey(nextKey);
+            if (!embeddedHub?.hub) syncOpenClawBuiltinAiSecretFile(hubDataFile(), nextKey, settings.reportsDir || '');
+          } else if (!embeddedHub?.hub && patchBuiltinRuntime?.ai?.baseUrl !== undefined && nextBuiltinAiOrigin !== prevBuiltinAiOrigin) {
+            ensureCredentialStore().writeOpenClawBuiltinAiApiKey('');
+            syncOpenClawBuiltinAiSecretFile(hubDataFile(), '', settings.reportsDir || '');
+          }
           if (embeddedHub?.hub) {
             const hubUpdated = embeddedHub.hub.updateIntegrationsConfig(patch, { allowQueryPermissionMutation: true });
             if (hubUpdated?.ok === false) return hubUpdated;
+            const hubBuiltinKey = embeddedHub.hub.getOpenClawBuiltinAiApiKey?.();
+            if (typeof hubBuiltinKey === 'string' && hubBuiltinKey !== ensureCredentialStore().readOpenClawBuiltinAiApiKey()) {
+              ensureCredentialStore().writeOpenClawBuiltinAiApiKey(hubBuiltinKey);
+            }
             nextConfig = mergeReportIntegrationsConfig(nextConfig, {
               ai: hubUpdated?.ai,
               openclaw: hubUpdated?.openclaw
@@ -10430,6 +10479,11 @@ app.whenReady().then(() => {
         secretsChanged = true;
       }
     }
+    const hubBuiltinKey = embeddedHub.hub.getOpenClawBuiltinAiApiKey?.();
+    if (typeof hubBuiltinKey === 'string' && hubBuiltinKey !== ensureCredentialStore().readOpenClawBuiltinAiApiKey()) {
+      ensureCredentialStore().writeOpenClawBuiltinAiApiKey(hubBuiltinKey);
+      secretsChanged = true;
+    }
     const hubStatus = embeddedHub.hub.getIntegrationsStatus?.();
     if (hubStatus) {
       const nextConfig = mergeReportIntegrationsConfig(settings.reportIntegrations, {
@@ -10494,18 +10548,25 @@ app.whenReady().then(() => {
       ensureCredentialStore().writeIntegrationSecrets(secretPatch);
       syncIntegrationSecretsFile(hubDataFile(), secretPatch, settings.reportsDir || '');
     }
-    const openclawEnv = provisionRes?.env || await detectOpenClawEnvironment();
+    const preEnv = provisionRes?.env || await detectOpenClawEnvironment({
+      localBridge: ensureOpenClawBridge().getLocalBridgeStatus(),
+      builtinRuntime: ensureOpenClawBridge().getBuiltinRuntimeStatus()
+    });
+    const useBuiltinMode = currentOpenClaw.mode === 'builtin-weixin'
+      || (!currentOpenClaw.webhookUrl && !preEnv.gatewayReachable);
     const matchedUserId = qrResult.userId
-      || openclawEnv.accounts?.find((a) => a.userId)?.userId
+      || preEnv.accounts?.find((a) => a.userId)?.userId
       || currentOpenClaw.to;
-    const resolvedWebhookUrl = currentOpenClaw.webhookUrl
-      || provisionRes?.webhookUrl
-      || openclawEnv.suggestedWebhookUrl
-      || 'http://127.0.0.1:18789/hooks/agent';
+    const resolvedWebhookUrl = useBuiltinMode
+      ? (currentOpenClaw.webhookUrl || provisionRes?.webhookUrl || preEnv.suggestedWebhookUrl || '')
+      : (currentOpenClaw.webhookUrl
+        || provisionRes?.webhookUrl
+        || preEnv.suggestedWebhookUrl
+        || 'http://127.0.0.1:18789/hooks/agent');
     const nextOpenClaw = normalizeOpenClawIntegrationConfig({
       ...currentOpenClaw,
       enabled: true,
-      mode: 'openclaw-agent',
+      mode: useBuiltinMode ? 'builtin-weixin' : (currentOpenClaw.mode || 'openclaw-agent'),
       channel: 'openclaw-weixin',
       to: matchedUserId || currentOpenClaw.to,
       webhookUrl: resolvedWebhookUrl,
@@ -10513,6 +10574,11 @@ app.whenReady().then(() => {
     });
     const nextConfig = mergeReportIntegrationsConfig(settings.reportIntegrations, { openclaw: nextOpenClaw });
     applySettingsPatch({ reportIntegrations: nextConfig });
+    await ensureOpenClawBridge().reconcile(nextConfig);
+    const openclawEnv = await detectOpenClawEnvironment({
+      localBridge: ensureOpenClawBridge().getLocalBridgeStatus(),
+      builtinRuntime: ensureOpenClawBridge().getBuiltinRuntimeStatus()
+    });
     const rendererStatus = reportIntegrationsForRenderer();
     return redactOpenClawIpcPayload({
       ...qrResult,
@@ -10543,7 +10609,8 @@ app.whenReady().then(() => {
       hookToken: storedSecrets.openclawHookToken || hookSecrets.hookToken || undefined,
       agentId: currentOpenClaw.agentId || 'main'
     }, {
-      localBridge: ensureOpenClawBridge().getLocalBridgeStatus()
+      localBridge: ensureOpenClawBridge().getLocalBridgeStatus(),
+      builtinRuntime: ensureOpenClawBridge().getBuiltinRuntimeStatus()
     });
     const nextHookToken = String(provisionRes.resolvedHookToken || hookSecrets.hookToken || '').trim();
     if (nextHookToken && nextHookToken !== storedSecrets.openclawHookToken) {
@@ -10597,7 +10664,8 @@ app.whenReady().then(() => {
     }
     try {
       return redactOpenClawIpcPayload(await detectOpenClawEnvironment({
-        localBridge: ensureOpenClawBridge().getLocalBridgeStatus()
+        localBridge: ensureOpenClawBridge().getLocalBridgeStatus(),
+        builtinRuntime: ensureOpenClawBridge().getBuiltinRuntimeStatus()
       }));
     } catch (error) {
       return { ok: false, error: error?.message || 'openclaw_env_failed' };
@@ -10887,6 +10955,72 @@ app.whenReady().then(() => {
       return redactOpenClawIpcPayload(await ensureOpenClawBridge().regenerateLocalBridgeToken());
     } catch (error) {
       return { ok: false, error: error?.message || 'regenerate_token_failed' };
+    }
+  });
+  const unwrapRuntimePayload = (payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+    if (payload.ok !== false && payload.runtime && typeof payload.runtime === 'object') {
+      const { runtime, ...rest } = payload;
+      return redactOpenClawIpcPayload({ ok: true, ...rest, ...runtime });
+    }
+    return redactOpenClawIpcPayload({ ok: payload.ok !== false, ...payload });
+  };
+  ipcMain.handle('openclaw:getRuntimeStatus', async () => {
+    if (settings?.hubMode === 'host') {
+      await modeQueue;
+      if (settings?.hubMode === 'host') {
+        if (!embeddedHub?.hub) return { ok: false, error: embeddedHubError?.message || 'hub_not_running' };
+        try {
+          return unwrapRuntimePayload(embeddedHub.hub.getOpenClawRuntimeStatus());
+        } catch (error) {
+          return { ok: false, error: error?.message || 'runtime_status_failed' };
+        }
+      }
+    }
+    if (settings?.hubMode === 'client') {
+      return unwrapRuntimePayload(await requestClientHubJson('/api/integrations/openclaw/runtime', {
+        method: 'GET',
+        timeoutMs: 15_000,
+        fallback: { ok: false, error: 'runtime_status_failed' }
+      }));
+    }
+    if (settings?.hubMode === 'icloud') {
+      return { ok: false, error: 'hub_required' };
+    }
+    try {
+      await ensureOpenClawBridge().reconcile(settings.reportIntegrations);
+      return unwrapRuntimePayload(ensureOpenClawBridge().getBuiltinRuntimeStatus());
+    } catch (error) {
+      return { ok: false, error: error?.message || 'runtime_status_failed' };
+    }
+  });
+  ipcMain.handle('openclaw:restartRuntime', async () => {
+    if (settings?.hubMode === 'host') {
+      await modeQueue;
+      if (settings?.hubMode === 'host') {
+        if (!embeddedHub?.hub) return { ok: false, error: embeddedHubError?.message || 'hub_not_running' };
+        try {
+          return unwrapRuntimePayload(await embeddedHub.hub.restartOpenClawRuntime());
+        } catch (error) {
+          return { ok: false, error: error?.message || 'runtime_restart_failed' };
+        }
+      }
+    }
+    if (settings?.hubMode === 'client') {
+      return unwrapRuntimePayload(await requestClientHubJson('/api/integrations/openclaw/runtime/restart', {
+        method: 'POST',
+        body: {},
+        timeoutMs: 20_000,
+        fallback: { ok: false, error: 'runtime_restart_failed' }
+      }));
+    }
+    if (settings?.hubMode === 'icloud') {
+      return { ok: false, error: 'hub_required' };
+    }
+    try {
+      return unwrapRuntimePayload(await ensureOpenClawBridge().restartBuiltinRuntime());
+    } catch (error) {
+      return { ok: false, error: error?.message || 'runtime_restart_failed' };
     }
   });
   let reasonixSessionRead;

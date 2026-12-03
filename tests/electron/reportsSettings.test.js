@@ -175,12 +175,28 @@ function createRendererReportsHarness() {
     reportsOpenClawPanel: createElementStub(),
     reportsOpenClawEnabledInput: createElementStub(),
     reportsOpenClawModeInput: createElementStub(),
+    reportsOpenClawWebhookUrlField: createElementStub(),
     reportsOpenClawWebhookUrlInput: createElementStub(),
+    reportsOpenClawHookTokenField: createElementStub(),
     reportsOpenClawHookTokenInput: createElementStub(),
     reportsOpenClawClearTokenButton: createElementStub(),
+    reportsOpenClawChannelField: createElementStub(),
     reportsOpenClawChannelInput: createElementStub(),
     reportsOpenClawToInput: createElementStub(),
+    reportsOpenClawAgentIdField: createElementStub(),
     reportsOpenClawAgentIdInput: createElementStub(),
+    reportsOpenClawBuiltinSection: createElementStub(),
+    reportsOpenClawBuiltinStatusText: createElementStub(),
+    reportsOpenClawBuiltinRestartButton: createElementStub(),
+    reportsOpenClawBuiltinAutoConnectInput: Object.assign(createElementStub('input'), { checked: true }),
+    reportsOpenClawBuiltinReplyInput: Object.assign(createElementStub('input'), { checked: true }),
+    reportsOpenClawBuiltinAiSourceInput: createElementStub('select'),
+    reportsOpenClawBuiltinAiCustomFields: createElementStub(),
+    reportsOpenClawBuiltinAiProtocolInput: createElementStub('select'),
+    reportsOpenClawBuiltinAiBaseUrlInput: createElementStub('input'),
+    reportsOpenClawBuiltinAiModelInput: createElementStub('input'),
+    reportsOpenClawBuiltinAiApiKeyInput: createElementStub('input'),
+    reportsOpenClawBuiltinAiClearKeyButton: createElementStub('button'),
     reportsOpenClawPushOnRolloverInput: createElementStub(),
     reportsOpenClawEventSessionCompletedInput: createElementStub(),
     reportsOpenClawEventApprovalAlertsInput: createElementStub(),
@@ -349,6 +365,29 @@ function createRendererReportsHarness() {
   let qrPollHandler = async (sessionId) => ({ ok: true, sessionId, status: 'wait' });
   let qrVerifyHandler = async (sessionId) => ({ ok: true, sessionId, status: 'confirmed' });
   let provisionHandler = async () => ({ ok: true, webhookUrl: 'http://127.0.0.1:18789/hooks/agent', env: openclawEnvResult });
+  let runtimeStatusResult = {
+    ok: true,
+    supported: true,
+    active: false,
+    state: 'idle',
+    mode: 'builtin-weixin',
+    hasBotToken: false,
+    hasContextToken: false,
+    aiConfigured: false,
+    aiModel: ''
+  };
+  let restartRuntimeCalls = 0;
+  let restartRuntimeHandler = async () => ({
+    ok: true,
+    supported: true,
+    active: true,
+    state: 'polling',
+    mode: 'builtin-weixin',
+    hasBotToken: true,
+    hasContextToken: true,
+    aiConfigured: true,
+    aiModel: 'gpt-4o-mini'
+  });
 
   const scheduledTimers = new Map();
   let nextTimerId = 1;
@@ -382,9 +421,23 @@ function createRendererReportsHarness() {
         openclaw: {
           ...integrationsState.openclaw,
           ...(patch.openclaw || {}),
-          hookTokenConfigured: Boolean(patch.openclaw?.hookToken || (integrationsState.openclaw.hookTokenConfigured && !patch.openclaw?.clearHookToken))
+          hookTokenConfigured: Boolean(patch.openclaw?.hookToken || (integrationsState.openclaw.hookTokenConfigured && !patch.openclaw?.clearHookToken)),
+          builtinRuntime: {
+            ...(integrationsState.openclaw?.builtinRuntime || {}),
+            ...(patch.openclaw?.builtinRuntime || {}),
+            ai: {
+              ...(integrationsState.openclaw?.builtinRuntime?.ai || {}),
+              ...(patch.openclaw?.builtinRuntime?.ai || {})
+            },
+            aiApiKeyConfigured: Boolean(
+              patch.openclaw?.builtinRuntime?.apiKey
+              || (integrationsState.openclaw?.builtinRuntime?.aiApiKeyConfigured && !patch.openclaw?.builtinRuntime?.clearApiKey)
+            )
+          }
         }
       };
+      delete integrationsState.openclaw.builtinRuntime.apiKey;
+      delete integrationsState.openclaw.builtinRuntime.clearApiKey;
       return integrationsState;
     },
     async analyzeReportWithAi(payload) {
@@ -440,6 +493,14 @@ function createRendererReportsHarness() {
     async provisionOpenClaw(options) {
       provisionCalls.push(options);
       return provisionHandler(options);
+    },
+    async getOpenClawRuntimeStatus() {
+      return runtimeStatusResult;
+    },
+    async restartOpenClawRuntime() {
+      restartRuntimeCalls += 1;
+      runtimeStatusResult = await restartRuntimeHandler();
+      return runtimeStatusResult;
     },
     async copyText(text) {
       copiedTexts.push(text);
@@ -567,7 +628,10 @@ this.syncReportIntegrationsFromSettings = syncReportIntegrationsFromSettings;`,
     setQrStartHandler(fn) { qrStartHandler = fn; },
     setQrPollHandler(fn) { qrPollHandler = fn; },
     setQrVerifyHandler(fn) { qrVerifyHandler = fn; },
-    setProvisionHandler(fn) { provisionHandler = fn; }
+    setProvisionHandler(fn) { provisionHandler = fn; },
+    getRestartRuntimeCalls: () => restartRuntimeCalls,
+    setRuntimeStatusResult(value) { runtimeStatusResult = value; },
+    setRestartRuntimeHandler(fn) { restartRuntimeHandler = fn; }
   };
 }
 
@@ -1490,4 +1554,108 @@ test('main-view quick push buttons respect OpenClaw enabled state, IPC guards, v
   context.syncOpenClawQuickPushButton();
   assert.equal(context.isOpenClawQuickPushAvailable(), false);
   assert.equal(els.openClawQuickPushButton.hidden, true);
+});
+
+test('OpenClaw built-in WeChat mode UI toggles fields, validates/saves custom AI override, reconnections, and QR guide', async () => {
+  const harness = createRendererReportsHarness();
+  const {
+    els,
+    state,
+    context,
+    savedIntegrationsPatches,
+    flushNextTimer,
+    getRestartRuntimeCalls,
+    setQrPollHandler,
+    setOpenClawEnvResult
+  } = harness;
+
+  assert.match(htmlSource, /<option value="builtin-weixin"[^>]*data-i18n="settings\.reports\.openclawModeBuiltin"/);
+  assert.match(mainSource, /ipcMain\.handle\('openclaw:getRuntimeStatus'/);
+  assert.match(mainSource, /ipcMain\.handle\('openclaw:restartRuntime'/);
+  assert.match(preloadSource, /getOpenClawRuntimeStatus:\s*\(\)\s*=>\s*ipcRenderer\.invoke\('openclaw:getRuntimeStatus'\)/);
+  assert.match(preloadSource, /restartOpenClawRuntime:\s*\(\)\s*=>\s*ipcRenderer\.invoke\('openclaw:restartRuntime'\)/);
+
+  state.settings.hubMode = 'local';
+  context.renderReportsSettings();
+  await Promise.resolve();
+
+  // Switching to builtin-weixin hides external gateway fields & provision button, shows built-in section
+  els.reportsOpenClawEnabledInput.checked = true;
+  els.reportsOpenClawModeInput.value = 'builtin-weixin';
+  await els.reportsOpenClawModeInput.trigger('change');
+  assert.equal(els.reportsOpenClawWebhookUrlField.hidden, true);
+  assert.equal(els.reportsOpenClawHookTokenField.hidden, true);
+  assert.equal(els.reportsOpenClawChannelField.hidden, true);
+  assert.equal(els.reportsOpenClawAgentIdField.hidden, true);
+  assert.equal(els.reportsOpenClawProvisionButton.hidden, true);
+  assert.equal(els.reportsOpenClawBuiltinSection.hidden, false);
+  assert.equal(els.reportsOpenClawBuiltinAiCustomFields.hidden, true);
+
+  // Switching AI source to custom reveals override fields and validates URL/model when enabled
+  els.reportsOpenClawBuiltinAiSourceInput.value = 'custom';
+  await els.reportsOpenClawBuiltinAiSourceInput.trigger('change');
+  assert.equal(els.reportsOpenClawBuiltinAiCustomFields.hidden, false);
+
+  els.reportsOpenClawBuiltinAiBaseUrlInput.value = 'ftp://invalid';
+  await els.reportsOpenClawSaveButton.trigger('click');
+  assert.equal(savedIntegrationsPatches.length, 0);
+  assert.equal(els.reportsOpenClawStatusText.textContent, MESSAGES.en['settings.reports.errAiInvalidUrl']);
+
+  // Valid custom AI override saves cleanly, clears input, shows Clear key button, and leaves state secret-free
+  els.reportsOpenClawBuiltinAiProtocolInput.value = 'anthropic-messages';
+  els.reportsOpenClawBuiltinAiBaseUrlInput.value = 'https://api.anthropic.com';
+  els.reportsOpenClawBuiltinAiModelInput.value = 'claude-3-5-haiku';
+  els.reportsOpenClawBuiltinAiApiKeyInput.value = 'sk-ant-ui-secret-999';
+  await els.reportsOpenClawSaveButton.trigger('click');
+  assert.equal(savedIntegrationsPatches.length, 1);
+  assert.equal(savedIntegrationsPatches[0].openclaw.mode, 'builtin-weixin');
+  assert.equal(savedIntegrationsPatches[0].openclaw.builtinRuntime.aiSource, 'custom');
+  assert.equal(savedIntegrationsPatches[0].openclaw.builtinRuntime.apiKey, 'sk-ant-ui-secret-999');
+  assert.equal(els.reportsOpenClawBuiltinAiApiKeyInput.value, '');
+  assert.equal(els.reportsOpenClawBuiltinAiClearKeyButton.hidden, false);
+  assert.equal(els.reportsOpenClawStatusText.textContent, MESSAGES.en['settings.reports.openclawSaved']);
+
+  // Clear button clears custom API key
+  await els.reportsOpenClawBuiltinAiClearKeyButton.trigger('click');
+  assert.equal(savedIntegrationsPatches.at(-1).openclaw.builtinRuntime.clearApiKey, true);
+  assert.equal(els.reportsOpenClawBuiltinAiClearKeyButton.hidden, true);
+
+  // Reconnect button restarts built-in runtime and updates status
+  await els.reportsOpenClawBuiltinRestartButton.trigger('click');
+  assert.equal(getRestartRuntimeCalls(), 1);
+  assert.equal(els.reportsOpenClawStatusText.textContent, MESSAGES.en['settings.reports.openclawBuiltinReconnected']);
+  assert.match(els.reportsOpenClawBuiltinStatusText.textContent, /Connected/);
+  assert.match(els.reportsOpenClawEnvSummary.textContent, /Built-in ClawBot live/);
+
+  // QR confirmation in builtin-weixin mode shows built-in guide (never CLI install command)
+  const builtinEnv = {
+    ok: true,
+    cliInstalled: false,
+    pluginInstalled: false,
+    gatewayReachable: false,
+    accounts: [{ accountId: 'acc-qr', userId: 'wx-qr@im.wechat', hasToken: true }],
+    builtinRuntime: { supported: true, active: true, state: 'polling', hasBotToken: true, hasContextToken: false }
+  };
+  setOpenClawEnvResult(builtinEnv);
+  setQrPollHandler(async (sessionId) => ({
+    ok: true,
+    sessionId,
+    status: 'confirmed',
+    userId: 'wx-qr@im.wechat',
+    openclawEnv: builtinEnv,
+    openclaw: { enabled: true, mode: 'builtin-weixin', to: 'wx-qr@im.wechat' }
+  }));
+  await els.reportsOpenClawQrScanButton.trigger('click');
+  await flushNextTimer();
+  assert.equal(els.reportsOpenClawQrGuideText.textContent, MESSAGES.en['settings.reports.openclawGuideBuiltin']);
+  assert.equal(els.reportsOpenClawQrGuideText.textContent.includes('npm install -g openclaw'), false);
+
+  // New built-in error codes localize cleanly
+  for (const [code, key] of [
+    ['openclaw_missing_weixin_binding', 'settings.reports.errOpenClawMissingWeixinBinding'],
+    ['openclaw_missing_context_token', 'settings.reports.errOpenClawMissingContextToken'],
+    ['openclaw_weixin_token_expired', 'settings.reports.errOpenClawWeixinTokenExpired']
+  ]) {
+    assert.equal(context.formatReportsError(code), MESSAGES.en[key]);
+  }
 });

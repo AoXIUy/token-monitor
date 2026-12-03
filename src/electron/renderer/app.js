@@ -641,12 +641,28 @@ Object.assign(els, {
   reportsOpenClawQrGuideText: document.getElementById('reportsOpenClawQrGuideText'),
   reportsOpenClawEnabledInput: document.getElementById('reportsOpenClawEnabledInput'),
   reportsOpenClawModeInput: document.getElementById('reportsOpenClawModeInput'),
+  reportsOpenClawWebhookUrlField: document.getElementById('reportsOpenClawWebhookUrlField'),
   reportsOpenClawWebhookUrlInput: document.getElementById('reportsOpenClawWebhookUrlInput'),
+  reportsOpenClawHookTokenField: document.getElementById('reportsOpenClawHookTokenField'),
   reportsOpenClawHookTokenInput: document.getElementById('reportsOpenClawHookTokenInput'),
   reportsOpenClawClearTokenButton: document.getElementById('reportsOpenClawClearTokenButton'),
+  reportsOpenClawChannelField: document.getElementById('reportsOpenClawChannelField'),
   reportsOpenClawChannelInput: document.getElementById('reportsOpenClawChannelInput'),
   reportsOpenClawToInput: document.getElementById('reportsOpenClawToInput'),
+  reportsOpenClawAgentIdField: document.getElementById('reportsOpenClawAgentIdField'),
   reportsOpenClawAgentIdInput: document.getElementById('reportsOpenClawAgentIdInput'),
+  reportsOpenClawBuiltinSection: document.getElementById('reportsOpenClawBuiltinSection'),
+  reportsOpenClawBuiltinStatusText: document.getElementById('reportsOpenClawBuiltinStatusText'),
+  reportsOpenClawBuiltinRestartButton: document.getElementById('reportsOpenClawBuiltinRestartButton'),
+  reportsOpenClawBuiltinAutoConnectInput: document.getElementById('reportsOpenClawBuiltinAutoConnectInput'),
+  reportsOpenClawBuiltinReplyInput: document.getElementById('reportsOpenClawBuiltinReplyInput'),
+  reportsOpenClawBuiltinAiSourceInput: document.getElementById('reportsOpenClawBuiltinAiSourceInput'),
+  reportsOpenClawBuiltinAiCustomFields: document.getElementById('reportsOpenClawBuiltinAiCustomFields'),
+  reportsOpenClawBuiltinAiProtocolInput: document.getElementById('reportsOpenClawBuiltinAiProtocolInput'),
+  reportsOpenClawBuiltinAiBaseUrlInput: document.getElementById('reportsOpenClawBuiltinAiBaseUrlInput'),
+  reportsOpenClawBuiltinAiModelInput: document.getElementById('reportsOpenClawBuiltinAiModelInput'),
+  reportsOpenClawBuiltinAiApiKeyInput: document.getElementById('reportsOpenClawBuiltinAiApiKeyInput'),
+  reportsOpenClawBuiltinAiClearKeyButton: document.getElementById('reportsOpenClawBuiltinAiClearKeyButton'),
   reportsOpenClawPushOnRolloverInput: document.getElementById('reportsOpenClawPushOnRolloverInput'),
   reportsOpenClawEventSessionCompletedInput: document.getElementById('reportsOpenClawEventSessionCompletedInput'),
   reportsOpenClawEventApprovalAlertsInput: document.getElementById('reportsOpenClawEventApprovalAlertsInput'),
@@ -17742,6 +17758,10 @@ let reportsOpenClawQrBusy = false;
 let reportsOpenClawQrPollToken = 0;
 let reportsOpenClawQrPollTimer = null;
 let reportsOpenClawQrCopiedTimer = null;
+let reportsOpenClawRuntimeSnapshot = null;
+let reportsOpenClawRuntimeSyncKey = '';
+let reportsOpenClawRuntimeFetchSeq = 0;
+let reportsOpenClawRuntimeBusy = false;
 
 function clampIntUi(value, min, max, fallback) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return fallback;
@@ -17768,14 +17788,25 @@ function sanitizeOpenClawSnapshot(oc = {}) {
     botToken: _botToken,
     token: _token,
     secret: _secret,
+    builtinRuntime,
     ...safe
   } = oc;
+  if (builtinRuntime && typeof builtinRuntime === 'object') {
+    const {
+      apiKey: _apiKey,
+      clearApiKey: _clearApiKey,
+      ...safeBuiltin
+    } = builtinRuntime;
+    safe.builtinRuntime = safeBuiltin;
+  }
   return safe;
 }
 
 function mergeOpenClawUiState(previous = {}, incoming = {}) {
   const prev = sanitizeOpenClawSnapshot(previous);
   const next = sanitizeOpenClawSnapshot(incoming);
+  const prevBr = prev.builtinRuntime && typeof prev.builtinRuntime === 'object' ? prev.builtinRuntime : {};
+  const nextBr = next.builtinRuntime && typeof next.builtinRuntime === 'object' ? next.builtinRuntime : {};
   return {
     ...prev,
     ...next,
@@ -17783,7 +17814,12 @@ function mergeOpenClawUiState(previous = {}, incoming = {}) {
     sessionCompletion: { ...(prev.sessionCompletion || {}), ...(next.sessionCompletion || {}) },
     quotaAlerts: { ...(prev.quotaAlerts || {}), ...(next.quotaAlerts || {}) },
     queryPermissions: { ...(prev.queryPermissions || {}), ...(next.queryPermissions || {}) },
-    localBridge: { ...(prev.localBridge || {}), ...(next.localBridge || {}) }
+    localBridge: { ...(prev.localBridge || {}), ...(next.localBridge || {}) },
+    builtinRuntime: {
+      ...prevBr,
+      ...nextBr,
+      ai: { ...(prevBr.ai || {}), ...(nextBr.ai || {}) }
+    }
   };
 }
 
@@ -17869,6 +17905,113 @@ function renderOpenClawSessionSectionState() {
     els.reportsOpenClawSessionDetails.inert = !reportsOpenClawSessionExpanded;
     els.reportsOpenClawSessionDetails.classList?.toggle?.('hidden', !reportsOpenClawSessionExpanded);
   }
+}
+
+function syncOpenClawModeFields() {
+  const selectedMode = els.reportsOpenClawModeInput?.value || currentReportIntegrations()?.openclaw?.mode || 'openclaw-agent';
+  const isBuiltin = selectedMode === 'builtin-weixin';
+  for (const field of [
+    els.reportsOpenClawWebhookUrlField,
+    els.reportsOpenClawHookTokenField,
+    els.reportsOpenClawChannelField,
+    els.reportsOpenClawAgentIdField
+  ]) {
+    if (field) {
+      field.hidden = isBuiltin;
+      field.inert = isBuiltin;
+    }
+  }
+  if (els.reportsOpenClawProvisionButton) {
+    els.reportsOpenClawProvisionButton.hidden = isBuiltin;
+  }
+  if (els.reportsOpenClawBuiltinSection) {
+    els.reportsOpenClawBuiltinSection.hidden = !isBuiltin;
+    els.reportsOpenClawBuiltinSection.inert = !isBuiltin;
+  }
+  const aiSource = els.reportsOpenClawBuiltinAiSourceInput?.value || 'inherit';
+  const showCustomAi = isBuiltin && aiSource === 'custom';
+  if (els.reportsOpenClawBuiltinAiCustomFields) {
+    els.reportsOpenClawBuiltinAiCustomFields.hidden = !showCustomAi;
+    els.reportsOpenClawBuiltinAiCustomFields.inert = !showCustomAi;
+  }
+}
+
+function isBuiltinRuntimePaused(runtime) {
+  if (!runtime || typeof runtime !== 'object') return false;
+  if (runtime.state === 'token_expired') return true;
+  if (runtime.lastError === 'openclaw_weixin_token_expired' || runtime.lastError === 'weixin_token_expired') return true;
+  if (Number(runtime.pausedUntilMs || 0) > Date.now()) return true;
+  const pausedTs = typeof runtime.pausedUntil === 'string' && runtime.pausedUntil ? Date.parse(runtime.pausedUntil) : NaN;
+  return Number.isFinite(pausedTs) && pausedTs > Date.now();
+}
+
+function isBuiltinRuntimePolling(runtime) {
+  if (!runtime || typeof runtime !== 'object') return false;
+  return runtime.active === true || runtime.polling === true || runtime.state === 'polling' || runtime.state === 'starting';
+}
+
+function renderOpenClawBuiltinRuntimeStatus() {
+  if (!els.reportsOpenClawBuiltinStatusText) return;
+  const runtime = reportsOpenClawRuntimeSnapshot || reportsOpenClawEnvSnapshot?.builtinRuntime || null;
+  const paused = isBuiltinRuntimePaused(runtime);
+  const polling = isBuiltinRuntimePolling(runtime);
+  const hasBotToken = Boolean(runtime?.hasBotToken ?? runtime?.hasToken);
+  const hasContextToken = Boolean(runtime?.hasContextToken ?? runtime?.contextReady);
+  let connText;
+  if (paused) {
+    connText = t('settings.reports.errOpenClawWeixinTokenExpired');
+  } else if (polling) {
+    connText = hasContextToken
+      ? t('settings.reports.openclawBuiltinStatusLive')
+      : t('settings.reports.openclawBuiltinStatusNeedMsg');
+  } else if (hasBotToken) {
+    connText = t('settings.reports.openclawBuiltinStatusIdle');
+  } else {
+    connText = t('settings.reports.openclawBuiltinStatusUnbound');
+  }
+  const aiSource = els.reportsOpenClawBuiltinAiSourceInput?.value
+    || currentReportIntegrations()?.openclaw?.builtinRuntime?.aiSource
+    || 'inherit';
+  let aiText = t('settings.reports.openclawBuiltinAiCommandsOnlyNote');
+  if (aiSource === 'custom') {
+    const model = String(els.reportsOpenClawBuiltinAiModelInput?.value || runtime?.aiModel || '').trim();
+    if (model) aiText = t('settings.reports.openclawBuiltinAiReadyNote', { model });
+  } else if (aiSource === 'inherit') {
+    const inheritedAi = currentReportIntegrations()?.ai;
+    const model = String(runtime?.aiModel || inheritedAi?.model || '').trim();
+    if (model && (runtime?.aiConfigured || (inheritedAi?.enabled && inheritedAi?.baseUrl && inheritedAi?.apiKeyConfigured))) {
+      aiText = t('settings.reports.openclawBuiltinAiReadyNote', { model });
+    }
+  }
+  const errSuffix = runtime?.lastError
+    && runtime.lastError !== 'openclaw_weixin_token_expired'
+    && runtime.lastError !== 'weixin_token_expired'
+    ? formatReportsError(runtime.lastError, runtime.lastError)
+    : '';
+  els.reportsOpenClawBuiltinStatusText.textContent = [connText, aiText, errSuffix].filter(Boolean).join(' · ');
+}
+
+async function refreshOpenClawRuntimeStatus(force = false) {
+  const mode = state.settings?.hubMode || 'local';
+  const syncKey = `${mode}|${String(state.settings?.hubUrl || '').trim()}`;
+  if (mode === 'icloud') return;
+  if (typeof window.tokenMonitor?.getOpenClawRuntimeStatus !== 'function') {
+    renderOpenClawBuiltinRuntimeStatus();
+    return;
+  }
+  if (!force && reportsOpenClawRuntimeSyncKey === syncKey && reportsOpenClawRuntimeSnapshot) return;
+  reportsOpenClawRuntimeSyncKey = syncKey;
+  const fetchSeq = ++reportsOpenClawRuntimeFetchSeq;
+  try {
+    const res = await window.tokenMonitor.getOpenClawRuntimeStatus();
+    if (fetchSeq !== reportsOpenClawRuntimeFetchSeq) return;
+    if (res && res.ok !== false) {
+      reportsOpenClawRuntimeSnapshot = res.runtime && typeof res.runtime === 'object' ? res.runtime : res;
+      renderOpenClawBuiltinRuntimeStatus();
+      renderOpenClawEnvSummary();
+      updateReportsActionButtons();
+    }
+  } catch (_) {}
 }
 
 function renderOpenClawLocalBridgeStatus() {
@@ -18077,6 +18220,8 @@ function populateOpenClawIntegrationFields(oc = {}, options = {}) {
   const qa = src.quotaAlerts && typeof src.quotaAlerts === 'object' ? src.quotaAlerts : {};
   const qp = src.queryPermissions && typeof src.queryPermissions === 'object' ? src.queryPermissions : {};
   const lb = src.localBridge && typeof src.localBridge === 'object' ? src.localBridge : {};
+  const br = src.builtinRuntime && typeof src.builtinRuntime === 'object' ? src.builtinRuntime : {};
+  const brAi = br.ai && typeof br.ai === 'object' ? br.ai : {};
   const rollover = typeof events.rollover === 'boolean' ? events.rollover : src.pushOnRollover === true;
 
   if (els.reportsOpenClawEnabledInput) els.reportsOpenClawEnabledInput.checked = src.enabled === true;
@@ -18148,6 +18293,36 @@ function populateOpenClawIntegrationFields(oc = {}, options = {}) {
       : t('settings.reports.secretPlaceholder');
   }
   if (els.reportsOpenClawClearTokenButton) els.reportsOpenClawClearTokenButton.hidden = src.hookTokenConfigured !== true;
+
+  if (els.reportsOpenClawBuiltinAutoConnectInput) {
+    els.reportsOpenClawBuiltinAutoConnectInput.checked = br.autoConnect !== false;
+  }
+  if (els.reportsOpenClawBuiltinReplyInput) {
+    els.reportsOpenClawBuiltinReplyInput.checked = br.replyToCommands !== false;
+  }
+  if (els.reportsOpenClawBuiltinAiSourceInput && (options.force || !els.reportsOpenClawBuiltinAiSourceInput.matches?.(':focus'))) {
+    els.reportsOpenClawBuiltinAiSourceInput.value = br.aiSource || 'inherit';
+  }
+  if (els.reportsOpenClawBuiltinAiProtocolInput && (options.force || !els.reportsOpenClawBuiltinAiProtocolInput.matches?.(':focus'))) {
+    els.reportsOpenClawBuiltinAiProtocolInput.value = brAi.protocol || 'openai-compatible';
+  }
+  if (els.reportsOpenClawBuiltinAiBaseUrlInput && (options.force || !els.reportsOpenClawBuiltinAiBaseUrlInput.matches?.(':focus'))) {
+    els.reportsOpenClawBuiltinAiBaseUrlInput.value = brAi.baseUrl || '';
+  }
+  if (els.reportsOpenClawBuiltinAiModelInput && (options.force || !els.reportsOpenClawBuiltinAiModelInput.matches?.(':focus'))) {
+    els.reportsOpenClawBuiltinAiModelInput.value = brAi.model || '';
+  }
+  if (els.reportsOpenClawBuiltinAiApiKeyInput) {
+    els.reportsOpenClawBuiltinAiApiKeyInput.placeholder = br.aiApiKeyConfigured
+      ? t('settings.reports.secretConfiguredPlaceholder')
+      : t('settings.reports.secretPlaceholder');
+  }
+  if (els.reportsOpenClawBuiltinAiClearKeyButton) {
+    els.reportsOpenClawBuiltinAiClearKeyButton.hidden = br.aiApiKeyConfigured !== true;
+  }
+
+  syncOpenClawModeFields();
+  renderOpenClawBuiltinRuntimeStatus();
   renderOpenClawLocalBridgeStatus();
   syncOpenClawQuickPushButton();
 }
@@ -18232,6 +18407,17 @@ function renderOpenClawEnvSummary() {
   if (boundTarget) {
     parts.push(t('settings.reports.openclawEnvBound', { target: boundTarget }));
   }
+  const selectedMode = els.reportsOpenClawModeInput?.value
+    || currentReportIntegrations()?.openclaw?.mode
+    || 'openclaw-agent';
+  if (selectedMode === 'builtin-weixin') {
+    const runtime = reportsOpenClawRuntimeSnapshot || env.builtinRuntime;
+    parts.push(isBuiltinRuntimePolling(runtime)
+      ? t('settings.reports.openclawEnvBuiltinPolling')
+      : t('settings.reports.openclawEnvBuiltinReady'));
+    els.reportsOpenClawEnvSummary.textContent = parts.join(' · ');
+    return;
+  }
   const cliOk = env.cliInstalled === true || env.openclawInstalled === true || env.installed === true;
   const gatewayPort = env.gatewayPort || 18789;
   if (!cliOk) {
@@ -18259,12 +18445,16 @@ async function refreshOpenClawEnv(force = false) {
     if (fetchSeq !== reportsOpenClawEnvFetchSeq) return;
     if (res && res.ok !== false) {
       reportsOpenClawEnvSnapshot = res;
+      if (!reportsOpenClawRuntimeSnapshot && res.builtinRuntime) {
+        reportsOpenClawRuntimeSnapshot = res.builtinRuntime;
+      }
     }
   } catch (_) {
   } finally {
     if (fetchSeq === reportsOpenClawEnvFetchSeq) {
       reportsOpenClawEnvLoading = false;
       renderOpenClawEnvSummary();
+      renderOpenClawBuiltinRuntimeStatus();
     }
   }
 }
@@ -18313,7 +18503,14 @@ function renderQrCodeToBox(qrcodeImgContent) {
   els.reportsOpenClawQrBox.hidden = false;
 }
 
-function openClawGuideMessage(env) {
+function openClawGuideMessage(env, modeOverride = '') {
+  const effectiveMode = modeOverride
+    || els.reportsOpenClawModeInput?.value
+    || currentReportIntegrations()?.openclaw?.mode
+    || 'openclaw-agent';
+  if (effectiveMode === 'builtin-weixin') {
+    return t('settings.reports.openclawGuideBuiltin');
+  }
   const ready = env && (env.cliInstalled === true || env.openclawInstalled === true || env.installed === true)
     && env.pluginInstalled !== false;
   return ready ? t('settings.reports.openclawGuideReady') : t('settings.reports.openclawGuideInstall');
@@ -18390,6 +18587,11 @@ function formatReportsError(errorCode, fallbackMessage = '') {
     return t('settings.reports.errOpenClawMissingTarget');
   }
   if (errorCode === 'openclaw_missing_token') return t('settings.reports.errOpenClawMissingToken');
+  if (errorCode === 'openclaw_missing_weixin_binding') return t('settings.reports.errOpenClawMissingWeixinBinding');
+  if (errorCode === 'openclaw_missing_context_token') return t('settings.reports.errOpenClawMissingContextToken');
+  if (errorCode === 'openclaw_weixin_token_expired' || errorCode === 'weixin_token_expired') {
+    return t('settings.reports.errOpenClawWeixinTokenExpired');
+  }
   if (errorCode === 'session_detail_disabled') return t('settings.reports.errSessionDetailDisabled');
   if (errorCode === 'conversation_text_disabled') return t('settings.reports.errConversationTextDisabled');
   if (errorCode === 'bridge_unavailable') return t('settings.reports.errBridgeUnavailable');
@@ -18459,6 +18661,13 @@ function updateReportsActionButtons() {
   if (els.reportsOpenClawProvisionButton) {
     els.reportsOpenClawProvisionButton.disabled = reportsOpenClawQrBusy || reportsOpenClawBusy || !openClawCapable;
   }
+  if (els.reportsOpenClawBuiltinRestartButton) {
+    els.reportsOpenClawBuiltinRestartButton.disabled = reportsOpenClawBusy
+      || reportsOpenClawRuntimeBusy
+      || !openClawCapable
+      || typeof window === 'undefined'
+      || typeof window.tokenMonitor?.restartOpenClawRuntime !== 'function';
+  }
   if (els.reportsOpenClawQrRefreshButton) els.reportsOpenClawQrRefreshButton.disabled = reportsOpenClawQrBusy;
   if (els.reportsOpenClawQrVerifyButton) els.reportsOpenClawQrVerifyButton.disabled = reportsOpenClawQrBusy || !qrActive;
   if (els.reportsOpenClawQrCancelButton) els.reportsOpenClawQrCancelButton.disabled = false;
@@ -18484,6 +18693,9 @@ function renderReportsSettings() {
     reportsOpenClawPushHistorySyncKey = '';
     reportsOpenClawPushHistory = [];
     reportsOpenClawPushHistoryFetchSeq += 1;
+    reportsOpenClawRuntimeSyncKey = '';
+    reportsOpenClawRuntimeSnapshot = null;
+    reportsOpenClawRuntimeFetchSeq += 1;
     cancelOpenClawQrIfActive();
   }
 
@@ -18558,11 +18770,14 @@ function renderReportsSettings() {
     populateIntegrationsFields(currentReportIntegrations());
     void refreshReportIntegrations(false);
     void refreshOpenClawEnv(false);
+    void refreshOpenClawRuntimeStatus(false);
     void refreshOpenClawPushHistory(false);
     if (isLocal) {
       void refreshOpenClawLocalBridgeStatus(false);
     }
   }
+  syncOpenClawModeFields();
+  renderOpenClawBuiltinRuntimeStatus();
   renderOpenClawLocalBridgeStatus();
   renderOpenClawPushHistory();
   updateReportsActionButtons();
@@ -18599,10 +18814,12 @@ els.reportsEnableHostButton?.addEventListener('click', async () => {
     await saveSettings({ hubMode: 'host' });
     reportsIntegrationsSyncKey = '';
     reportsOpenClawEnvSyncKey = '';
+    reportsOpenClawRuntimeSyncKey = '';
     reportsOpenClawLocalBridgeSyncKey = '';
     reportsOpenClawPushHistorySyncKey = '';
     void refreshReportIntegrations(true);
     void refreshOpenClawEnv(true);
+    void refreshOpenClawRuntimeStatus(true);
     void refreshOpenClawPushHistory(true);
   } catch (error) {
     reportsStatusFeedback = {
@@ -18713,11 +18930,26 @@ for (const elKey of [
   'reportsOpenClawLocalBridgeEnabledInput',
   'reportsOpenClawLocalBridgePortInput',
   'reportsOpenClawIncludeAiInput',
-  'reportsOpenClawIncludeLimitsInput'
+  'reportsOpenClawIncludeLimitsInput',
+  'reportsOpenClawBuiltinAutoConnectInput',
+  'reportsOpenClawBuiltinReplyInput',
+  'reportsOpenClawBuiltinAiSourceInput',
+  'reportsOpenClawBuiltinAiProtocolInput',
+  'reportsOpenClawBuiltinAiBaseUrlInput',
+  'reportsOpenClawBuiltinAiModelInput',
+  'reportsOpenClawBuiltinAiApiKeyInput'
 ]) {
   const markOcDirty = () => {
     if (reportsOpenClawBusy) return;
     reportsOpenClawDirty = true;
+    if (elKey === 'reportsOpenClawModeInput' || elKey === 'reportsOpenClawBuiltinAiSourceInput') {
+      syncOpenClawModeFields();
+      renderOpenClawEnvSummary();
+      renderOpenClawBuiltinRuntimeStatus();
+    }
+    if (elKey === 'reportsOpenClawBuiltinAiModelInput') {
+      renderOpenClawBuiltinRuntimeStatus();
+    }
     if (elKey === 'reportsOpenClawAllowSessionDetailInput') {
       syncOpenClawPrivacyControls();
     }
@@ -18756,9 +18988,11 @@ function collectAiIntegrationPatch(options = {}) {
 
 function collectOpenClawIntegrationPatch(options = {}) {
   const tokenRaw = String(els.reportsOpenClawHookTokenInput?.value || '').trim();
+  const builtinAiKeyRaw = String(els.reportsOpenClawBuiltinAiApiKeyInput?.value || '').trim();
   const rollover = els.reportsOpenClawPushOnRolloverInput?.checked === true;
   const allowSessionDetail = els.reportsOpenClawAllowSessionDetailInput?.checked === true;
   const allowConversationText = allowSessionDetail && els.reportsOpenClawAllowConversationTextInput?.checked === true;
+  const currentBuiltin = currentReportIntegrations()?.openclaw?.builtinRuntime || {};
   return {
     openclaw: {
       enabled: els.reportsOpenClawEnabledInput?.checked === true,
@@ -18770,6 +19004,21 @@ function collectOpenClawIntegrationPatch(options = {}) {
       pushOnRollover: rollover,
       includeAiAnalysis: els.reportsOpenClawIncludeAiInput?.checked !== false,
       includeLimits: els.reportsOpenClawIncludeLimitsInput?.checked !== false,
+      builtinRuntime: {
+        autoConnect: els.reportsOpenClawBuiltinAutoConnectInput
+          ? els.reportsOpenClawBuiltinAutoConnectInput.checked === true
+          : (currentBuiltin.autoConnect !== false),
+        replyToCommands: els.reportsOpenClawBuiltinReplyInput
+          ? els.reportsOpenClawBuiltinReplyInput.checked === true
+          : (currentBuiltin.replyToCommands !== false),
+        aiSource: els.reportsOpenClawBuiltinAiSourceInput?.value || currentBuiltin.aiSource || 'inherit',
+        ai: {
+          protocol: els.reportsOpenClawBuiltinAiProtocolInput?.value || currentBuiltin.ai?.protocol || 'openai-compatible',
+          baseUrl: String(els.reportsOpenClawBuiltinAiBaseUrlInput?.value || '').trim(),
+          model: String(els.reportsOpenClawBuiltinAiModelInput?.value || '').trim()
+        },
+        ...(options.clearBuiltinAiApiKey ? { clearApiKey: true } : builtinAiKeyRaw ? { apiKey: builtinAiKeyRaw } : {})
+      },
       events: {
         rollover,
         sessionCompleted: els.reportsOpenClawEventSessionCompletedInput?.checked === true,
@@ -18830,13 +19079,30 @@ async function saveAiIntegrationsFromForm(options = {}) {
 
 async function saveOpenClawIntegrationsFromForm(options = {}) {
   const patch = collectOpenClawIntegrationPatch(options);
+  if (
+    !options.clearHookToken
+    && !options.clearBuiltinAiApiKey
+    && patch.openclaw.mode === 'builtin-weixin'
+    && patch.openclaw.builtinRuntime?.aiSource === 'custom'
+  ) {
+    const validation = validateAiConfigForSave({
+      ...(patch.openclaw.builtinRuntime.ai || {}),
+      enabled: patch.openclaw.enabled === true
+    });
+    if (!validation.ok) {
+      return { ok: false, res: { error: validation.error }, validated: false };
+    }
+  }
   reportsIntegrationsFetchSeq += 1;
   const res = await window.tokenMonitor?.saveReportIntegrations?.(patch);
   if (res?.ok) {
     reportsOpenClawDirty = false;
     syncReportIntegrationsState({ ai: res.ai, openclaw: res.openclaw, lastPush: res.lastPush || null });
     if (els.reportsOpenClawHookTokenInput) els.reportsOpenClawHookTokenInput.value = '';
+    if (els.reportsOpenClawBuiltinAiApiKeyInput) els.reportsOpenClawBuiltinAiApiKeyInput.value = '';
     populateOpenClawIntegrationFields(reportsIntegrationsSnapshot.openclaw, { force: true });
+    void refreshOpenClawRuntimeStatus(true);
+    void refreshOpenClawEnv(true);
     if ((state.settings?.hubMode || 'local') === 'local') {
       void refreshOpenClawLocalBridgeStatus(true);
     }
@@ -18990,6 +19256,54 @@ els.reportsOpenClawClearTokenButton?.addEventListener('click', async () => {
     reportsOpenClawStatusFeedback = formatReportsError(error?.code || error?.message, error?.message);
   } finally {
     reportsOpenClawBusy = false;
+    updateReportsActionButtons();
+    renderReportsSettingsStatusOnly();
+  }
+});
+
+els.reportsOpenClawBuiltinAiClearKeyButton?.addEventListener('click', async () => {
+  if (reportsOpenClawBusy) return;
+  reportsOpenClawBusy = true;
+  reportsOpenClawStatusFeedback = null;
+  updateReportsActionButtons();
+  renderReportsSettingsStatusOnly();
+  try {
+    const saved = await saveOpenClawIntegrationsFromForm({ clearBuiltinAiApiKey: true });
+    if (saved.ok) {
+      reportsOpenClawStatusFeedback = t('settings.reports.openclawSaved');
+    } else {
+      reportsOpenClawStatusFeedback = formatReportsError(saved.res?.error, saved.res?.message);
+    }
+  } catch (error) {
+    reportsOpenClawStatusFeedback = formatReportsError(error?.code || error?.message, error?.message);
+  } finally {
+    reportsOpenClawBusy = false;
+    updateReportsActionButtons();
+    renderReportsSettingsStatusOnly();
+  }
+});
+
+els.reportsOpenClawBuiltinRestartButton?.addEventListener('click', async () => {
+  if (reportsOpenClawBusy || reportsOpenClawRuntimeBusy || typeof window.tokenMonitor?.restartOpenClawRuntime !== 'function') return;
+  reportsOpenClawRuntimeBusy = true;
+  reportsOpenClawStatusFeedback = null;
+  updateReportsActionButtons();
+  renderReportsSettingsStatusOnly();
+  try {
+    const res = await window.tokenMonitor.restartOpenClawRuntime();
+    if (res && res.ok !== false) {
+      reportsOpenClawRuntimeSnapshot = res.runtime && typeof res.runtime === 'object' ? res.runtime : res;
+      reportsOpenClawStatusFeedback = t('settings.reports.openclawBuiltinReconnected');
+      renderOpenClawBuiltinRuntimeStatus();
+      renderOpenClawEnvSummary();
+      void refreshOpenClawEnv(true);
+    } else {
+      reportsOpenClawStatusFeedback = formatReportsError(res?.error, res?.message);
+    }
+  } catch (error) {
+    reportsOpenClawStatusFeedback = formatReportsError(error?.code || error?.message, error?.message);
+  } finally {
+    reportsOpenClawRuntimeBusy = false;
     updateReportsActionButtons();
     renderReportsSettingsStatusOnly();
   }
@@ -19367,8 +19681,12 @@ function applyOpenClawQrResult(res) {
   if (status === 'confirmed' || status === 'binded_redirect') {
     if (res.openclawEnv) {
       reportsOpenClawEnvSnapshot = res.openclawEnv;
+      if (res.openclawEnv.builtinRuntime) {
+        reportsOpenClawRuntimeSnapshot = res.openclawEnv.builtinRuntime;
+      }
     } else {
       void refreshOpenClawEnv(true);
+      void refreshOpenClawRuntimeStatus(true);
     }
     const target = res.userId || res.accountId || res.openclaw?.to || 'WeChat';
     const nextOpenClaw = res.openclaw || {
@@ -19391,9 +19709,10 @@ function applyOpenClawQrResult(res) {
       ? t('settings.reports.openclawQrAlreadyBound', { target })
       : t('settings.reports.openclawQrConfirmed', { target });
     reportsOpenClawQrSession.statusText = confirmedMsg;
-    reportsOpenClawQrSession.guideText = openClawGuideMessage(res.openclawEnv || reportsOpenClawEnvSnapshot);
+    reportsOpenClawQrSession.guideText = openClawGuideMessage(res.openclawEnv || reportsOpenClawEnvSnapshot, nextOpenClaw.mode);
     reportsOpenClawStatusFeedback = confirmedMsg;
     renderOpenClawEnvSummary();
+    renderOpenClawBuiltinRuntimeStatus();
     renderOpenClawQrState();
     renderReportsSettingsStatusOnly();
     updateReportsActionButtons();
