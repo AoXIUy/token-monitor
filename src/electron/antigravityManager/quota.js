@@ -1,7 +1,6 @@
 // @ts-check
 'use strict';
 
-const crypto = require('node:crypto');
 const { ensureFreshToken } = require('./oauth');
 const { normalizeSubscriptionTier } = require('../../shared/antigravityManagerProtocol');
 
@@ -24,16 +23,6 @@ const QUOTA_API_ENDPOINTS = Object.freeze([
 const QUOTA_SUMMARY_ENDPOINTS = Object.freeze([
   'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
   'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary'
-]);
-
-const V1_INTERNAL_STREAM_ENDPOINTS = Object.freeze([
-  'https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse',
-  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:streamGenerateContent?alt=sse'
-]);
-
-const V1_INTERNAL_GENERATE_ENDPOINTS = Object.freeze([
-  'https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent',
-  'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:generateContent'
 ]);
 
 const BAN_REASON_CODES = Object.freeze([
@@ -925,21 +914,28 @@ function isAccountEligibleForWarmup(account) {
 }
 
 /**
- * Prefer lightweight Flash non-thinking models first when triggering a quota reset window.
+ * Prefer lightweight Flash / low-effort models first when triggering a quota reset window via AGY CLI.
  * @param {string} nameLower
  * @returns {number}
  */
 function warmupCandidateRank(nameLower) {
-  if (nameLower.includes('flash') && !nameLower.includes('thinking') && !nameLower.includes('image')) {
-    return 0;
-  }
-  if (!nameLower.includes('thinking') && !nameLower.includes('image') && !nameLower.includes('imagen')) {
-    return 1;
-  }
-  if (nameLower.includes('thinking')) {
-    return 2;
-  }
-  return 3;
+  const m = String(nameLower || '').trim().toLowerCase();
+  if (m.includes('image') || m.includes('imagen')) return 9;
+  if (m.includes('orchestrator')) return 8;
+  if (m.includes('thinking')) return 7;
+
+  const isXHigh = m.endsWith('-xhigh') || m.includes('-xhigh-');
+  const isHigh = !isXHigh && (m.endsWith('-high') || m.includes('-high-'));
+  const isLowOrMinimal = m.endsWith('-low') || m.endsWith('-minimal') || m.includes('-low-') || m.includes('-minimal-');
+  const isHydrogenOrSonnet = m.includes('hydrogen') || m.includes('sonnet');
+
+  if (m.includes('flash')) return 0;
+  if (isHydrogenOrSonnet && isLowOrMinimal) return 1;
+  if (isLowOrMinimal) return 2;
+  if (isHydrogenOrSonnet && !isHigh && !isXHigh) return 3;
+  if (!isHigh && !isXHigh) return 4;
+  if (isHigh) return 5;
+  return 6;
 }
 
 /**
@@ -980,11 +976,12 @@ function groupNeedsWarmup(group, nowMs = Date.now()) {
 }
 
 /**
- * Deduplicate and pick 1 representative model per quota group/series for manual quota cycle activation.
+ * Deduplicate and pick 1 representative model (plus ordered fallback models) per quota group/series
+ * for manual quota cycle activation via the official AGY CLI.
  *
  * @param {Record<string, any> | null | undefined} freshQuota
  * @param {{ forbiddenModels?: string[], nowMs?: number, force?: boolean }} [options]
- * @returns {Array<{ seriesKey: string, model: string, percentage: number }>}
+ * @returns {Array<{ seriesKey: string, model: string, percentage: number, fallbackModels: string[] }>}
  */
 function selectModelsForManualWarmup(freshQuota, options = {}) {
   const models = Array.isArray(freshQuota?.models) ? freshQuota.models : [];
@@ -1010,8 +1007,8 @@ function selectModelsForManualWarmup(freshQuota, options = {}) {
     ? freshQuota.quota_groups
     : (Array.isArray(freshQuota?.groups) && freshQuota.groups.length > 0 ? freshQuota.groups : null);
 
-  /** @type {Array<{ seriesKey: string, model: string, percentage: number, rank: number }>} */
-  const selected = [];
+  /** @type {Map<string, Array<{ seriesKey: string, model: string, percentage: number, rank: number }>>} */
+  const grouped = new Map();
 
   for (const m of models) {
     const name = String(m?.name || '').trim();
@@ -1038,7 +1035,7 @@ function selectModelsForManualWarmup(freshQuota, options = {}) {
     };
 
     /** @type {string | null} */
-    let seriesKey = null;
+    let seriesKey;
     if (groups) {
       const match = matchQuotaGroupForModel(groups, lower, isUltra, knownCodenames, { officialSupported: true });
       if (match.kind === 'skipUnauthorized') continue;
@@ -1088,188 +1085,37 @@ function selectModelsForManualWarmup(freshQuota, options = {}) {
     }
 
     const rank = warmupCandidateRank(lower);
-    const existing = selected.find((entry) => entry.seriesKey === seriesKey);
-    if (existing) {
-      if (existing.rank > rank) {
-        existing.model = name;
-        existing.percentage = Math.max(0, Math.min(100, Math.round(pct)));
-        existing.rank = rank;
+    const entry = {
+      seriesKey,
+      model: name,
+      percentage: Math.max(0, Math.min(100, Math.round(pct))),
+      rank
+    };
+    const existingList = grouped.get(seriesKey);
+    if (existingList) {
+      if (!existingList.some((item) => item.model.toLowerCase() === lower)) {
+        existingList.push(entry);
       }
     } else {
-      selected.push({
-        seriesKey,
-        model: name,
-        percentage: Math.max(0, Math.min(100, Math.round(pct))),
-        rank
-      });
+      grouped.set(seriesKey, [entry]);
     }
   }
 
-  return selected.map(({ seriesKey, model, percentage }) => ({ seriesKey, model, percentage }));
-}
-
-/**
- * Build an official v1internal envelope aligned with Antigravity-Manager v5.0.5 (`align_official_envelope`)
- * for minimal-token manual quota cycle activation.
- *
- * @param {{ modelName: string, projectId?: string | null, nowMs?: number }} params
- */
-function buildWarmupEnvelope({ modelName, projectId = '', nowMs = Date.now() }) {
-  const model = String(modelName || '').trim();
-  const modelLower = model.toLowerCase();
-  const rawProject = String(projectId || '').trim();
-  const resolvedProject = rawProject && rawProject !== 'test-project' && rawProject !== 'project-id'
-    ? rawProject
-    : 'aicode-consumers';
-  const isCustomGcp = resolvedProject !== 'aicode-consumers';
-  const isClaude = modelLower.includes('claude');
-  const isImage = modelLower.includes('image') || modelLower.startsWith('imagen-');
-
-  const trajectoryId = crypto.randomUUID();
-  const conversationId = crypto.randomUUID();
-  const ts = Math.trunc(Number.isFinite(nowMs) ? nowMs : Date.now());
-  const requestId = `agent/${conversationId}/${ts}/${trajectoryId}/1`;
-
-  /** @type {Record<string, any>} */
-  const innerRequest = {
-    contents: [{ role: 'user', parts: [{ text: isClaude ? 'ping' : 'hi' }] }],
-    generationConfig: isImage
-      ? { maxOutputTokens: 8, temperature: 0, responseModalities: ['TEXT'] }
-      : { maxOutputTokens: 1, temperature: 0 },
-    labels: {
-      last_step_index: '0',
-      request_id: `${trajectoryId}-0`,
-      trajectory_id: trajectoryId,
-      used_claude: isClaude ? 'true' : 'false',
-      used_claude_conservative: isClaude ? 'true' : 'false'
-    }
-  };
-
-  /** @type {Record<string, any>} */
-  const envelope = {
-    project: resolvedProject,
-    requestId,
-    request: innerRequest,
-    model,
-    userAgent: 'antigravity'
-  };
-  if (isCustomGcp) {
-    envelope.enabledCreditTypes = ['GOOGLE_ONE_AI'];
-  }
-  return { envelope, isCustomGcp, isClaude, project: resolvedProject };
-}
-
-/**
- * Send a minimal upstream generateContent / streamGenerateContent probe directly to activate
- * the model pool's 5h/weekly quota reset timer without using any local proxy gateway.
- *
- * @param {{
- *   accessToken: string,
- *   projectId?: string | null,
- *   modelName: string,
- *   deps?: {
- *     fetch?: typeof fetch,
- *     healthTracker?: EndpointHealthTracker,
- *     signal?: AbortSignal,
- *     nowMs?: () => number,
- *     userAgent?: string
- *   }
- * }} params
- * @returns {Promise<{ ok: boolean, status?: number, isRetired?: boolean, classification?: any, error?: string }>}
- */
-async function warmupModelDirectly({ accessToken, projectId = '', modelName, deps = {} }) {
-  const fetchFn = deps.fetch || fetch;
-  const tracker = deps.healthTracker || new EndpointHealthTracker();
-  const ua = deps.userAgent || defaultEgressUserAgent();
-  const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
-  const { envelope, isCustomGcp, isClaude, project } = buildWarmupEnvelope({ modelName, projectId, nowMs });
-
-  /** @type {Record<string, string>} */
-  const headers = {
-    authorization: `Bearer ${String(accessToken || '').trim()}`,
-    'content-type': 'application/json',
-    'user-agent': ua
-  };
-  if (isCustomGcp) {
-    headers['x-goog-user-project'] = project;
-  }
-  if (isClaude) {
-    headers['anthropic-beta'] = 'claude-code-20250219';
+  /** @type {Array<{ seriesKey: string, model: string, percentage: number, fallbackModels: string[] }>} */
+  const selected = [];
+  for (const entries of grouped.values()) {
+    entries.sort((a, b) => (a.rank - b.rank) || a.model.localeCompare(b.model));
+    const [best, ...rest] = entries;
+    if (!best) continue;
+    selected.push({
+      seriesKey: best.seriesKey,
+      model: best.model,
+      percentage: best.percentage,
+      fallbackModels: rest.map((entry) => entry.model)
+    });
   }
 
-  const bodyJson = JSON.stringify(envelope);
-  const modelLower = String(modelName || '').toLowerCase();
-  const preferNonStream = modelLower.includes('flash-lite') || modelLower.includes('2.5-pro');
-  const endpointGroups = preferNonStream
-    ? [V1_INTERNAL_GENERATE_ENDPOINTS]
-    : [V1_INTERNAL_STREAM_ENDPOINTS, V1_INTERNAL_GENERATE_ENDPOINTS];
-
-  let lastError = 'Warmup request failed';
-  let lastStatus;
-
-  for (const group of endpointGroups) {
-    const endpoints = tracker.getOrderedEndpoints(group);
-    let hitTerminal = false;
-    for (const url of endpoints) {
-      try {
-        const response = await fetchFn(url, {
-          method: 'POST',
-          headers,
-          body: bodyJson,
-          signal: deps.signal
-        });
-        lastStatus = response.status;
-        const text = await response.text().catch(() => '');
-        if (response.ok) {
-          tracker.markSuccess(url);
-          const lowerText = text.toLowerCase();
-          const isRetired = lowerText.includes('no longer available')
-            || lowerText.includes('is not available')
-            || lowerText.includes('is retired')
-            || lowerText.includes('please switch to');
-          if (isRetired) {
-            return {
-              ok: false,
-              status: response.status,
-              isRetired: true,
-              error: text.trim().slice(0, 256) || `Model ${modelName} is retired`
-            };
-          }
-          return { ok: true, status: response.status };
-        }
-        if (response.status === 403) {
-          const classification = classify403Response(403, text);
-          return {
-            ok: false,
-            status: 403,
-            classification,
-            error: classification.message || text.slice(0, 256) || 'HTTP 403'
-          };
-        }
-        if (response.status === 401) {
-          return {
-            ok: false,
-            status: 401,
-            error: text.slice(0, 256) || 'HTTP 401 Unauthorized'
-          };
-        }
-        lastError = `HTTP ${response.status}: ${text.slice(0, 256) || 'Upstream error'}`;
-        if (shouldTryNextEndpointForUrl(response.status, url)) {
-          tracker.markFailure(url);
-          continue;
-        }
-        hitTerminal = true;
-        break;
-      } catch (error) {
-        if (isAbortError(error, deps.signal)) throw error;
-        tracker.markFailure(url);
-        lastError = error instanceof Error ? error.message : String(error);
-      }
-    }
-    if (hitTerminal) break;
-  }
-
-  return { ok: false, status: lastStatus, error: lastError };
+  return selected;
 }
 
 module.exports = {
@@ -1280,9 +1126,6 @@ module.exports = {
   OFFICIAL_HUB_VERSION,
   QUOTA_API_ENDPOINTS,
   QUOTA_SUMMARY_ENDPOINTS,
-  V1_INTERNAL_GENERATE_ENDPOINTS,
-  V1_INTERNAL_STREAM_ENDPOINTS,
-  buildWarmupEnvelope,
   classify403Response,
   defaultEgressUserAgent,
   extractGemini4Codename,
@@ -1299,6 +1142,5 @@ module.exports = {
   resolveEffectiveModelQuota,
   runSlidingWindowBatch,
   selectModelsForManualWarmup,
-  warmupCandidateRank,
-  warmupModelDirectly
+  warmupCandidateRank
 };

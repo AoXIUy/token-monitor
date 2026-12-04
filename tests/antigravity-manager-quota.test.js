@@ -435,7 +435,19 @@ test('fetchAccountQuota maps g1-plus-tier to PLUS, omits unauthorized Claude/3P,
   assert.equal(blockedRes.quota.isForbidden, true);
 });
 
-test('selectModelsForManualWarmup and warmupModelDirectly target direct v1internal endpoints safely', async () => {
+test('quota removes direct v1internal warmup exports and ranks AGY CLI candidates with fallbackModels', () => {
+  assert.equal('warmupModelDirectly' in quota, false);
+  assert.equal('buildWarmupEnvelope' in quota, false);
+  assert.equal('V1_INTERNAL_STREAM_ENDPOINTS' in quota, false);
+  assert.equal('V1_INTERNAL_GENERATE_ENDPOINTS' in quota, false);
+
+  // Verify exact rank ordering for lightweight AGY CLI quota activation
+  assert.ok(quota.warmupCandidateRank('gemini-3.8-flash') < quota.warmupCandidateRank('gemini-4-hydrogen-low'));
+  assert.ok(quota.warmupCandidateRank('gemini-4-hydrogen-low') < quota.warmupCandidateRank('gemini-4-neon-low'));
+  assert.ok(quota.warmupCandidateRank('gemini-4-neon-low') < quota.warmupCandidateRank('gemini-4-carbon-high'));
+  assert.ok(quota.warmupCandidateRank('gemini-4-carbon-high') < quota.warmupCandidateRank('gemini-pro-orchestrator-neon'));
+  assert.ok(quota.warmupCandidateRank('claude-sonnet-5-5-low') < quota.warmupCandidateRank('claude-opus-5-5-high'));
+
   const nowMs = Date.parse('2026-12-03T10:00:00Z');
   const candidates = quota.selectModelsForManualWarmup({
     subscriptionTier: 'PRO',
@@ -450,63 +462,36 @@ test('selectModelsForManualWarmup and warmupModelDirectly target direct v1intern
       {
         displayName: 'Claude and GPT models',
         buckets: [
-          { bucketId: 'c-5h', window: '5h', remainingFraction: 0.5, resetTime: '2026-12-03T14:00:00Z' },
-          { bucketId: 'c-wk', window: 'weekly', remainingFraction: 0.5, resetTime: '2026-12-09T10:00:00Z' }
+          { bucketId: 'c-5h', window: '5h', remainingFraction: 1, resetTime: '' },
+          { bucketId: 'c-wk', window: 'weekly', remainingFraction: 0.9, resetTime: '2026-12-09T10:00:00Z' }
         ]
       }
     ],
     models: [
       { name: 'gemini-3-flash', percentage: 99 },
+      { name: 'gemini-pro-orchestrator-neon', percentage: 82 },
+      { name: 'gemini-4-carbon-high', percentage: 82 },
+      { name: 'gemini-4-neon-low', percentage: 82 },
+      { name: 'gemini-4-hydrogen-low', percentage: 82 },
       { name: 'gemini-3.8-flash', percentage: 82 },
-      { name: 'gemini-4-neon-thinking', percentage: 82 },
-      { name: 'claude-sonnet-4-6', percentage: 50 },
+      { name: 'claude-opus-5-5-high', percentage: 90 },
+      { name: 'claude-sonnet-5-5-low', percentage: 90 },
       { name: 'gpt-oss-120b', percentage: 100 }
     ]
   }, { nowMs });
-  assert.deepEqual(candidates.map((c) => c.model), ['gemini-3.8-flash']);
 
-  const consumerEnv = quota.buildWarmupEnvelope({ modelName: 'gemini-3.8-flash', projectId: '', nowMs });
-  assert.equal(consumerEnv.project, 'aicode-consumers');
-  assert.equal(consumerEnv.isCustomGcp, false);
-  assert.equal('enabledCreditTypes' in consumerEnv.envelope, false);
-  assert.equal('requestType' in consumerEnv.envelope, false);
+  const geminiPick = candidates.find((c) => c.seriesKey === 'group:gemini models');
+  assert.ok(geminiPick);
+  assert.equal(geminiPick.model, 'gemini-3.8-flash');
+  assert.deepEqual(geminiPick.fallbackModels, [
+    'gemini-4-hydrogen-low',
+    'gemini-4-neon-low',
+    'gemini-4-carbon-high',
+    'gemini-pro-orchestrator-neon'
+  ]);
 
-  const customEnv = quota.buildWarmupEnvelope({ modelName: 'claude-opus-4-6', projectId: 'my-gcp-proj', nowMs });
-  assert.equal(customEnv.isCustomGcp, true);
-  assert.deepEqual(customEnv.envelope.enabledCreditTypes, ['GOOGLE_ONE_AI']);
-
-  /** @type {Array<{ url: string, headers: Record<string, string>, body: any }>} */
-  const calls = [];
-  const consumerWarm = await quota.warmupModelDirectly({
-    accessToken: 'ya29.test',
-    projectId: '',
-    modelName: 'gemini-3.8-flash',
-    deps: {
-      fetch: async (url, init) => {
-        calls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
-        return new Response('data: {}\n\n', { status: 200 });
-      }
-    }
-  });
-  assert.equal(consumerWarm.ok, true);
-  assert.equal(calls.length, 1);
-  assert.equal('x-goog-user-project' in calls[0].headers, false);
-  assert.equal(calls[0].body.project, 'aicode-consumers');
-
-  calls.length = 0;
-  const gcpWarm = await quota.warmupModelDirectly({
-    accessToken: 'ya29.test',
-    projectId: 'my-gcp-proj',
-    modelName: 'gemini-2.5-pro',
-    deps: {
-      fetch: async (url, init) => {
-        calls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
-        return new Response('This model is no longer available.', { status: 200 });
-      }
-    }
-  });
-  assert.equal(gcpWarm.ok, false);
-  assert.equal(gcpWarm.isRetired, true);
-  assert.equal(calls[0].headers['x-goog-user-project'], 'my-gcp-proj');
-  assert.match(calls[0].url, /generateContent$/);
+  const claudePick = candidates.find((c) => c.seriesKey === 'group:3p');
+  assert.ok(claudePick);
+  assert.equal(claudePick.model, 'claude-sonnet-5-5-low');
+  assert.deepEqual(claudePick.fallbackModels, ['claude-opus-5-5-high']);
 });

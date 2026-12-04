@@ -82,6 +82,7 @@ const els = {
   concurrencyInput: document.getElementById('agmConcurrencyInput'),
   slideDelayInput: document.getElementById('agmSlideDelayInput'),
   syncToHubInput: document.getElementById('agmSyncToHubInput'),
+  cliPathInput: document.getElementById('agmCliPathInput'),
   warmupSplit: document.getElementById('agmWarmupSplit'),
   warmupNowBtn: document.getElementById('agmWarmupNowBtn'),
   warmupNowLabel: document.getElementById('agmWarmupNowLabel'),
@@ -846,10 +847,13 @@ function renderSummaryAndControls() {
   if (document.activeElement !== els.concurrencyInput) els.concurrencyInput.value = String(cfg.refreshConcurrency || 5);
   if (document.activeElement !== els.slideDelayInput) els.slideDelayInput.value = String(cfg.refreshSlideDelaySecs ?? 0.2);
   els.syncToHubInput.checked = cfg.syncToHub !== false;
+  if (els.cliPathInput && document.activeElement !== els.cliPathInput) {
+    els.cliPathInput.value = String(cfg.customExecutablePaths?.cli || '');
+  }
   els.restoreDeviceBtn.classList.toggle('hidden', !mgr.hasOriginalDeviceBackup);
 
   const refreshing = mgr.isRefreshing === true || state.refreshClickBusy;
-  const warming = mgr.isWarming === true || state.warmupClickBusy;
+  const warming = isAnyWarmupInFlight();
   const selectedCount = state.selectedIds.size;
   els.refreshNowBtn.disabled = refreshing || accounts.length === 0;
   els.refreshNowLabel.textContent = refreshing
@@ -858,7 +862,7 @@ function renderSummaryAndControls() {
   els.cancelRefreshBtn.classList.toggle('hidden', mgr.isRefreshing !== true);
 
   if (els.warmupNowBtn) {
-    els.warmupNowBtn.disabled = warming || !hasSwitchable;
+    els.warmupNowBtn.disabled = warming || isAnySwitchInFlight() || !hasSwitchable;
   }
   if (els.warmupNowLabel) {
     els.warmupNowLabel.textContent = warming
@@ -879,7 +883,7 @@ function renderSummaryAndControls() {
       : t('agManager.hideClaudeQuota');
   }
   const switchingBest = state.switchBestBusy || mgr.isAutoSwitching === true || (mgr.isSwitching === true && !state.switchingId);
-  els.switchBestBtn.disabled = Boolean(state.switchBestBusy || state.switchingId || mgr.isSwitching || mgr.isAutoSwitching || !hasSwitchable);
+  els.switchBestBtn.disabled = Boolean(state.switchBestBusy || state.switchingId || mgr.isSwitching || mgr.isAutoSwitching || warming || !hasSwitchable);
   els.switchBestBtn.textContent = switchingBest ? t('agManager.switching') : t('agManager.switchBest');
   els.exportBtn.disabled = accounts.length === 0;
   els.exportBtn.textContent = selectedCount > 0
@@ -1256,6 +1260,10 @@ function isAnySwitchInFlight() {
   return Boolean(state.switchBestBusy || state.switchingId || state.manager?.isSwitching || state.manager?.isAutoSwitching);
 }
 
+function isAnyWarmupInFlight() {
+  return Boolean(state.warmupClickBusy || (state.warmingIds?.size || 0) > 0 || state.manager?.isWarming === true);
+}
+
 function canReorderAccounts() {
   return (state.sort || 'default') === 'default' && (state.manager?.accounts?.length || 0) > 1;
 }
@@ -1391,6 +1399,7 @@ function buildCardSignature(acc, activeSlots) {
     state.confirmDeleteId === acc.id ? 1 : 0,
     switchingId === acc.id ? 1 : 0,
     isAnySwitchInFlight() ? 1 : 0,
+    isAnyWarmupInFlight() ? 1 : 0,
     canReorderAccounts() ? 1 : 0,
     state.refreshingIds.has(acc.id) ? 1 : 0,
     isWarmingCard ? 1 : 0,
@@ -1746,9 +1755,9 @@ function renderAccountCard(acc, activeAccounts) {
   const switchLabel = document.createElement('span');
   switchLabel.textContent = isSwitchingThis ? t('agManager.switching') : t('agManager.switchAccount');
   switchBtn.append(isSwitchingThis ? iconRefresh('agm-spin') : iconSwitch(), switchLabel);
-  switchBtn.disabled = !acc.hasToken || isAnySwitchInFlight();
+  switchBtn.disabled = !acc.hasToken || isAnySwitchInFlight() || isAnyWarmupInFlight();
   switchBtn.addEventListener('click', async () => {
-    if (isAnySwitchInFlight()) return;
+    if (isAnySwitchInFlight() || isAnyWarmupInFlight()) return;
     state.switchingId = acc.id;
     renderAll();
     const revBefore = state.stateRevision;
@@ -1824,11 +1833,11 @@ function renderAccountCard(acc, activeAccounts) {
   const warmupLabel = document.createElement('span');
   warmupLabel.textContent = isWarmingThis ? t('agManager.warming') : t('agManager.warmupOne');
   warmupBtn.append(isWarmingThis ? iconRefresh('agm-spin') : iconBolt(), warmupLabel);
-  warmupBtn.disabled = !acc.hasToken || acc.disabled || acc.banned || acc.validationBlocked || acc.quota?.isForbidden || isWarmingThis;
+  warmupBtn.disabled = !acc.hasToken || acc.disabled || acc.banned || acc.validationBlocked || acc.quota?.isForbidden || isWarmingThis || isAnyWarmupInFlight() || isAnySwitchInFlight();
   warmupBtn.addEventListener('click', async () => {
-    if (state.warmingIds.has(acc.id)) return;
+    if (isAnyWarmupInFlight() || isAnySwitchInFlight()) return;
     state.warmingIds.add(acc.id);
-    renderAccounts();
+    renderAll();
     const revBefore = state.stateRevision;
     try {
       const res = await agmApi().warmupAccount(acc.id);
@@ -1836,6 +1845,8 @@ function renderAccountCard(acc, activeAccounts) {
         showToast(t('agManager.toast.warmupAlreadyActive', { email: acc.email || acc.id }));
       } else if (res?.ok) {
         showToast(t('agManager.toast.warmupOneOk', { email: acc.email || acc.id, count: res.succeeded || 0 }));
+      } else if (res?.reason === 'agy_cli_not_found') {
+        showToast(t('agManager.toast.warmupCliNotFound'), true);
       } else {
         showToast(res?.error || t('agManager.toast.warmupFailed'), true);
       }
@@ -2437,7 +2448,7 @@ function wireEvents() {
   });
 
   els.switchBestBtn.addEventListener('click', async () => {
-    if (isAnySwitchInFlight()) return;
+    if (isAnySwitchInFlight() || isAnyWarmupInFlight()) return;
     state.switchBestBusy = true;
     renderAll();
     const revBefore = state.stateRevision;
@@ -2487,8 +2498,9 @@ function wireEvents() {
   });
 
   els.warmupNowBtn?.addEventListener('click', async () => {
+    if (isAnyWarmupInFlight() || isAnySwitchInFlight()) return;
     state.warmupClickBusy = true;
-    renderSummaryAndControls();
+    renderAll();
     const revBefore = state.stateRevision;
     try {
       const ids = state.selectedIds.size > 0 ? Array.from(state.selectedIds) : [];
@@ -2499,6 +2511,8 @@ function wireEvents() {
           skipped: res.skipped ?? 0,
           failed: res.failed ?? 0
         }));
+      } else if (res?.reason === 'agy_cli_not_found') {
+        showToast(t('agManager.toast.warmupCliNotFound'), true);
       } else if (res?.error) {
         showToast(res.error, true);
       }
@@ -2654,6 +2668,16 @@ function wireEvents() {
   });
   els.syncToHubInput.addEventListener('change', () => {
     void persistConfigPatch({ syncToHub: els.syncToHubInput.checked });
+  });
+  els.cliPathInput?.addEventListener('change', () => {
+    const cli = els.cliPathInput.value.trim();
+    els.cliPathInput.value = cli;
+    void persistConfigPatch({
+      customExecutablePaths: {
+        ...(state.manager?.config?.customExecutablePaths || {}),
+        cli
+      }
+    });
   });
   els.intervalInput.addEventListener('change', () => {
     const parsed = Number(els.intervalInput.value);

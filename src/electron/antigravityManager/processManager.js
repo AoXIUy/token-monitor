@@ -698,12 +698,187 @@ function buildExecutableCandidates(targetIde = null, deps = {}) {
 }
 
 /**
+ * @param {string} filePath
+ * @param {{ existsSync?: typeof fs.existsSync, statSync?: typeof fs.statSync }} [fsApi]
+ * @returns {boolean}
+ */
+function isExistingFileSync(filePath, fsApi) {
+  if (!filePath) return false;
+  const api = fsApi || fs;
+  if (fsApi && typeof fsApi.statSync !== 'function') {
+    return Boolean(api.existsSync?.(filePath));
+  }
+  try {
+    return Boolean(api.statSync?.(filePath).isFile());
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * @param {string} filePath
+ * @param {{ existsSync?: typeof fs.existsSync, statSync?: typeof fs.statSync, promises?: { stat?: typeof fs.promises.stat } }} [fsApi]
+ * @returns {Promise<boolean>}
+ */
+async function isExistingFileAsync(filePath, fsApi) {
+  if (!filePath) return false;
+  const api = fsApi || fs;
+  if (fsApi && !fsApi.promises?.stat && !fsApi.statSync) {
+    return Boolean(api.existsSync?.(filePath));
+  }
+  try {
+    if (api.promises?.stat) {
+      return (await api.promises.stat(filePath)).isFile();
+    }
+    if (api.statSync) {
+      return api.statSync(filePath).isFile();
+    }
+    return Boolean(api.existsSync?.(filePath));
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Build standard filesystem executable candidates for the official Antigravity CLI (`agy`).
+ *
+ * @param {{ platform?: NodeJS.Platform, home?: string, env?: NodeJS.ProcessEnv }} [deps]
+ * @returns {string[]}
+ */
+function buildAgyCliCandidates(deps = {}) {
+  const platform = deps.platform || process.platform;
+  const home = deps.home || os.homedir();
+  const env = deps.env || process.env;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  /** @type {string[]} */
+  const candidates = [];
+  const seen = new Set();
+
+  /** @param {string} candidate */
+  const pushCandidate = (candidate) => {
+    const clean = String(candidate || '').trim();
+    if (!clean) return;
+    if (isManagerOrToolsProcess('', clean, '')) return;
+    const dedupeKey = platform === 'win32' ? clean.toLowerCase() : clean;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    candidates.push(clean);
+  };
+
+  if (platform === 'win32') {
+    const localAppData = String(env.LOCALAPPDATA || env.LocalAppData || '').trim();
+    const userProfile = String(env.USERPROFILE || env.UserProfile || home || '').trim();
+    const baseLocal = localAppData || (userProfile ? pathApi.join(userProfile, 'AppData', 'Local') : '');
+    if (baseLocal) {
+      pushCandidate(pathApi.join(baseLocal, 'agy', 'bin', 'agy.exe'));
+      pushCandidate(pathApi.join(baseLocal, 'Programs', 'agy', 'agy.exe'));
+    }
+    if (userProfile) {
+      pushCandidate(pathApi.join(userProfile, '.local', 'bin', 'agy.exe'));
+    }
+    const pathVar = env.PATH || env.Path || '';
+    for (const dir of String(pathVar).split(';').map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean)) {
+      pushCandidate(pathApi.join(dir, 'agy.exe'));
+      pushCandidate(pathApi.join(dir, 'agy.cmd'));
+    }
+  } else {
+    const effectiveHome = String(env.HOME || home || '').trim();
+    if (effectiveHome) {
+      pushCandidate(pathApi.join(effectiveHome, '.local', 'bin', 'agy'));
+    }
+    const pathVar = env.PATH || '';
+    for (const dir of String(pathVar).split(':').map((d) => d.trim()).filter(Boolean)) {
+      pushCandidate(pathApi.join(dir, 'agy'));
+    }
+    pushCandidate('/usr/local/bin/agy');
+    pushCandidate('/opt/homebrew/bin/agy');
+    pushCandidate('/usr/bin/agy');
+  }
+  return candidates;
+}
+
+/**
+ * Locate the official `agy` CLI executable.
+ *
+ * @param {{
+ *   platform?: NodeJS.Platform,
+ *   home?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string },
+ *   listProcesses?: () => ReturnType<typeof listProcesses>,
+ *   execFileSync?: typeof execFileSync,
+ *   fs?: { existsSync?: typeof fs.existsSync, statSync?: typeof fs.statSync }
+ * }} [deps]
+ * @returns {string | null}
+ */
+function getAgyCliExecutablePath(deps = {}) {
+  const customCli = String(deps.customExecutablePaths?.cli || '').trim();
+  if (customCli && isExistingFileSync(customCli, deps.fs)) {
+    return customCli;
+  }
+
+  const procs = deps.listProcesses ? deps.listProcesses() : listProcesses(deps);
+  for (const proc of procs) {
+    if (classifyProcess(proc.name, proc.exePath, proc.argv0, proc.args) !== 'agy') continue;
+    if (proc.exePath && isExistingFileSync(proc.exePath, deps.fs)) {
+      return proc.exePath;
+    }
+  }
+
+  const candidates = buildAgyCliCandidates(deps);
+  for (const candidate of candidates) {
+    if (isExistingFileSync(candidate, deps.fs)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Async variant of `getAgyCliExecutablePath` avoiding main-thread process scans.
+ *
+ * @param {{
+ *   platform?: NodeJS.Platform,
+ *   home?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string },
+ *   listProcesses?: () => ReturnType<typeof listProcesses> | Promise<ReturnType<typeof listProcesses>>,
+ *   execFile?: typeof execFile,
+ *   execFileSync?: typeof execFileSync,
+ *   fs?: { existsSync?: typeof fs.existsSync, statSync?: typeof fs.statSync, promises?: { stat?: typeof fs.promises.stat } }
+ * }} [deps]
+ * @returns {Promise<string | null>}
+ */
+async function getAgyCliExecutablePathAsync(deps = {}) {
+  const customCli = String(deps.customExecutablePaths?.cli || '').trim();
+  if (customCli && await isExistingFileAsync(customCli, deps.fs)) {
+    return customCli;
+  }
+
+  const procs = await listProcessesAsync(deps);
+  for (const proc of procs) {
+    if (classifyProcess(proc.name, proc.exePath, proc.argv0, proc.args) !== 'agy') continue;
+    if (proc.exePath && await isExistingFileAsync(proc.exePath, deps.fs)) {
+      return proc.exePath;
+    }
+  }
+
+  const candidates = buildAgyCliCandidates(deps);
+  for (const candidate of candidates) {
+    if (await isExistingFileAsync(candidate, deps.fs)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
  * @param {string | null} [targetIde]
  * @param {{
  *   platform?: NodeJS.Platform,
  *   home?: string,
  *   env?: NodeJS.ProcessEnv,
- *   customExecutablePaths?: { classic?: string, ide?: string },
+ *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string },
  *   listProcesses?: () => ReturnType<typeof listProcesses>,
  *   execFileSync?: typeof execFileSync,
  *   fs?: Pick<typeof fs, 'existsSync'>
@@ -742,7 +917,7 @@ function getAntigravityExecutablePath(targetIde = null, deps = {}) {
  *   platform?: NodeJS.Platform,
  *   home?: string,
  *   env?: NodeJS.ProcessEnv,
- *   customExecutablePaths?: { classic?: string, ide?: string },
+ *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string },
  *   listProcesses?: () => ReturnType<typeof listProcesses> | Promise<ReturnType<typeof listProcesses>>,
  *   execFile?: typeof execFile,
  *   execFileSync?: typeof execFileSync,
@@ -1300,7 +1475,7 @@ function cleanSpawnEnv(baseEnv, platform) {
  * @param {{
  *   platform?: NodeJS.Platform,
  *   env?: NodeJS.ProcessEnv,
- *   customExecutablePaths?: { classic?: string, ide?: string },
+ *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string },
  *   spawn?: typeof spawn,
  *   fs?: Pick<typeof fs, 'existsSync'>
  * }} [deps]
@@ -1381,6 +1556,7 @@ function getArgsFromRunningProcess(targetIde = null, deps = {}) {
 }
 
 module.exports = {
+  buildAgyCliCandidates,
   buildExecutableCandidates,
   chromiumUserDataDir,
   classifyProcess,
@@ -1391,6 +1567,8 @@ module.exports = {
   detectAntigravityVersionAsync,
   detectWindowsRegistryExecutable,
   detectWindowsRegistryExecutableAsync,
+  getAgyCliExecutablePath,
+  getAgyCliExecutablePathAsync,
   getAntigravityExecutablePath,
   getAntigravityExecutablePathAsync,
   getArgsFromRunningProcess,

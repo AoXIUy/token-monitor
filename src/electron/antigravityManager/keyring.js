@@ -117,38 +117,48 @@ function getWin32CredApi() {
 }
 
 /**
- * Write credential to OS keyring (macOS Keychain / Windows Credential Manager / Linux secret-tool).
+ * @param {unknown} rawSecret
+ * @returns {Buffer}
+ */
+function toWin32SecretBuffer(rawSecret) {
+  return Buffer.isBuffer(rawSecret) ? rawSecret : Buffer.from(String(rawSecret ?? ''), 'utf8');
+}
+
+/**
+ * @param {unknown} rawSecret
+ * @returns {string}
+ */
+function toTextSecret(rawSecret) {
+  return Buffer.isBuffer(rawSecret) ? rawSecret.toString('utf8') : String(rawSecret ?? '');
+}
+
+/**
+ * Write raw credential bytes/string verbatim to OS keyring without re-encoding.
  *
- * @param {{
- *   accessToken: string,
- *   refreshToken: string,
- *   expiryTimestamp: number,
- *   email?: string,
- *   idToken?: string | null
- * }} tokenData
+ * @param {Buffer | string} rawSecret
  * @param {{
  *   service?: string,
  *   account?: string,
  *   platform?: NodeJS.Platform,
  *   execFileSync?: typeof execFileSync,
  *   spawnSync?: typeof spawnSync,
- *   win32Cred?: { write: (target: string, user: string, secretBuf: Buffer) => void }
+ *   win32Cred?: { write?: (target: string, user: string, secretBuf: Buffer) => void },
+ *   win32CredApi?: any
  * }} [options]
  */
-function writeToSystemKeyring(tokenData, options = {}) {
+function writeRawSystemKeyring(rawSecret, options = {}) {
   const service = options.service || DEFAULT_SERVICE;
   const account = options.account || DEFAULT_ACCOUNT;
   const platform = options.platform || process.platform;
-  const payloadJson = serializeKeyringPayload(tokenData);
   const execFn = options.execFileSync || execFileSync;
   const spawnFn = options.spawnSync || spawnSync;
 
   if (platform === 'darwin') {
-    const encoded = `${KEYRING_B64_PREFIX}${Buffer.from(payloadJson, 'utf8').toString('base64')}`;
+    const secretText = toTextSecret(rawSecret);
     try {
       execFn('security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000, stdio: 'pipe' });
     } catch (_) {}
-    execFn('security', ['add-generic-password', '-s', service, '-a', account, '-w', encoded, '-A'], {
+    execFn('security', ['add-generic-password', '-s', service, '-a', account, '-w', secretText, '-A'], {
       timeout: 10_000,
       stdio: 'pipe'
     });
@@ -157,16 +167,12 @@ function writeToSystemKeyring(tokenData, options = {}) {
 
   if (platform === 'win32') {
     const target = `${service}:${account}`;
-    let secretBuf = Buffer.from(payloadJson, 'utf8');
-    if (secretBuf.length > WIN32_CRED_MAX_BLOB_BYTES && tokenData.idToken) {
-      // Windows CRED_MAX_CREDENTIAL_BLOB_SIZE is 2560 bytes; omit optional id_token if needed.
-      secretBuf = Buffer.from(serializeKeyringPayload({ ...tokenData, idToken: null }), 'utf8');
-    }
-    if (options.win32Cred) {
+    const secretBuf = toWin32SecretBuffer(rawSecret);
+    if (options.win32Cred?.write) {
       options.win32Cred.write(target, account, secretBuf);
       return;
     }
-    const api = getWin32CredApi();
+    const api = options.win32CredApi || getWin32CredApi();
     const ok = api.CredWriteW({
       Flags: 0,
       Type: 1,
@@ -188,6 +194,7 @@ function writeToSystemKeyring(tokenData, options = {}) {
     return;
   }
 
+  const payloadText = toTextSecret(rawSecret);
   // Linux Secret Service (write both 'login' collection and default collection for agy compatibility)
   /** @param {string | null} collection */
   const store = (collection) => {
@@ -199,7 +206,7 @@ function writeToSystemKeyring(tokenData, options = {}) {
     }
     args.push('service', service, 'username', account);
     const res = spawnFn('secret-tool', args, {
-      input: payloadJson,
+      input: payloadText,
       encoding: 'utf8',
       timeout: 10_000
     });
@@ -222,6 +229,49 @@ function writeToSystemKeyring(tokenData, options = {}) {
 }
 
 /**
+ * Write credential to OS keyring (macOS Keychain / Windows Credential Manager / Linux secret-tool).
+ *
+ * @param {{
+ *   accessToken: string,
+ *   refreshToken: string,
+ *   expiryTimestamp: number,
+ *   email?: string,
+ *   idToken?: string | null
+ * }} tokenData
+ * @param {{
+ *   service?: string,
+ *   account?: string,
+ *   platform?: NodeJS.Platform,
+ *   execFileSync?: typeof execFileSync,
+ *   spawnSync?: typeof spawnSync,
+ *   win32Cred?: { write?: (target: string, user: string, secretBuf: Buffer) => void },
+ *   win32CredApi?: any
+ * }} [options]
+ */
+function writeToSystemKeyring(tokenData, options = {}) {
+  const platform = options.platform || process.platform;
+  const payloadJson = serializeKeyringPayload(tokenData);
+
+  if (platform === 'darwin') {
+    const encoded = `${KEYRING_B64_PREFIX}${Buffer.from(payloadJson, 'utf8').toString('base64')}`;
+    writeRawSystemKeyring(encoded, options);
+    return;
+  }
+
+  if (platform === 'win32') {
+    let secretBuf = Buffer.from(payloadJson, 'utf8');
+    if (secretBuf.length > WIN32_CRED_MAX_BLOB_BYTES && tokenData.idToken) {
+      // Windows CRED_MAX_CREDENTIAL_BLOB_SIZE is 2560 bytes; omit optional id_token if needed.
+      secretBuf = Buffer.from(serializeKeyringPayload({ ...tokenData, idToken: null }), 'utf8');
+    }
+    writeRawSystemKeyring(secretBuf, options);
+    return;
+  }
+
+  writeRawSystemKeyring(payloadJson, options);
+}
+
+/**
  * Decode a raw Windows CredentialBlob buffer (UTF-8 or UTF-16LE, trimming trailing NUL bytes).
  *
  * @param {Buffer} rawBuf
@@ -238,19 +288,19 @@ function parseWin32CredentialBuffer(rawBuf) {
 }
 
 /**
- * Read credential from OS keyring.
+ * Read raw credential payload verbatim from OS keyring (Buffer on Windows, string on POSIX).
  *
  * @param {{
  *   service?: string,
  *   account?: string,
  *   platform?: NodeJS.Platform,
  *   execFileSync?: typeof execFileSync,
- *   win32Cred?: { read: (target: string) => Buffer | null },
+ *   win32Cred?: { read?: (target: string) => Buffer | null },
  *   win32CredApi?: any
  * }} [options]
- * @returns {{ refreshToken: string, email: string } | null}
+ * @returns {Buffer | string | null}
  */
-function readFromSystemKeyring(options = {}) {
+function readRawSystemKeyring(options = {}) {
   const service = options.service || DEFAULT_SERVICE;
   const account = options.account || DEFAULT_ACCOUNT;
   const platform = options.platform || process.platform;
@@ -263,14 +313,15 @@ function readFromSystemKeyring(options = {}) {
         timeout: 10_000,
         stdio: ['ignore', 'pipe', 'pipe']
       });
-      return parseKeyringPayload(String(out || ''));
+      const trimmed = String(out || '').trim();
+      return trimmed || null;
     }
 
     if (platform === 'win32') {
       const target = `${service}:${account}`;
-      if (options.win32Cred) {
+      if (options.win32Cred?.read) {
         const buf = options.win32Cred.read(target);
-        return buf ? parseWin32CredentialBuffer(buf) : null;
+        return buf && buf.length > 0 ? buf : null;
       }
       const api = options.win32CredApi || getWin32CredApi();
       const outPtr = [null];
@@ -284,7 +335,7 @@ function readFromSystemKeyring(options = {}) {
         const decoded = api.koffi.decode(cred.CredentialBlob, 'uint8_t', cred.CredentialBlobSize);
         if (!decoded) return null;
         const rawBuf = Buffer.from(decoded);
-        return parseWin32CredentialBuffer(rawBuf);
+        return rawBuf.length > 0 ? rawBuf : null;
       } finally {
         api.CredFree(outPtr[0]);
       }
@@ -295,10 +346,75 @@ function readFromSystemKeyring(options = {}) {
       timeout: 10_000,
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    return parseKeyringPayload(String(out || ''));
+    const trimmed = String(out || '').trim();
+    return trimmed || null;
   } catch (_) {
     return null;
   }
+}
+
+/**
+ * Read credential from OS keyring.
+ *
+ * @param {{
+ *   service?: string,
+ *   account?: string,
+ *   platform?: NodeJS.Platform,
+ *   execFileSync?: typeof execFileSync,
+ *   win32Cred?: { read?: (target: string) => Buffer | null },
+ *   win32CredApi?: any
+ * }} [options]
+ * @returns {{ refreshToken: string, email: string } | null}
+ */
+function readFromSystemKeyring(options = {}) {
+  const raw = readRawSystemKeyring(options);
+  if (!raw) return null;
+  return Buffer.isBuffer(raw) ? parseWin32CredentialBuffer(raw) : parseKeyringPayload(raw);
+}
+
+/**
+ * Delete credential entry from OS keyring.
+ *
+ * @param {{
+ *   service?: string,
+ *   account?: string,
+ *   platform?: NodeJS.Platform,
+ *   execFileSync?: typeof execFileSync,
+ *   win32Cred?: { delete?: (target: string) => void },
+ *   win32CredApi?: any
+ * }} [options]
+ */
+function deleteFromSystemKeyring(options = {}) {
+  const service = options.service || DEFAULT_SERVICE;
+  const account = options.account || DEFAULT_ACCOUNT;
+  const platform = options.platform || process.platform;
+  const execFn = options.execFileSync || execFileSync;
+
+  try {
+    if (platform === 'darwin') {
+      execFn('security', ['delete-generic-password', '-s', service, '-a', account], {
+        timeout: 10_000,
+        stdio: 'pipe'
+      });
+      return;
+    }
+
+    if (platform === 'win32') {
+      const target = `${service}:${account}`;
+      if (options.win32Cred?.delete) {
+        options.win32Cred.delete(target);
+        return;
+      }
+      const api = options.win32CredApi || getWin32CredApi();
+      api.CredDeleteW(target, 1, 0);
+      return;
+    }
+
+    execFn('secret-tool', ['clear', 'service', service, 'username', account], {
+      timeout: 10_000,
+      stdio: 'pipe'
+    });
+  } catch (_) {}
 }
 
 /**
@@ -365,6 +481,62 @@ function spawnInputAsync(spawnAsyncFn, cmd, args, input, timeoutMs) {
 }
 
 /**
+ * Non-blocking raw OS keyring write (avoids re-encoding already formatted secrets).
+ *
+ * @param {Buffer | string} rawSecret
+ * @param {{
+ *   service?: string,
+ *   account?: string,
+ *   platform?: NodeJS.Platform,
+ *   execFile?: typeof execFile,
+ *   spawn?: typeof spawn,
+ *   execFileSync?: typeof execFileSync,
+ *   spawnSync?: typeof spawnSync,
+ *   win32Cred?: { write?: (target: string, user: string, secretBuf: Buffer) => void },
+ *   win32CredApi?: any
+ * }} [options]
+ */
+async function writeRawSystemKeyringAsync(rawSecret, options = {}) {
+  const platform = options.platform || process.platform;
+  if (options.execFileSync || options.spawnSync || options.win32Cred || options.win32CredApi || platform === 'win32') {
+    writeRawSystemKeyring(rawSecret, options);
+    return;
+  }
+
+  const service = options.service || DEFAULT_SERVICE;
+  const account = options.account || DEFAULT_ACCOUNT;
+  const execAsyncFn = options.execFile || execFile;
+  const spawnAsyncFn = options.spawn || spawn;
+  const secretText = toTextSecret(rawSecret);
+
+  if (platform === 'darwin') {
+    try {
+      await execKeyringAsync(execAsyncFn, 'security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000 });
+    } catch (_) {}
+    await execKeyringAsync(execAsyncFn, 'security', ['add-generic-password', '-s', service, '-a', account, '-w', secretText, '-A'], { timeout: 10_000 });
+    return;
+  }
+
+  /** @param {string | null} collection */
+  const storeAsync = (collection) => {
+    const args = ['store'];
+    if (collection) {
+      args.push(`--collection=${collection}`, `--label=Password for '${account}' on '${service}'`);
+    } else {
+      args.push(`--label=${service}`);
+    }
+    args.push('service', service, 'username', account);
+    return spawnInputAsync(spawnAsyncFn, 'secret-tool', args, secretText, 10_000);
+  };
+
+  let loginErr = null;
+  let defaultErr = null;
+  try { await storeAsync('/org/freedesktop/secrets/collection/login'); } catch (err) { loginErr = err; }
+  try { await storeAsync(null); } catch (err) { defaultErr = err; }
+  if (loginErr && defaultErr) throw loginErr;
+}
+
+/**
  * Non-blocking OS keyring write (avoids freezing Electron's main thread on macOS/Linux).
  *
  * @param {{
@@ -382,48 +554,68 @@ function spawnInputAsync(spawnAsyncFn, cmd, args, input, timeoutMs) {
  *   spawn?: typeof spawn,
  *   execFileSync?: typeof execFileSync,
  *   spawnSync?: typeof spawnSync,
- *   win32Cred?: { write: (target: string, user: string, secretBuf: Buffer) => void }
+ *   win32Cred?: { write?: (target: string, user: string, secretBuf: Buffer) => void },
+ *   win32CredApi?: any
  * }} [options]
  */
 async function writeToSystemKeyringAsync(tokenData, options = {}) {
   const platform = options.platform || process.platform;
-  if (options.execFileSync || options.spawnSync || options.win32Cred || platform === 'win32') {
-    writeToSystemKeyring(tokenData, options);
-    return;
-  }
-
-  const service = options.service || DEFAULT_SERVICE;
-  const account = options.account || DEFAULT_ACCOUNT;
   const payloadJson = serializeKeyringPayload(tokenData);
-  const execAsyncFn = options.execFile || execFile;
-  const spawnAsyncFn = options.spawn || spawn;
 
   if (platform === 'darwin') {
     const encoded = `${KEYRING_B64_PREFIX}${Buffer.from(payloadJson, 'utf8').toString('base64')}`;
-    try {
-      await execKeyringAsync(execAsyncFn, 'security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000 });
-    } catch (_) {}
-    await execKeyringAsync(execAsyncFn, 'security', ['add-generic-password', '-s', service, '-a', account, '-w', encoded, '-A'], { timeout: 10_000 });
+    await writeRawSystemKeyringAsync(encoded, options);
     return;
   }
 
-  /** @param {string | null} collection */
-  const storeAsync = (collection) => {
-    const args = ['store'];
-    if (collection) {
-      args.push(`--collection=${collection}`, `--label=Password for '${account}' on '${service}'`);
-    } else {
-      args.push(`--label=${service}`);
+  if (platform === 'win32') {
+    let secretBuf = Buffer.from(payloadJson, 'utf8');
+    if (secretBuf.length > WIN32_CRED_MAX_BLOB_BYTES && tokenData.idToken) {
+      // Windows CRED_MAX_CREDENTIAL_BLOB_SIZE is 2560 bytes; omit optional id_token if needed.
+      secretBuf = Buffer.from(serializeKeyringPayload({ ...tokenData, idToken: null }), 'utf8');
     }
-    args.push('service', service, 'username', account);
-    return spawnInputAsync(spawnAsyncFn, 'secret-tool', args, payloadJson, 10_000);
-  };
+    await writeRawSystemKeyringAsync(secretBuf, options);
+    return;
+  }
 
-  let loginErr = null;
-  let defaultErr = null;
-  try { await storeAsync('/org/freedesktop/secrets/collection/login'); } catch (err) { loginErr = err; }
-  try { await storeAsync(null); } catch (err) { defaultErr = err; }
-  if (loginErr && defaultErr) throw loginErr;
+  await writeRawSystemKeyringAsync(payloadJson, options);
+}
+
+/**
+ * Non-blocking raw OS keyring read.
+ *
+ * @param {{
+ *   service?: string,
+ *   account?: string,
+ *   platform?: NodeJS.Platform,
+ *   execFile?: typeof execFile,
+ *   execFileSync?: typeof execFileSync,
+ *   win32Cred?: { read?: (target: string) => Buffer | null },
+ *   win32CredApi?: any
+ * }} [options]
+ * @returns {Promise<Buffer | string | null>}
+ */
+async function readRawSystemKeyringAsync(options = {}) {
+  const platform = options.platform || process.platform;
+  if (options.execFileSync || options.win32Cred || options.win32CredApi || platform === 'win32') {
+    return readRawSystemKeyring(options);
+  }
+  const service = options.service || DEFAULT_SERVICE;
+  const account = options.account || DEFAULT_ACCOUNT;
+  const execAsyncFn = options.execFile || execFile;
+
+  try {
+    if (platform === 'darwin') {
+      const out = await execKeyringAsync(execAsyncFn, 'security', ['find-generic-password', '-s', service, '-a', account, '-w'], { timeout: 10_000 });
+      const trimmed = String(out || '').trim();
+      return trimmed || null;
+    }
+    const out = await execKeyringAsync(execAsyncFn, 'secret-tool', ['lookup', 'service', service, 'username', account], { timeout: 10_000 });
+    const trimmed = String(out || '').trim();
+    return trimmed || null;
+  } catch (_) {
+    return null;
+  }
 }
 
 /**
@@ -435,15 +627,35 @@ async function writeToSystemKeyringAsync(tokenData, options = {}) {
  *   platform?: NodeJS.Platform,
  *   execFile?: typeof execFile,
  *   execFileSync?: typeof execFileSync,
- *   win32Cred?: { read: (target: string) => Buffer | null },
+ *   win32Cred?: { read?: (target: string) => Buffer | null },
  *   win32CredApi?: any
  * }} [options]
  * @returns {Promise<{ refreshToken: string, email: string } | null>}
  */
 async function readFromSystemKeyringAsync(options = {}) {
+  const raw = await readRawSystemKeyringAsync(options);
+  if (!raw) return null;
+  return Buffer.isBuffer(raw) ? parseWin32CredentialBuffer(raw) : parseKeyringPayload(raw);
+}
+
+/**
+ * Non-blocking delete from OS keyring.
+ *
+ * @param {{
+ *   service?: string,
+ *   account?: string,
+ *   platform?: NodeJS.Platform,
+ *   execFile?: typeof execFile,
+ *   execFileSync?: typeof execFileSync,
+ *   win32Cred?: { delete?: (target: string) => void },
+ *   win32CredApi?: any
+ * }} [options]
+ */
+async function deleteFromSystemKeyringAsync(options = {}) {
   const platform = options.platform || process.platform;
   if (options.execFileSync || options.win32Cred || options.win32CredApi || platform === 'win32') {
-    return readFromSystemKeyring(options);
+    deleteFromSystemKeyring(options);
+    return;
   }
   const service = options.service || DEFAULT_SERVICE;
   const account = options.account || DEFAULT_ACCOUNT;
@@ -451,14 +663,11 @@ async function readFromSystemKeyringAsync(options = {}) {
 
   try {
     if (platform === 'darwin') {
-      const out = await execKeyringAsync(execAsyncFn, 'security', ['find-generic-password', '-s', service, '-a', account, '-w'], { timeout: 10_000 });
-      return parseKeyringPayload(out);
+      await execKeyringAsync(execAsyncFn, 'security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000 });
+      return;
     }
-    const out = await execKeyringAsync(execAsyncFn, 'secret-tool', ['lookup', 'service', service, 'username', account], { timeout: 10_000 });
-    return parseKeyringPayload(out);
-  } catch (_) {
-    return null;
-  }
+    await execKeyringAsync(execAsyncFn, 'secret-tool', ['clear', 'service', service, 'username', account], { timeout: 10_000 });
+  } catch (_) {}
 }
 
 module.exports = {
@@ -468,10 +677,16 @@ module.exports = {
   KEYRING_B64_PREFIX,
   WIN32_CRED_MAX_BLOB_BYTES,
   createWin32CredApi,
+  deleteFromSystemKeyring,
+  deleteFromSystemKeyringAsync,
   parseKeyringPayload,
   readFromSystemKeyring,
   readFromSystemKeyringAsync,
+  readRawSystemKeyring,
+  readRawSystemKeyringAsync,
   serializeKeyringPayload,
+  writeRawSystemKeyring,
+  writeRawSystemKeyringAsync,
   writeToSystemKeyring,
   writeToSystemKeyringAsync
 };

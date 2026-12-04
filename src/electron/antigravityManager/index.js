@@ -17,6 +17,7 @@ const fileCredentials = require('./fileCredentials');
 const autoSwitch = require('./autoSwitch');
 const taskResume = require('./taskResume');
 const activeModel = require('./activeModel');
+const agyWarmup = require('./agyWarmup');
 const {
   AG_MANAGER_SNAPSHOT_PATH,
   sanitizeAntigravityManagerSnapshot
@@ -42,6 +43,7 @@ const {
  *   onAutoSwitchCompleted?: (result: any) => void,
  *   nowMs?: () => number,
  *   switcherDeps?: Record<string, any>,
+ *   warmupDeps?: Record<string, any>,
  *   taskResumeDeps?: Record<string, any>,
  *   onStateChanged?: (state: any) => void,
  *   onRefreshProgress?: (progress: any) => void,
@@ -100,6 +102,7 @@ function createAntigravityManagerService(options) {
   let activeLocalProbeAbort = null;
   /** @type {Set<string>} */
   const warmingAccountIds = new Set();
+  const isWarmupInFlight = () => activeWarmupAbort !== null || warmingAccountIds.size > 0;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let hubSyncTimer = null;
   /** @type {ReturnType<typeof setTimeout> | null} */
@@ -364,7 +367,9 @@ function createAntigravityManagerService(options) {
       extra.validationMessage = '';
       extra.banned = false;
       extra.banInfo = null;
-      extra.forbiddenModels = [];
+      if (account.quota?.isForbidden) {
+        extra.forbiddenModels = [];
+      }
     }
 
     store.updateAccountQuota(accountId, result.quota || {}, extra);
@@ -440,13 +445,31 @@ function createAntigravityManagerService(options) {
   }
 
   /**
-   * Manually trigger direct upstream minimal-token requests to activate 5h/weekly quota reset cycles
+   * @returns {Record<string, any>}
+   */
+  function buildWarmupDeps() {
+    const cfg = store.getConfig();
+    return {
+      ...(options.switcherDeps || {}),
+      ...(options.warmupDeps || {}),
+      customExecutablePaths: cfg.customExecutablePaths
+    };
+  }
+
+  /**
+   * Manually trigger official `agy -p` headless requests to activate 5h/weekly quota reset cycles
    * for one account, then refresh its quota snapshot if any model call succeeded.
    *
    * @param {string} accountId
-   * @param {{ signal?: AbortSignal, force?: boolean }} [opts]
+   * @param {{
+   *   signal?: AbortSignal,
+   *   force?: boolean,
+   *   agyExePath: string,
+   *   credentialSession: ReturnType<typeof agyWarmup.createAgyCredentialSession>,
+   *   warmupDeps?: Record<string, any>
+   * }} opts
    */
-  async function warmupSingleAccountInternal(accountId, opts = {}) {
+  async function warmupSingleAccountInternal(accountId, opts) {
     const account = store.getAccount(accountId);
     if (!account) return { ok: false, error: 'Account not found', attempted: 0, succeeded: 0, failed: 0, results: [] };
     if (!quota.isAccountEligibleForWarmup(account)) {
@@ -471,7 +494,6 @@ function createAntigravityManagerService(options) {
         if (refreshed) refreshedAcc = refreshed;
       } catch (err) {
         if (opts.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
-        notifyStateChanged(true);
         return {
           ok: false,
           error: err instanceof Error ? err.message : String(err),
@@ -491,7 +513,7 @@ function createAntigravityManagerService(options) {
       }
 
       const token = store.getAccountToken(accountId);
-      if (!token || !token.accessToken) {
+      if (!token || (!token.accessToken && !token.refreshToken)) {
         return { ok: false, skipped: true, reason: 'no_token', account: refreshedAcc, attempted: 0, succeeded: 0, failed: 0, results: [] };
       }
 
@@ -517,61 +539,90 @@ function createAntigravityManagerService(options) {
       let succeeded = 0;
       let failed = 0;
       let lastError = '';
-      /** @type {Array<{ seriesKey: string, model: string, ok: boolean, status?: number, error?: string }>} */
+      /** @type {Array<{ seriesKey: string, model: string, ok: boolean, status?: number, error?: string, via: string }>} */
       const results = [];
 
-      for (const candidate of candidates) {
-        if (opts.signal?.aborted) break;
-        attempted += 1;
-        const res = await quota.warmupModelDirectly({
-          accessToken: String(token.accessToken || ''),
-          projectId: String(token.projectId || ''),
-          modelName: candidate.model,
-          deps: {
-            fetch: options.fetch,
-            healthTracker,
-            signal: opts.signal,
-            nowMs: nowMsFn
-          }
-        });
-        results.push({
-          seriesKey: candidate.seriesKey,
-          model: candidate.model,
-          ok: res.ok === true,
-          status: res.status,
-          error: res.error
-        });
-        if (res.ok) {
-          succeeded += 1;
-          continue;
-        }
-        failed += 1;
-        if (res.error) lastError = res.error;
+      const staged = await opts.credentialSession.stageAccount(token);
+      try {
+        for (const candidate of candidates) {
+          if (opts.signal?.aborted) break;
+          const fallbacks = Array.isArray(candidate.fallbackModels) ? candidate.fallbackModels.slice(0, 2) : [];
+          const modelsToTry = [candidate.model, ...fallbacks];
+          let abortAccount = false;
 
-        const cls = res.classification;
-        if (cls?.kind === 'validationRequired') {
-          store.updateAccountQuota(accountId, refreshedAcc.quota || {}, {
-            validationBlocked: true,
-            validationMessage: cls.message || ''
-          });
-          break;
-        }
-        if (cls?.kind === 'banned') {
-          store.updateAccountQuota(accountId, refreshedAcc.quota || {}, {
-            banned: true,
-            banInfo: cls.banInfo || null
-          });
-          break;
-        }
-        if (res.isRetired || cls?.kind === 'modelForbidden') {
-          const scope = String(cls?.modelScope || candidate.model || '').trim().toLowerCase();
-          if (scope) {
-            const latest = store.getAccount(accountId);
-            store.updateAccountQuota(accountId, latest?.quota || refreshedAcc.quota || {}, {
-              forbiddenModels: [...new Set([...(latest?.forbiddenModels || []), scope])]
+          for (const tryModel of modelsToTry) {
+            if (opts.signal?.aborted) break;
+            attempted += 1;
+            const res = await agyWarmup.warmupModelViaAgyCli({
+              agyExePath: opts.agyExePath,
+              staged,
+              modelName: tryModel,
+              signal: opts.signal,
+              deps: opts.warmupDeps
             });
+            results.push({
+              seriesKey: candidate.seriesKey,
+              model: tryModel,
+              ok: res.ok === true,
+              status: res.status,
+              error: res.error,
+              via: 'agy-cli'
+            });
+            if (res.ok) {
+              succeeded += 1;
+              break;
+            }
+            failed += 1;
+            if (res.error) lastError = res.error;
+
+            if (res.invalidGrant) {
+              store.updateAccountQuota(accountId, refreshedAcc.quota || {}, {
+                disabled: true,
+                disabledReason: res.error || 'invalid_grant',
+                disabledAt: Math.floor(Date.now() / 1000)
+              });
+              abortAccount = true;
+              break;
+            }
+
+            const cls = res.classification;
+            if (cls?.kind === 'validationRequired') {
+              store.updateAccountQuota(accountId, refreshedAcc.quota || {}, {
+                validationBlocked: true,
+                validationMessage: cls.message || ''
+              });
+              abortAccount = true;
+              break;
+            }
+            if (cls?.kind === 'banned') {
+              store.updateAccountQuota(accountId, refreshedAcc.quota || {}, {
+                banned: true,
+                banInfo: cls.banInfo || null
+              });
+              abortAccount = true;
+              break;
+            }
+            if (res.authRequired) {
+              abortAccount = true;
+              break;
+            }
+            if (res.isRetired || cls?.kind === 'modelForbidden') {
+              const scope = String(cls?.modelScope || tryModel || '').trim().toLowerCase();
+              if (scope) {
+                const latest = store.getAccount(accountId);
+                store.updateAccountQuota(accountId, latest?.quota || refreshedAcc.quota || {}, {
+                  forbiddenModels: [...new Set([...(latest?.forbiddenModels || []), scope])]
+                });
+              }
+              continue;
+            }
+            break;
           }
+
+          if (abortAccount) break;
         }
+      } finally {
+        await staged.cleanupTemp();
       }
 
       if (succeeded > 0 && !opts.signal?.aborted) {
@@ -583,21 +634,24 @@ function createAntigravityManagerService(options) {
       }
 
       const finalAccount = store.getAccount(accountId);
-      const ok = succeeded > 0;
+      const aborted = Boolean(opts.signal?.aborted);
+      const ok = aborted && succeeded === 0 ? false : succeeded > 0;
       return {
         ok,
+        ...(aborted ? { aborted: true } : {}),
         skipped: false,
-        reason: ok ? '' : (lastError || 'warmup_failed'),
-        error: ok ? undefined : (lastError || 'Warmup failed'),
+        reason: ok ? '' : (aborted ? 'aborted' : (lastError || 'warmup_failed')),
+        error: ok ? undefined : (aborted ? 'Aborted' : (lastError || 'Warmup failed')),
         account: finalAccount,
         attempted,
         succeeded,
         failed,
-        results
+        results,
+        via: 'agy-cli'
       };
     } finally {
       warmingAccountIds.delete(accountId);
-      notifyStateChanged(true);
+      notifyStateChanged(false);
     }
   }
 
@@ -606,17 +660,64 @@ function createAntigravityManagerService(options) {
    * @param {{ force?: boolean }} [opts]
    */
   async function warmupAccount(accountId, opts = {}) {
+    if (switching || autoSwitchInFlight) {
+      return { ok: false, error: 'Account switch already in progress', attempted: 0, succeeded: 0, failed: 0, results: [] };
+    }
+    if (isWarmupInFlight()) {
+      return { ok: false, error: 'warmup_in_progress', attempted: 0, succeeded: 0, failed: 0, results: [] };
+    }
+
+    const controller = new AbortController();
+    activeWarmupAbort = controller;
+    const warmupDepsObj = buildWarmupDeps();
+    /** @type {ReturnType<typeof agyWarmup.createAgyCredentialSession> | null} */
+    let credentialSession = null;
+    let shouldNotifyDone = false;
+
     try {
-      return await warmupSingleAccountInternal(accountId, opts);
+      const agyExePath = await agyWarmup.resolveAgyCliExecutable(warmupDepsObj);
+      if (controller.signal.aborted) {
+        return { ok: false, aborted: true, error: 'Aborted', attempted: 0, succeeded: 0, failed: 0, results: [] };
+      }
+      if (!agyExePath) {
+        return {
+          ok: false,
+          reason: 'agy_cli_not_found',
+          error: 'Official Antigravity CLI (agy) not found. Install agy or configure its path in settings.',
+          attempted: 0,
+          succeeded: 0,
+          failed: 0,
+          results: []
+        };
+      }
+
+      credentialSession = agyWarmup.createAgyCredentialSession(warmupDepsObj);
+      shouldNotifyDone = true;
+      notifyStateChanged(false);
+
+      return await warmupSingleAccountInternal(accountId, {
+        signal: controller.signal,
+        force: Boolean(opts.force),
+        agyExePath,
+        credentialSession,
+        warmupDeps: warmupDepsObj
+      });
     } catch (error) {
       return {
         ok: false,
+        aborted: controller.signal.aborted,
         error: error instanceof Error ? error.message : String(error),
         attempted: 0,
         succeeded: 0,
         failed: 0,
         results: []
       };
+    } finally {
+      if (credentialSession) {
+        await credentialSession.restore().catch(() => {});
+      }
+      if (activeWarmupAbort === controller) activeWarmupAbort = null;
+      if (shouldNotifyDone) notifyStateChanged(true);
     }
   }
 
@@ -625,9 +726,13 @@ function createAntigravityManagerService(options) {
    * @param {{ force?: boolean }} [opts]
    */
   async function warmupAccounts(targetIds = [], opts = {}) {
-    if (activeWarmupAbort) {
+    if (switching || autoSwitchInFlight) {
+      return { ok: false, error: 'Account switch already in progress' };
+    }
+    if (isWarmupInFlight()) {
       return { ok: false, error: 'warmup_in_progress' };
     }
+
     const cfg = store.getConfig();
     const all = store.listAccounts();
     const idSet = Array.isArray(targetIds) && targetIds.length > 0 ? new Set(targetIds) : null;
@@ -647,15 +752,62 @@ function createAntigravityManagerService(options) {
 
     const controller = new AbortController();
     activeWarmupAbort = controller;
-    notifyStateChanged(false);
+    const warmupDepsObj = buildWarmupDeps();
+    /** @type {ReturnType<typeof agyWarmup.createAgyCredentialSession> | null} */
+    let credentialSession = null;
+    let shouldNotifyDone = false;
 
     let skipped = 0;
     let attemptedModels = 0;
     let succeededModels = 0;
 
     try {
-      const stats = await quota.runSlidingWindowBatch(targets, {
-        concurrency: Math.max(1, Math.min(3, Number(cfg.refreshConcurrency) || 3)),
+      const agyExePath = await agyWarmup.resolveAgyCliExecutable(warmupDepsObj);
+      if (controller.signal.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          error: 'Aborted',
+          total: targets.length,
+          success: 0,
+          failed: 0,
+          skipped: 0,
+          triggered: 0,
+          attemptedModels: 0,
+          succeededModels: 0
+        };
+      }
+      if (!agyExePath) {
+        return {
+          ok: false,
+          reason: 'agy_cli_not_found',
+          error: 'Official Antigravity CLI (agy) not found. Install agy or configure its path in settings.'
+        };
+      }
+
+      credentialSession = agyWarmup.createAgyCredentialSession(warmupDepsObj);
+      shouldNotifyDone = true;
+      notifyStateChanged(false);
+
+      let orderedTargets = targets;
+      if (credentialSession.usesSystemKeyring) {
+        await credentialSession.snapshotOriginal().catch(() => {});
+        const origRt = credentialSession.getOriginalRefreshToken();
+        if (origRt) {
+          const matchIdx = targets.findIndex((acc) => store.getAccountToken(acc.id)?.refreshToken === origRt);
+          if (matchIdx > 0) {
+            orderedTargets = [
+              targets[matchIdx],
+              ...targets.slice(0, matchIdx),
+              ...targets.slice(matchIdx + 1)
+            ];
+          }
+        }
+      }
+
+      const activeCredentialSession = credentialSession;
+      const stats = await quota.runSlidingWindowBatch(orderedTargets, {
+        concurrency: 1,
         slideDelaySecs: Math.max(0, Math.min(2, Number(cfg.refreshSlideDelaySecs) || 0)),
         signal: controller.signal,
         onProgress: (p) => {
@@ -675,7 +827,10 @@ function createAntigravityManagerService(options) {
         worker: async (acc) => {
           const res = await warmupSingleAccountInternal(acc.id, {
             signal: controller.signal,
-            force: Boolean(opts.force)
+            force: Boolean(opts.force),
+            agyExePath,
+            credentialSession: activeCredentialSession,
+            warmupDeps: warmupDepsObj
           });
           attemptedModels += Number(res.attempted || 0);
           succeededModels += Number(res.succeeded || 0);
@@ -695,11 +850,15 @@ function createAntigravityManagerService(options) {
         skipped,
         triggered: Math.max(0, stats.success - skipped),
         attemptedModels,
-        succeededModels
+        succeededModels,
+        via: 'agy-cli'
       };
     } finally {
+      if (credentialSession) {
+        await credentialSession.restore().catch(() => {});
+      }
       if (activeWarmupAbort === controller) activeWarmupAbort = null;
-      notifyStateChanged(true);
+      if (shouldNotifyDone) notifyStateChanged(true);
     }
   }
 
@@ -792,7 +951,7 @@ function createAntigravityManagerService(options) {
       return opts.fallbackLimits ? await onLocalLimitsUpdated(opts.fallbackLimits) : null;
     }
     if (!store.getConfig().autoSwitchEnabled) return null;
-    if (localProbeInFlight || autoSwitchInFlight || switching) return null;
+    if (localProbeInFlight || autoSwitchInFlight || switching || isWarmupInFlight()) return null;
     const now = nowMsFn();
     if (!opts.bypassMinInterval && lastLocalProbeAtMs > 0 && now - lastLocalProbeAtMs < AUTO_SWITCH_ACTIVITY_MIN_INTERVAL_MS) {
       return null;
@@ -1086,6 +1245,9 @@ function createAntigravityManagerService(options) {
    */
   async function switchAccountTo(accountId, targetClient, switchOpts = {}) {
     if (switching) return { ok: false, error: 'Account switch already in progress' };
+    if (isWarmupInFlight()) {
+      return { ok: false, error: 'Quota kick is already in progress' };
+    }
     const account = store.getAccount(accountId);
     if (!account) return { ok: false, error: 'Account not found' };
     const tokenData = store.getAccountToken(accountId);
@@ -1332,7 +1494,7 @@ function createAntigravityManagerService(options) {
    * @param {ReturnType<typeof autoSwitch.evaluateLocalQuotaTrigger>} evalRes
    */
   async function runAutoSwitchFlow(evalRes) {
-    if (stopped || autoSwitchInFlight || switching) {
+    if (stopped || autoSwitchInFlight || switching || isWarmupInFlight()) {
       return { ok: false, skipped: 'busy' };
     }
     autoSwitchInFlight = true;
@@ -1638,7 +1800,7 @@ function createAntigravityManagerService(options) {
       busyDeferralStartedAtMs = 0;
       return { triggered: false, skipped: 'within_quota' };
     }
-    if (autoSwitchInFlight || switching) {
+    if (autoSwitchInFlight || switching || isWarmupInFlight()) {
       return { triggered: true, skipped: 'in_flight' };
     }
     const now = nowMsFn();

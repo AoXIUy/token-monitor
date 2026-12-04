@@ -321,7 +321,7 @@ test('service throttles intermediate batch refresh state pushes instead of emitt
   assert.ok(statePushCount <= 4, `expected throttled full state pushes (<= 4), got ${statePushCount}`);
 });
 
-test('service warmupAccount and mergeQuotaPreservingNewerBuckets handle manual kicks and stale snapshot protection', async (t) => {
+test('service warmupAccount uses official AGY CLI without direct generateContent HTTP calls and handles fallback, missing CLI, batch keyring restore, and mutual exclusion', async (t) => {
   const { createAntigravityManagerService } = require('../src/electron/antigravityManager');
   const { mergeQuotaPreservingNewerBuckets } = require('../src/electron/antigravityManager/store');
 
@@ -346,23 +346,68 @@ test('service warmupAccount and mergeQuotaPreservingNewerBuckets handle manual k
   assert.equal(merged.groups[0].buckets[0].remainingFraction, 0.99);
   assert.equal(merged.groups[0].buckets[0].resetTime, '2026-12-03T15:00:00Z');
 
+  // 1. Missing official AGY CLI fails cleanly without calling direct generateContent endpoints
+  const missingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-svc-missing-cli-'));
+  t.after(() => fs.rmSync(missingDir, { recursive: true, force: true }));
+  let httpCallsWhenMissing = 0;
+  const missingCliSvc = createAntigravityManagerService({
+    baseDir: missingDir,
+    fetch: async () => {
+      httpCallsWhenMissing += 1;
+      return new Response('{}', { status: 200 });
+    },
+    warmupDeps: {
+      resolveAgyCliExecutable: async () => null
+    }
+  });
+  t.after(() => missingCliSvc.stop());
+  const missingSeed = path.join(missingDir, 'seed');
+  fs.mkdirSync(path.join(missingSeed, 'accounts'), { recursive: true });
+  const futureExp = Math.floor(Date.now() / 1000) + 7200;
+  fs.writeFileSync(path.join(missingSeed, 'accounts', 'a.json'), JSON.stringify({
+    email: 'missing@example.com',
+    token: { access_token: 'ya29.m', refresh_token: '1//m', expiry_timestamp: futureExp }
+  }));
+  missingCliSvc.importDataDir(missingSeed);
+  const missingAccId = missingCliSvc.getState().accounts[0].id;
+  const missingSingle = await missingCliSvc.warmupAccount(missingAccId);
+  assert.equal(missingSingle.ok, false);
+  assert.equal(missingSingle.reason, 'agy_cli_not_found');
+  assert.equal(httpCallsWhenMissing, 0);
+  const missingBatch = await missingCliSvc.warmupAccounts([missingAccId]);
+  assert.equal(missingBatch.ok, false);
+  assert.equal(missingBatch.reason, 'agy_cli_not_found');
+  assert.equal(httpCallsWhenMissing, 0);
+
+  // 2. Single-account warmup invokes official AGY CLI, falls back on retired model, and blocks concurrent switch
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-svc-warmup-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  let warmupHits = 0;
+  let cliHits = 0;
+  let directHttpGenerateHits = 0;
+  /** @type {Array<{ args: string[], stagedHome: string, switchedWhileWarming?: boolean }>} */
+  const cliInvocations = [];
   /** @type {any[]} */
   const warmupProgress = [];
-  const service = createAntigravityManagerService({
+  /** @type {ReturnType<typeof createAntigravityManagerService>} */
+  let service;
+
+  service = createAntigravityManagerService({
     baseDir: dir,
     fetch: async (url) => {
       const s = String(url);
+      if (s.includes('streamGenerateContent') || s.includes('generateContent')) {
+        directHttpGenerateHits += 1;
+        return new Response('should never call direct v1internal', { status: 500 });
+      }
       if (s.includes('loadCodeAssist')) {
-        return new Response(JSON.stringify({ cloudaicompanionProject: 'proj-warm', paidTier: { id: 'g1-plus-tier' } }), { status: 200 });
+        return new Response(JSON.stringify({ cloudaicompanionProject: 'proj-warm', paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
       }
       if (s.includes('fetchAvailableModels')) {
         return new Response(JSON.stringify({
           models: {
-            'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: warmupHits > 0 ? 0.99 : 1 } }
+            'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: cliHits > 0 ? 0.99 : 1 } },
+            'gemini-4-hydrogen-low': { displayName: 'Gemini 4 Hydrogen (Low)', quotaInfo: { remainingFraction: cliHits > 0 ? 0.99 : 1 } }
           }
         }), { status: 200 });
       }
@@ -374,26 +419,52 @@ test('service warmupAccount and mergeQuotaPreservingNewerBuckets handle manual k
               buckets: [{
                 bucketId: 'g-5h',
                 window: '5h',
-                remainingFraction: warmupHits > 0 ? 0.99 : 1,
-                resetTime: warmupHits > 0 ? new Date(Date.now() + 4 * 3600 * 1000).toISOString() : ''
+                remainingFraction: cliHits > 0 ? 0.99 : 1,
+                resetTime: cliHits > 0 ? new Date(Date.now() + 4 * 3600 * 1000).toISOString() : ''
               }]
             }]
           }
         }), { status: 200 });
       }
-      if (s.includes('streamGenerateContent') || s.includes('generateContent')) {
-        warmupHits += 1;
-        return new Response('data: {}\n\n', { status: 200 });
-      }
       return new Response('{}', { status: 200 });
+    },
+    warmupDeps: {
+      platform: 'linux',
+      tmpDir: path.join(dir, 'tmp'),
+      resolveAgyCliExecutable: async () => '/usr/local/bin/agy',
+      runAgyPrint: async ({ args, env }) => {
+        const modelIdx = args.indexOf('--model');
+        const model = modelIdx >= 0 ? args[modelIdx + 1] : '';
+        // Confirm mutual exclusion while warmup is active
+        const concurrentSwitch = await service.switchAccountTo(accId, 'agy');
+        cliInvocations.push({
+          args,
+          stagedHome: env.HOME,
+          switchedWhileWarming: concurrentSwitch.ok === false && /kick is already in progress/i.test(concurrentSwitch.error)
+        });
+        assert.equal(fs.existsSync(path.join(env.HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')), true);
+        if (model === 'gemini-3.8-flash') {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify({ status: 'ERROR', error: 'Model gemini-3.8-flash is retired, please switch to another model' }),
+            stderr: ''
+          };
+        }
+        cliHits += 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ conversation_id: 'conv-1', status: 'SUCCESS', response: 'OK', usage: { total_tokens: 12 } }),
+          stderr: ''
+        };
+      }
     },
     onWarmupProgress: (p) => warmupProgress.push(p)
   });
   t.after(() => service.stop());
 
+  fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true });
   const seedDir = path.join(dir, 'seed');
   fs.mkdirSync(path.join(seedDir, 'accounts'), { recursive: true });
-  const futureExp = Math.floor(Date.now() / 1000) + 7200;
   fs.writeFileSync(path.join(seedDir, 'accounts', 'warm.json'), JSON.stringify({
     email: 'warm@example.com',
     token: { access_token: 'ya29.warm', refresh_token: '1//warm', expiry_timestamp: futureExp }
@@ -403,18 +474,164 @@ test('service warmupAccount and mergeQuotaPreservingNewerBuckets handle manual k
 
   const first = await service.warmupAccount(accId);
   assert.equal(first.ok, true);
+  assert.equal(first.via, 'agy-cli');
+  assert.equal(first.attempted, 2);
   assert.equal(first.succeeded, 1);
-  assert.equal(warmupHits, 1);
-  assert.equal(first.account.subscriptionTier, 'PLUS');
+  assert.equal(first.failed, 1);
+  assert.equal(cliHits, 1);
+  assert.equal(directHttpGenerateHits, 0);
+  assert.equal(cliInvocations.length, 2);
+  assert.equal(cliInvocations[0].switchedWhileWarming, true);
+  assert.ok(first.account.forbiddenModels.includes('gemini-3.8-flash'));
   assert.equal(first.account.quota.groups[0].buckets[0].remainingFraction, 0.99);
+  assert.equal(fs.existsSync(cliInvocations[0].stagedHome), false, 'staged temp profile directory must be cleaned up');
 
   // Subsequent warmup skips since all buckets now have future resetTime and <100%
   const second = await service.warmupAccounts([accId]);
   assert.equal(second.ok, true);
   assert.equal(second.skipped, 1);
   assert.equal(second.triggered, 0);
-  assert.equal(warmupHits, 1);
+  assert.equal(cliHits, 1);
   assert.equal(warmupProgress.length, 1);
+
+  // 3. Batch warmup on macOS/Windows snapshots original keyring, runs active-keyring account first, and restores original bytes
+  const batchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-svc-batch-kr-'));
+  t.after(() => fs.rmSync(batchDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(batchDir, 'tmp'), { recursive: true });
+
+  const originalRaw = `go-keyring-base64:${Buffer.from(JSON.stringify({
+    token: { access_token: 'ya29.orig', refresh_token: '1//acc-b' },
+    id_token_email: 'b@example.com'
+  }), 'utf8').toString('base64')}`;
+  let currentRawKeyring = originalRaw;
+  const keyringLog = [];
+  const warmedOrder = [];
+
+  const batchSvc = createAntigravityManagerService({
+    baseDir: batchDir,
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.includes('loadCodeAssist')) return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+      if (s.includes('fetchAvailableModels')) {
+        return new Response(JSON.stringify({
+          models: { 'gemini-4-hydrogen-low': { displayName: 'Gemini 4 Hydrogen (Low)', quotaInfo: { remainingFraction: 1 } } }
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        response: {
+          groups: [{
+            displayName: 'Gemini Models',
+            buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 1, resetTime: '' }]
+          }]
+        }
+      }), { status: 200 });
+    },
+    warmupDeps: {
+      platform: 'darwin',
+      tmpDir: path.join(batchDir, 'tmp'),
+      resolveAgyCliExecutable: async () => '/usr/local/bin/agy',
+      keyring: {
+        parseKeyringPayload: require('../src/electron/antigravityManager/keyring').parseKeyringPayload,
+        readRawSystemKeyringAsync: async () => currentRawKeyring,
+        writeToSystemKeyringAsync: async (tok) => {
+          keyringLog.push(`write:${tok.email}`);
+          currentRawKeyring = `staged:${tok.email}`;
+        },
+        writeRawSystemKeyringAsync: async (raw) => {
+          keyringLog.push('restore-raw');
+          currentRawKeyring = raw;
+        }
+      },
+      runAgyPrint: async ({ env }) => {
+        const cred = JSON.parse(fs.readFileSync(path.join(env.HOME, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'));
+        warmedOrder.push(cred.id_token_email);
+        return { exitCode: 0, stdout: JSON.stringify({ status: 'SUCCESS', conversation_id: 'c1' }), stderr: '' };
+      }
+    }
+  });
+  t.after(() => batchSvc.stop());
+  batchSvc.updateConfig({ refreshSlideDelaySecs: 0 });
+
+  const batchSeed = path.join(batchDir, 'seed');
+  fs.mkdirSync(path.join(batchSeed, 'accounts'), { recursive: true });
+  fs.writeFileSync(path.join(batchSeed, 'accounts', 'a.json'), JSON.stringify({
+    email: 'a@example.com',
+    token: { access_token: 'ya29.a', refresh_token: '1//acc-a', expiry_timestamp: futureExp }
+  }));
+  fs.writeFileSync(path.join(batchSeed, 'accounts', 'b.json'), JSON.stringify({
+    email: 'b@example.com',
+    token: { access_token: 'ya29.b', refresh_token: '1//acc-b', expiry_timestamp: futureExp }
+  }));
+  batchSvc.importDataDir(batchSeed);
+
+  const batchRes = await batchSvc.warmupAccounts();
+  assert.equal(batchRes.ok, true);
+  assert.equal(batchRes.triggered, 2);
+  assert.deepEqual(warmedOrder, ['b@example.com', 'a@example.com'], 'already-active keyring account must run first');
+  assert.deepEqual(keyringLog, ['write:a@example.com', 'restore-raw']);
+  assert.equal(currentRawKeyring, originalRaw, 'original OS keyring bytes must be restored after batch');
+
+  // 4. cancelWarmup aborts single-account warmupAccount in flight
+  const cancelDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-svc-cancel-'));
+  t.after(() => fs.rmSync(cancelDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(cancelDir, 'tmp'), { recursive: true });
+  let releaseCli;
+  let startedResolve;
+  const cliStarted = new Promise((r) => { startedResolve = r; });
+
+  const cancelSvc = createAntigravityManagerService({
+    baseDir: cancelDir,
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.includes('loadCodeAssist')) return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+      if (s.includes('fetchAvailableModels')) {
+        return new Response(JSON.stringify({
+          models: { 'gemini-4-hydrogen-low': { displayName: 'Gemini 4 Hydrogen (Low)', quotaInfo: { remainingFraction: 1 } } }
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        response: {
+          groups: [{
+            displayName: 'Gemini Models',
+            buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 1, resetTime: '' }]
+          }]
+        }
+      }), { status: 200 });
+    },
+    warmupDeps: {
+      platform: 'linux',
+      tmpDir: path.join(cancelDir, 'tmp'),
+      resolveAgyCliExecutable: async () => '/usr/local/bin/agy',
+      runAgyPrint: ({ signal }) => new Promise((resolve, reject) => {
+        startedResolve();
+        releaseCli = resolve;
+        signal.addEventListener('abort', () => {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      })
+    }
+  });
+  t.after(() => cancelSvc.stop());
+  const cancelSeed = path.join(cancelDir, 'seed');
+  fs.mkdirSync(path.join(cancelSeed, 'accounts'), { recursive: true });
+  fs.writeFileSync(path.join(cancelSeed, 'accounts', 'c.json'), JSON.stringify({
+    email: 'cancel@example.com',
+    token: { access_token: 'ya29.c', refresh_token: '1//c', expiry_timestamp: futureExp }
+  }));
+  cancelSvc.importDataDir(cancelSeed);
+  const cancelId = cancelSvc.getState().accounts[0].id;
+
+  const cancelPromise = cancelSvc.warmupAccount(cancelId);
+  await cliStarted;
+  assert.equal(cancelSvc.getState().isWarming, true);
+  assert.equal(cancelSvc.cancelWarmup(), true);
+  const cancelRes = await cancelPromise;
+  assert.equal(cancelRes.ok, false);
+  assert.equal(cancelRes.aborted, true);
+  assert.equal(cancelSvc.getState().isWarming, false);
+  void releaseCli;
 });
 
 test('store and service reorderAccounts persist custom pool order safely and notify listeners', (t) => {
@@ -466,4 +683,103 @@ test('store and service reorderAccounts persist custom pool order safely and not
     reloadedStore.listAccounts().map((a) => a.id),
     [initialIds[2], initialIds[0], initialIds[3], initialIds[1]]
   );
+});
+
+test('service warmup lock blocks overlapping warmups/switches and auto-switch during async CLI resolution', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-svc-warm-lock-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'tmp'), { recursive: true });
+
+  const futureExp = Math.floor(Date.now() / 1000) + 7200;
+  let resolveCliPath;
+  let markCliLookupStarted;
+  const lookupPromise = new Promise((r) => { markCliLookupStarted = r; });
+
+  let keyringReads = 0;
+  const service = createAntigravityManagerService({
+    baseDir: dir,
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.includes('loadCodeAssist')) return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+      if (s.includes('fetchAvailableModels')) {
+        return new Response(JSON.stringify({
+          models: { 'gemini-4-hydrogen-low': { displayName: 'Gemini 4 Hydrogen (Low)', quotaInfo: { remainingFraction: 1 } } }
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        response: {
+          groups: [{
+            displayName: 'Gemini Models',
+            buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 1, resetTime: '' }]
+          }]
+        }
+      }), { status: 200 });
+    },
+    switcherDeps: {
+      keyring: {
+        readFromSystemKeyringAsync: async () => { keyringReads += 1; return null; }
+      }
+    },
+    warmupDeps: {
+      platform: 'linux',
+      tmpDir: path.join(dir, 'tmp'),
+      resolveAgyCliExecutable: () => {
+        markCliLookupStarted();
+        return new Promise((r) => { resolveCliPath = r; });
+      },
+      runAgyPrint: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ status: 'SUCCESS', conversation_id: 'c-lock' }),
+        stderr: ''
+      })
+    }
+  });
+  t.after(() => service.stop());
+
+  service.updateConfig({
+    autoSwitchEnabled: true,
+    autoSwitchScope: 'primary',
+    autoSwitchThresholdPercent: 5
+  });
+
+  const seedDir = path.join(dir, 'seed');
+  fs.mkdirSync(path.join(seedDir, 'accounts'), { recursive: true });
+  fs.writeFileSync(path.join(seedDir, 'accounts', 'a.json'), JSON.stringify({
+    email: 'a@example.com',
+    token: { access_token: 'ya29.a', refresh_token: '1//a', expiry_timestamp: futureExp }
+  }));
+  service.importDataDir(seedDir);
+  const accId = service.getState().accounts[0].id;
+
+  const firstWarmup = service.warmupAccount(accId);
+  await lookupPromise;
+
+  // While resolveAgyCliExecutable is still pending, lock must already reject overlaps and skip auto-switch
+  const overlappingWarmup = await service.warmupAccount(accId);
+  assert.equal(overlappingWarmup.ok, false);
+  assert.equal(overlappingWarmup.error, 'warmup_in_progress');
+
+  const overlappingSwitch = await service.switchAccountTo(accId, 'agy');
+  assert.equal(overlappingSwitch.ok, false);
+  assert.match(overlappingSwitch.error, /kick is already in progress/i);
+
+  const autoSwitchWhileWarming = await service.onLocalLimitsUpdated({
+    providers: [{
+      provider: 'antigravity',
+      source: 'rpc',
+      sourceDetail: 'app',
+      status: 'ok',
+      updatedAt: new Date().toISOString(),
+      accountEmail: 'a@example.com',
+      windows: [{ kind: 'session', label: 'Gemini 5-hour', usedPercent: 100, windowMinutes: 300, showMeter: true }]
+    }]
+  });
+  assert.deepEqual(autoSwitchWhileWarming, { triggered: true, skipped: 'in_flight' });
+  assert.equal(keyringReads, 0);
+  assert.equal(service.getState().lastAutoSwitch, null);
+
+  resolveCliPath('/usr/local/bin/agy');
+  const firstRes = await firstWarmup;
+  assert.equal(firstRes.ok, true);
+  assert.equal(service.getState().isWarming, false);
 });
