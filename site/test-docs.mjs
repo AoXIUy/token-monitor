@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFile, readdir, stat } from "node:fs/promises";
 import { renderReference, referenceHref, references } from "./build-docs.mjs";
 import { SCRIPT_TAG } from "./app-demo/buildAppDemo.mjs";
-import { DEMO_UPDATE_MS, demoStats, demoStatsWithThroughputAt } from "./app-demo/demoFleet.js";
+import { DEMO_UPDATE_MS, demoStats, demoStatsWithThroughputAt, homepageDemoStats } from "./app-demo/demoFleet.js";
 import { demoUsageHistory } from "./app-demo/demoHistoryData.js";
 import historyModel from "../src/electron/renderer/limits/historyModel.js";
 import tokenRate from "../src/electron/renderer/tokenRatePresentation.js";
@@ -203,6 +203,32 @@ test("generic agent prompt is readable without scripts and consistent across ent
     prompts.push(byLanguage);
   }
   assert.deepEqual(prompts[0], prompts[1]);
+});
+
+test("guide labels use the selected language on first load", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const ready = [];
+  const label = {
+    textContent: "Docs menu",
+    getAttribute: name => name === "data-i18n" ? "docs.menu" : null
+  };
+  const context = {
+    document: {
+      readyState: "interactive",
+      body: { classList: { contains: () => false } },
+      documentElement: { lang: "en" },
+      addEventListener(event, callback) { if (event === "DOMContentLoaded") ready.push(callback); },
+      querySelector: () => null,
+      querySelectorAll: selector => selector === "[data-i18n], [data-i18n-attr]" ? [label] : []
+    },
+    window: { location: { search: "", hash: "" }, navigator: { language: "ja" }, addEventListener() {} }
+  };
+  for (const script of ["app.js", "docs.js"]) {
+    runInNewContext(await readFile(new URL(`_site/${script}`, root), "utf8"), context);
+  }
+  assert.equal(ready.length, 2);
+  ready[0]();
+  assert.equal(label.textContent, "ドキュメントのメニュー");
 });
 
 test("topic navigation encodes fragment text and highlights the final Unicode section", async () => {
@@ -482,6 +508,41 @@ test("demo preview speed and burn match the dashboard across variable ticks and 
   }
 });
 
+test("homepage captures and new preview frames start from the same demo reading", () => {
+  const capture = homepageDemoStats(new Date(2026, 11, 4, 17, 15));
+  const visitorTime = new Date(2027, 0, 12, 3, 45);
+  const visitor = homepageDemoStats(visitorTime);
+  const readings = ({ stats, liveRate }) => ({
+    total: stats.periods.today.totalTokens,
+    cost: stats.periods.today.costUsd,
+    models: stats.periods.today.models,
+    speed: liveRate.speed
+  });
+
+  assert.deepEqual(readings(visitor), readings(capture));
+  assert.equal(visitor.records[0].updatedAt, visitorTime.toISOString());
+  assert.equal(visitor.records[0].periodWindows.today.key, "2027-01-12");
+
+  const next = homepageDemoStats(new Date(visitorTime.getTime() + DEMO_UPDATE_MS), DEMO_UPDATE_MS, visitor);
+  assert.ok(next.stats.periods.today.totalTokens > visitor.stats.periods.today.totalTokens);
+  assert.equal(next.rateBaselineAt, visitor.sampleAt);
+  assert.ok(next.liveRate.speed > 0);
+});
+
+test("homepage daily counters reset at the visitor's midnight", () => {
+  const opened = new Date(2026, 11, 4, 15, 0);
+  const seed = homepageDemoStats(opened);
+  const wrap = (6 * 60 + 45) * 60000;
+  const before = homepageDemoStats(new Date(+opened + wrap - DEMO_UPDATE_MS), wrap - DEMO_UPDATE_MS, seed);
+  const after = homepageDemoStats(new Date(+opened + wrap), wrap, before);
+  assert.ok(after.stats.periods.today.totalTokens > before.stats.periods.today.totalTokens);
+  assert.ok(after.liveRate.speed > 0);
+  const midnight = new Date(2026, 11, 5);
+  const nextDay = homepageDemoStats(midnight, +midnight - +opened, after);
+  assert.equal(nextDay.stats.periods.today.totalTokens, demoStats(midnight).stats.periods.today.totalTokens);
+  assert.equal(nextDay.records[0].periodWindows.today.key, "2026-12-05");
+});
+
 test("renderer bundling consumes through the actual script end tag", () => {
   const source = '<script src="demo.js"></script-extra></SCRIPT ><main></main>';
   assert.equal(source.replace(SCRIPT_TAG, ""), "<main></main>");
@@ -508,28 +569,70 @@ test("download prompts recommend macOS on Apple devices and a release chooser on
     [{}, "generic"]
   ]) {
     const documentElement = { dataset: {}, classList: { add() {} } };
-    runInNewContext(boot, { document: { documentElement }, navigator });
+    const window = { navigator, location: { search: "", hash: "" } };
+    const document = { documentElement, createElement: () => ({ setAttribute() {} }), head: { append() {} } };
+    runInNewContext(boot, { document, navigator, window, URLSearchParams, matchMedia: () => ({ matches: false }) });
     assert.equal(documentElement.dataset.platform, platform, JSON.stringify(navigator));
   }
 });
 
-test("homepage icons resolve from source stylesheets and from the Pages bundle", async () => {
+test("the homepage ships a first frame for each demo locale, size and appearance", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const languageScript = await readFile(new URL("site/scripts/language.js", root), "utf8");
+  const languages = runInNewContext(languageScript + "\nsupportedLanguages", {});
+  for (const lang of languages) {
+    for (const view of ["dashboard", "widget"]) {
+      for (const suffix of ["", "-light"]) {
+        const image = await readFile(new URL(`_site/assets/hero-${view}-${lang}${suffix}.webp`, root));
+        assert.equal(image.toString("ascii", 8, 12), "WEBP", `${view}-${lang}${suffix}`);
+      }
+    }
+  }
+});
+
+test("homepage assets resolve from source stylesheets and from the Pages bundle", async () => {
   for (const path of ["site/styles/site/foundation.css", "site/styles/site/hero.css",
     "site/styles/site/surfaces.css", "_site/site.css"]) {
     const url = new URL(path, root);
     const css = await readFile(url, "utf8");
-    const icons = [...css.matchAll(/url\("([^"]*assets\/icons\/[^"]+)"\)/g)];
-    assert.ok(icons.length > 0, path);
-    for (const [, source] of icons) assert.ok((await stat(new URL(source, url))).isFile(), source);
+    const assets = [...css.matchAll(/url\("((?:\.\.\/)*assets\/[^"]+)"\)/g)];
+    assert.ok(assets.length > 0, path);
+    for (const [, source] of assets) assert.ok((await stat(new URL(source, url))).isFile(), source);
   }
 });
 
-test("the live preview pages reuse the same versioned translation script", async () => {
+test("the Pages build loads the desktop preview through a separate module", async () => {
+  const indexUrl = new URL("_site/index.html", root);
+  const html = await readFile(indexUrl, "utf8");
+  const entry = html.match(/<script type="module" src="(islands\.js\?v=[^"]+)"><\/script>/);
+  assert.ok(entry);
+  const script = await readFile(new URL(entry[1], indexUrl), "utf8");
+  const desktop = script.match(/import\("(\.\/chunks\/LiveDesktop-[^"]+\.js)"\)/);
+  assert.ok(desktop);
+  assert.ok((await stat(new URL(desktop[1], indexUrl))).isFile());
+});
+
+test("the live preview pages preserve synchronous bootstrap and defer subsequent scripts in order", async () => {
   const scripts = new Set();
+  const headBoots = {
+    "index.html": "/index.head.js",
+    "dashboard/dashboard.html": "/dashboard-dashboard.head.js"
+  };
   for (const page of ["index.html", "dashboard/dashboard.html", "edgeDock/index.html", "limits/history.html"]) {
     const url = new URL(`_site/app/src/electron/renderer/${page}`, root);
     const html = await readFile(url, "utf8");
-    const urls = [...html.matchAll(SCRIPT_TAG)].map(match => new URL(match[1], url));
+    const tags = [...html.matchAll(SCRIPT_TAG)];
+    const urls = tags.map(match => new URL(match[1], url));
+    assert.match(urls[0].pathname, /\/bridge(?:-dock)?\.js$/, page);
+    const headBoot = headBoots[page];
+    const bootIndex = headBoot ? urls.findIndex(script => script.pathname.endsWith(headBoot)) : -1;
+    if (headBoot) {
+      assert.ok(bootIndex > 0, page);
+      assert.ok(tags[bootIndex].index < html.indexOf('<link rel="stylesheet"'), page);
+    }
+    for (const [index, tag] of tags.entries()) {
+      assert.equal(tag[0].includes('" defer>'), index !== bootIndex, tag[1]);
+    }
     const translations = urls.filter(script => script.pathname.endsWith("/i18n.js"));
     assert.equal(translations.length, 1, page);
     assert.ok(translations[0].searchParams.get("v"), page);

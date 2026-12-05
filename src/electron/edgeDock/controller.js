@@ -37,6 +37,7 @@ const {
 } = require('./geometry');
 const { shapeRectsFromPolygons } = require('./mask');
 const { createSpendTooltip } = require('./spendTooltip');
+const { historyRowKey } = require('../limits/historyIdentity');
 const { normalizeWindowsDockBackdropMode } = require('../windowsBackdropMode');
 const { normalizeEdgeDockBackdropMode } = require('../macBackdropMode');
 const { bubbleCommands, peekCommands, railCommands, refreshCommands, toPolygons, toSvgPath } = require('../renderer/edgeDock/shapes');
@@ -100,6 +101,7 @@ function createEdgeDockController(deps) {
     onRefreshLimits,
     // A quota row's own refresh button on the card: (providerId, account).
     onRefreshLimitAccount,
+    readLimitHistory,
     // The limits probes in flight, so the card's rows can spin for a refresh
     // they did not start; re-sent to a card window when it (re)loads.
     limitProbes = () => [],
@@ -114,6 +116,7 @@ function createEdgeDockController(deps) {
   const spendTooltip = createSpendTooltip({ platform, rendererDir, installNonActivatingInput, logger });
   const ready = { peek: false, rail: false, bubble: false };
   const visibleTargets = { peek: false, rail: false, bubble: false };
+  const surfaceHidden = { peek: false, rail: true, bubble: true };
   // Before macOS 26 (Darwin 25), park hidden rails and cards off every display
   // to work around flashes during Space switches, reproduced on macOS 15.6.1.
   // Keep newer systems on the existing opacity-only path. `placed` preserves
@@ -334,8 +337,12 @@ function createEdgeDockController(deps) {
     const trigger = edgeDockTriggerBounds({ workArea, displayBounds: current.bounds, side, railBounds: rail, metrics: m });
     const overshoot = edgeDockOvershootBounds({ side, triggerBounds: trigger, metrics: m });
     const zones = edgeDockHandleZones({ side, peekBounds: peek, metrics: m });
+    const height = Math.round(Math.min(bubbleHeight, maxCardHeight() ?? Infinity) * bubbleScale());
+    const historyAnchor = bubblePlaced?.cellId === cells[bubbleCell]?.id ? bubblePlaced?.historyAnchor : undefined;
     const bubble = bubbleCell !== null
-      ? edgeDockBubbleBounds({ railBounds: rail, cellIndex: bubbleCell, height: Math.round(Math.min(bubbleHeight, maxCardHeight() ?? Infinity) * bubbleScale()), workArea, side, metrics: { ...bm, bubbleWidth } })
+      ? edgeDockBubbleBounds({ railBounds: rail, cellIndex: bubbleCell, height,
+        anchorHeight: historyAnchor === undefined ? height : Math.round(historyAnchor * bubbleScale()),
+        workArea, side, metrics: { ...bm, bubbleWidth } })
       : null;
     const refresh = edgeDockRefreshBounds({ workArea, displayBounds: current.bounds, railBounds: rail, metrics: m });
     return { side, workArea, rail, peek, handle, restingHandle, trigger: floatingX === null ? trigger : null, overshoot: floatingX === null ? overshoot : null, wake: floatingX === null ? zones?.wake || null : null, approach: floatingX === null ? zones?.approach || null : null, bubble, bubbleWidth, refresh };
@@ -394,8 +401,14 @@ function createEdgeDockController(deps) {
         && (surface === 'peek' || (surface === 'rail' && refreshVisible))) {
         windows.peek?.moveTop?.();
       }
-      if (visible) unpark(surface);
-    }, afterFade: visible ? undefined : () => park(surface) });
+      if (visible) {
+        unpark(surface);
+        setSurfaceHidden(surface, false);
+      }
+    }, afterFade: visible ? undefined : () => {
+      park(surface);
+      if (!visibleTargets[surface]) setSurfaceHidden(surface, true);
+    } });
     if (platform === 'win32') reorderBackdrops();
   }
 
@@ -561,15 +574,31 @@ function createEdgeDockController(deps) {
     return { ...layout, tops: toPage(layout.tops), heights: toPage(layout.heights), length: layout.length / scale };
   }
 
-  function updateGlassAppearance() {
+  function glassVisible(surface) {
+    return (surface !== 'peek' || peekMode === 'refresh') && !surfaceHidden[surface];
+  }
+
+  function syncSurfaceGlass(surface) {
+    const glass = glasses[surface];
+    if (!glass) return;
     const wanted = liquidGlass();
-    for (const surface of SURFACES) {
-      try {
-        glasses[surface]?.update({ dark: wanted?.dark !== false, style: wanted?.style, tintOpacity: wanted?.tintOpacity, tintBackground: wanted?.tintBackground, visible: surface !== 'peek' || peekMode === 'refresh' });
-      } catch (error) {
-        logger(`[edge-dock] ${surface} Liquid Glass appearance failed: ${error.message}`);
-      }
+    try {
+      glass.update({ dark: wanted?.dark !== false, style: wanted?.style, tintOpacity: wanted?.tintOpacity, tintBackground: wanted?.tintBackground, visible: glassVisible(surface) });
+    } catch (error) {
+      logger(`[edge-dock] ${surface} Liquid Glass appearance failed: ${error.message}`);
     }
+  }
+
+  function updateGlassAppearance() {
+    for (const surface of SURFACES) syncSurfaceGlass(surface);
+  }
+
+  function setSurfaceHidden(surface, hidden, force = false) {
+    const next = hidden === true;
+    const changed = surfaceHidden[surface] !== next;
+    surfaceHidden[surface] = next;
+    if (force || changed) syncSurfaceGlass(surface);
+    if ((force || changed) && ready[surface]) send(surface, 'edgeDock:visibility', { hidden: next });
   }
 
   function resolvedThemeColors() {
@@ -708,6 +737,7 @@ function createEdgeDockController(deps) {
         if (surface === 'bubble') spendTooltip.close();
         windows[surface] = null;
         ready[surface] = false;
+        surfaceHidden[surface] = surface !== 'peek';
         if (Object.hasOwn(parked, surface)) parked[surface] = false;
         onWebSurfaceChanged();
       }
@@ -752,7 +782,7 @@ function createEdgeDockController(deps) {
     const glass = glasses[surface];
     const wanted = liquidGlass();
     try {
-      glass.update({ dark: wanted?.dark !== false, style: wanted?.style, tintOpacity: wanted?.tintOpacity, tintBackground: wanted?.tintBackground, shape: { commands, width, height } });
+      glass.update({ dark: wanted?.dark !== false, style: wanted?.style, tintOpacity: wanted?.tintOpacity, tintBackground: wanted?.tintBackground, visible: glassVisible(surface), shape: { commands, width, height } });
       return true;
     } catch (error) {
       logger(`[edge-dock] ${surface} Liquid Glass shape failed: ${error.message}`);
@@ -777,6 +807,7 @@ function createEdgeDockController(deps) {
       windows[surface] = null;
       ready[surface] = false;
       visibleTargets[surface] = false;
+      surfaceHidden[surface] = surface !== 'peek';
       lastSent[surface] = '';
       if (alive(win)) {
         cancelFade(win);
@@ -1029,7 +1060,7 @@ function createEdgeDockController(deps) {
         nativeMaterial.peek = true;
         try {
           if (!glasses.peek) glasses.peek = createGlass(win);
-          glasses.peek.update({ dark: liquidGlass()?.dark !== false, style: liquidGlass()?.style, tintOpacity: liquidGlass()?.tintOpacity, tintBackground: liquidGlass()?.tintBackground, visible: true });
+          glasses.peek.update({ dark: liquidGlass()?.dark !== false, style: liquidGlass()?.style, tintOpacity: liquidGlass()?.tintOpacity, tintBackground: liquidGlass()?.tintBackground, visible: glassVisible('peek') });
         } catch (error) {
           logger(`[edge-dock] refresh Liquid Glass unavailable: ${error.message}`);
           disposeGlass('peek');
@@ -1137,7 +1168,7 @@ function createEdgeDockController(deps) {
     render('bubble');
     render('rail');
     const cellId = cells[cellIndex]?.id;
-    if (cellId && bubblePlaced?.cellId === cellId) {
+    if (cellId && bubblePlaced?.cellId === cellId && bubblePlaced.historyAnchor === undefined) {
       bubbleHeight = bubblePlaced.height;
       placeBubble();
     }
@@ -1162,6 +1193,7 @@ function createEdgeDockController(deps) {
     const bubble = windows.bubble;
     const hadCell = bubbleCell !== null;
     bubbleCell = null;
+    if (bubblePlaced?.historyAnchor !== undefined) bubblePlaced = null;
     if (hadCell) render('rail');
     if (!alive(bubble) || !bubbleVisible) return;
     bubbleVisible = false;
@@ -1200,7 +1232,7 @@ function createEdgeDockController(deps) {
     const keys = ['x', 'y', 'width', 'height', 'tailY'];
     if (bubbleMotion && keys.every(key => bubbleMotion.to[key] === target[key])) return;
     // Retarget from the painted frame, never from the previous destination.
-    // Only switches animate; live data/size updates on the same card stay direct.
+    // Card switches and history transitions animate. Live size updates stay direct at rest.
     const from = bubbleFrame || target;
     const moving = bubbleVisible && (animate || bubbleMotion) && !prefersReducedMotion() && !bubbleShapeFailed
       && keys.some(key => from[key] !== target[key]);
@@ -1393,6 +1425,7 @@ function createEdgeDockController(deps) {
       if (platform === 'darwin') windows[surface].setBackgroundColor('#00000000');
       ready[surface] = true;
       render(surface);
+      setSurfaceHidden(surface, surfaceHidden[surface], true);
       if (surface === 'bubble') send('bubble', 'edgeDock:limitProbes', limitProbes());
     });
     // Clicks no longer pin the rail: that state had no clear meaning next to
@@ -1498,8 +1531,13 @@ function createEdgeDockController(deps) {
       // Store the clamped height: reopening this card restores it verbatim, so
       // keeping the raw value here would place a card taller than the work area.
       const switched = bubblePlaced?.cellId !== cellId;
-      bubblePlaced = { cellId, height: bubbleHeight };
-      placeBubble({ animate: switched });
+      // Grow from the original top when there is room below the quota card.
+      const wasExpanded = !switched && bubblePlaced.historyAnchor !== undefined;
+      const historyAnchor = !switched && payload.historyExpanded === true
+        ? bubblePlaced.historyAnchor ?? bubblePlaced.height : undefined;
+      bubblePlaced = { cellId, height: bubbleHeight, ...(historyAnchor === undefined ? {} : { historyAnchor }) };
+      const expanded = historyAnchor !== undefined;
+      placeBubble({ animate: switched || wasExpanded !== expanded || (expanded && payload.historyAnimating === true) });
       render('bubble');
     });
     ipcMain.on('edgeDock:showSpendTooltip', (event, payload) => {
@@ -1511,6 +1549,26 @@ function createEdgeDockController(deps) {
     });
     ipcMain.on('edgeDock:hideSpendTooltip', event => {
       if (surfaceFor(event.sender) === 'bubble') spendTooltip.close();
+    });
+    ipcMain.removeHandler('edgeDock:readLimitHistory');
+    ipcMain.handle('edgeDock:readLimitHistory', async (event, request) => {
+      if (!readLimitHistory || surfaceFor(event.sender) !== 'bubble' || typeof request?.key !== 'string' || request.key.length > 2048) return null;
+      const { key, cellId, reveal, interactive } = request;
+      const currentAccount = () => {
+        const cell = cells[bubbleCell];
+        const mode = settings().edgeDockHistoryOpenMode;
+        return bubbleVisible && bubbleReveal === reveal && cell?.id === cellId && cell.kind === 'provider'
+          && mode !== 'off' && (mode !== 'click' || interactive === true)
+          && cell.accounts.some(({ record }) => record && historyRowKey(record) === key);
+      };
+      if (!currentAccount()) return null;
+      try {
+        const history = await readLimitHistory(key);
+        return currentAccount() ? history : null;
+      } catch (error) {
+        logger(`[edge-dock] quota history read failed: ${error.message}`);
+        return null;
+      }
     });
     ipcMain.on('edgeDock:toggleRateMode', (event) => {
       if (surfaceFor(event.sender) !== 'bubble') return;
@@ -1745,6 +1803,11 @@ function createEdgeDockController(deps) {
       for (const surface of SURFACES) render(surface);
     },
     isRunning: () => running,
+    notifyHistoryChanged() {
+      if (bubbleVisible && cells[bubbleCell]?.kind === 'provider' && settings().edgeDockHistoryOpenMode !== 'off') {
+        send('bubble', 'edgeDock:limitHistoryChanged');
+      }
+    },
     limitsVisible: () => running && (alwaysVisible() || railVisible || bubbleVisible),
     webSurface: (host) => {
       const kind = ['rail', 'bubble'].find(key => windows[key]?.webContents === host);
