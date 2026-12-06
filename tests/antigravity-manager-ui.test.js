@@ -119,7 +119,7 @@ test('main window limitsToolsBar hides in every non-limits path and limits-tool-
   assert.match(btnRule, /border:\s*1px solid var\(--line\)/);
   assert.match(btnRule, /rgba\(var\(--overlay-rgb\)/);
   assert.match(css, /\.footer-ag-manager-button:focus-visible\s*\{/);
-  assert.match(css, /\.footer:has\(\.footer-update-actions\.is-disclosed\) \.live-token-rate/);
+  assert.match(css, /\.footer:has\(\.footer-update-actions\.is-disclosed\) (?:\.live-token-rate|:is\(\.live-token-rate,\s*\.live-token-rate-card\))/);
 
   const hidePeriodFn = extractFunction(app, 'function hidePeriodContentForMessage(', '\nfunction periodMenuButtons(');
   assert.match(hidePeriodFn, /els\.limitsToolsBar\?\.classList\.add\('hidden'\)/);
