@@ -1459,3 +1459,188 @@ test('omitted Antigravity quota source defaults to CLI-only and skips RPC and OA
   assert.deepEqual(runtime.getSnapshot().providers.map(row => row.source), ['cli']);
   assert.equal(runtime.getSnapshot().providers[0].windows[0].remainingPercent, 75);
 });
+
+test('Antigravity legacy CLI timeouts back off to avoid browser OAuth popup storms and clear on settings change', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-agy-timeout-'));
+  fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy'), '');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let nowMs = Date.parse('2026-12-09T21:40:00Z');
+  let nextTimerId = 1;
+  const timers = new Map();
+  const clock = {
+    now: () => nowMs,
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, { at: nowMs + Math.max(0, Number(delay) || 0), delay: Math.max(0, Number(delay) || 0), fn });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    advance(ms) {
+      const target = nowMs + ms;
+      while (true) {
+        let next = null;
+        for (const [id, timer] of timers) {
+          if (timer.at <= target && (!next || timer.at < next.at)) next = { id, ...timer };
+        }
+        if (!next) break;
+        timers.delete(next.id);
+        nowMs = next.at;
+        next.fn();
+      }
+      nowMs = target;
+    }
+  };
+
+  let shouldTimeOut = true;
+  let usageCalls = 0;
+  const retryEvents = [];
+  const report = JSON.stringify({
+    status: 'SUCCESS', num_turns: 0,
+    command: { data: { groups: [{ name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 0.8 }] }] } }
+  });
+
+  const runtime = createLimitsRuntime({ limitProviders: ['antigravity'], antigravityQuotaSource: 'cli' }, {
+    autoStart: false,
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    random: () => 0,
+    env: { PATH: dir },
+    onEvent(event) {
+      if (event.type === 'retry-scheduled') retryEvents.push(event);
+    },
+    execFile(_command, args, options, callback) {
+      if (args[0] === '--version') {
+        queueMicrotask(() => callback(null, '1.5.3'));
+        return { kill: () => {} };
+      }
+      usageCalls += 1;
+      assert.deepEqual(args, ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull]);
+      queueMicrotask(() => {
+        if (shouldTimeOut) {
+          callback(Object.assign(new Error('CLI timed out'), { killed: true, signal: options.killSignal }));
+        } else {
+          callback(null, report);
+        }
+      });
+      return { kill: () => {} };
+    }
+  });
+  t.after(() => runtime.stop());
+
+  await runtime.refresh({ provider: 'antigravity' }, 'startup');
+  assert.equal(usageCalls, 1);
+  assert.equal(retryEvents.length, 1);
+  assert.equal(retryEvents[0].delayMs, 5 * 60_000);
+  assert.equal(retryEvents[0].retryAfter, true);
+  assert.deepEqual(runtime.getDiagnostics().providers[0].lastFailureDetail.failures, [
+    { source: 'cli', kind: 'timeout' }
+  ]);
+
+  // Background ticks during the 5-minute cooldown must not respawn legacy agy.
+  const deferredTick = await runtime.refresh({ provider: 'antigravity' }, 'interval');
+  assert.equal(deferredTick.deferred, true);
+  assert.equal(usageCalls, 1);
+
+  // Second consecutive timeout escalates to 15 minutes.
+  clock.advance(5 * 60_000);
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(usageCalls, 2);
+  assert.equal(retryEvents.length, 2);
+  assert.equal(retryEvents[1].delayMs, 15 * 60_000);
+
+  // Updating proxy settings clears cooldown immediately and recovers.
+  shouldTimeOut = false;
+  await runtime.refresh({ provider: 'antigravity' }, 'settings-change');
+  assert.equal(usageCalls, 3);
+  assert.equal(runtime.getSnapshot().providers[0].status, 'ok');
+  assert.equal(runtime.getSnapshot().providers[0].windows[0].remainingPercent, 80);
+});
+
+test('Antigravity auto mode skips legacy CLI during timeout cooldown while local RPC keeps serving', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-agy-auto-cooldown-'));
+  fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy'), '');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let nowMs = Date.parse('2026-12-09T21:40:00Z');
+  let cliUsageCalls = 0;
+  let rpcCalls = 0;
+
+  const runtime = createLimitsRuntime({ limitProviders: ['antigravity'], antigravityQuotaSource: 'auto' }, {
+    autoStart: false,
+    autoRetry: false,
+    now: () => nowMs,
+    env: { PATH: dir },
+    execFile(_command, args, options, callback) {
+      if (args[0] === '--version') {
+        queueMicrotask(() => callback(null, '1.5.3'));
+        return { kill: () => {} };
+      }
+      cliUsageCalls += 1;
+      queueMicrotask(() => callback(Object.assign(new Error('CLI timed out'), { killed: true, signal: options.killSignal })));
+      return { kill: () => {} };
+    },
+    antigravityProbe: async () => {
+      rpcCalls += 1;
+      return {
+        accountEmail: 'user@example.com',
+        sourceDetail: 'app',
+        sourceKey: 'rpc-1',
+        windows: [{ name: 'Gemini weekly', kind: 'weekly', remainingFraction: 0.7 }]
+      };
+    }
+  });
+  t.after(() => runtime.stop());
+
+  await runtime.refresh({ provider: 'antigravity' }, 'interval');
+  assert.equal(cliUsageCalls, 1);
+  assert.equal(rpcCalls, 1);
+  assert.equal(runtime.getSnapshot().providers[0].source, 'rpc');
+
+  // One minute later, background refresh skips spawning timed-out legacy CLI.
+  nowMs += 60_000;
+  await runtime.refresh({ provider: 'antigravity' }, 'interval');
+  assert.equal(cliUsageCalls, 1);
+  assert.equal(rpcCalls, 2);
+
+  // Once the 5-minute cooldown expires, CLI is probed again.
+  nowMs += 4 * 60_000;
+  await runtime.refresh({ provider: 'antigravity' }, 'interval');
+  assert.equal(cliUsageCalls, 2);
+  assert.equal(rpcCalls, 3);
+});
+
+test('Antigravity modern CLI (1.5.22+) timeouts use a 60s initial cooldown floor', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-agy-modern-timeout-'));
+  fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy'), '');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const retryEvents = [];
+  const runtime = createLimitsRuntime({ limitProviders: ['antigravity'], antigravityQuotaSource: 'cli' }, {
+    autoStart: false,
+    random: () => 0,
+    env: { PATH: dir },
+    onEvent(event) {
+      if (event.type === 'retry-scheduled') retryEvents.push(event);
+    },
+    execFile(_command, args, options, callback) {
+      if (args[0] === '--version') {
+        queueMicrotask(() => callback(null, '1.5.22'));
+        return { kill: () => {} };
+      }
+      assert.deepEqual(args, ['usage', '--json']);
+      queueMicrotask(() => callback(Object.assign(new Error('CLI timed out'), { killed: true, signal: options.killSignal })));
+      return { kill: () => {} };
+    }
+  });
+  t.after(() => runtime.stop());
+
+  await runtime.refresh({ provider: 'antigravity' }, 'startup');
+  assert.equal(retryEvents.length, 1);
+  assert.equal(retryEvents[0].delayMs, 60_000);
+  assert.equal(retryEvents[0].retryAfter, true);
+});

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { createLimitsCliEnvironment } = require('../../src/electron/limits/cliEnvironment');
+const { createLimitsCliEnvironment, parseWindowsSystemProxy } = require('../../src/electron/limits/cliEnvironment');
 const { createLimitsRuntime } = require('../../src/shared/limits/runtime');
 
 const staticProxy = `<dictionary> {
@@ -26,6 +26,14 @@ const staticProxy = `<dictionary> {
     }
   }
 }`;
+
+const windowsStaticProxy = [
+  'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+  '    ProxyEnable    REG_DWORD    0x1',
+  '    ProxyServer    REG_SZ    127.0.0.1:7890',
+  '    ProxyOverride    REG_SZ    localhost;127.*;10.*;172.16.*;192.168.*;*.local;<local>',
+  '    AutoConfigURL    REG_SZ    '
+].join('\r\n');
 
 test('quota child proxy follows app, environment, then fixed macOS settings', async () => {
   let settings = { proxyUrl: '127.0.0.1:1234', noProxy: '*.example.net:443' };
@@ -70,11 +78,63 @@ test('invalid app proxies block quota traffic and Windows receives one casing', 
   const resolve = createLimitsCliEnvironment({
     getSettings: () => ({ proxyUrl: 'socks5://invalid', noProxy: '*' }),
     platform: 'win32',
-    readMacProxy: () => assert.fail('macOS lookup on Windows')
+    readMacProxy: () => assert.fail('macOS lookup on Windows'),
+    readWindowsProxy: () => assert.fail('Windows system lookup when app proxy is set')
   });
   assert.deepEqual(await resolve({ Path: 'fixture', https_proxy: 'http://ambient:3', NO_PROXY: 'ambient' }), {
     Path: 'fixture', HTTP_PROXY: 'http://proxy.invalid:1', HTTPS_PROXY: 'http://proxy.invalid:1', NO_PROXY: '*'
   });
+});
+
+test('quota child proxy reads fixed Windows system proxy settings when app and env proxies are empty', async () => {
+  let settings = { proxyUrl: '127.0.0.1:1234' };
+  let winReads = 0;
+  const resolve = createLimitsCliEnvironment({
+    getSettings: () => settings,
+    platform: 'win32',
+    readMacProxy: () => assert.fail('macOS lookup on Windows'),
+    readWindowsProxy: async () => { winReads++; return windowsStaticProxy; }
+  });
+  const fromApp = await resolve({ Path: 'C:\\Windows\\System32' });
+  assert.equal(fromApp.HTTP_PROXY, 'http://127.0.0.1:1234');
+  assert.equal(fromApp.http_proxy, undefined);
+  assert.equal(winReads, 0);
+
+  settings = {};
+  const fromEnv = Object.freeze({ Path: 'C:\\Windows\\System32', HTTPS_PROXY: 'http://env:8080' });
+  assert.equal(await resolve(fromEnv), fromEnv);
+  assert.equal(winReads, 0);
+
+  const fromWin = await resolve({ Path: 'C:\\Windows\\System32', no_proxy: 'shell.example' });
+  assert.equal(winReads, 1);
+  assert.equal(fromWin.HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(fromWin.HTTPS_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(fromWin.http_proxy, undefined);
+  assert.equal(fromWin.https_proxy, undefined);
+  assert.equal(fromWin.no_proxy, undefined);
+  const bypasses = fromWin.NO_PROXY.split(',');
+  assert.deepEqual(bypasses.slice(0, 7), ['shell.example', 'localhost', '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/16', '192.168.0.0/16', '.local']);
+  assert.ok(bypasses.includes('loopback'));
+  assert.ok(!bypasses.includes('<local>'));
+  assert.equal((await resolve({ NO_PROXY: '*' })).NO_PROXY, '*');
+});
+
+test('parseWindowsSystemProxy handles per-scheme servers, disabled state, PAC, and invalid values', () => {
+  const perScheme = parseWindowsSystemProxy([
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    '    ProxyEnable    REG_DWORD    0x1',
+    '    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=https://[::1]:7891;socks=127.0.0.1:7892',
+    '    ProxyOverride    REG_SZ    *.corp.internal;192.168.1.*;http://ignored;bad*host;<local>'
+  ].join('\r\n'));
+  assert.equal(perScheme.httpProxy, 'http://127.0.0.1:7890');
+  assert.equal(perScheme.httpsProxy, 'https://[::1]:7891');
+  assert.deepEqual(perScheme.noProxy.split(',').slice(0, 2), ['.corp.internal', '192.168.1.0/24']);
+  assert.doesNotMatch(perScheme.noProxy, /ignored|bad\*host|<local>/);
+
+  assert.equal(parseWindowsSystemProxy('    ProxyEnable    REG_DWORD    0x0\r\n    ProxyServer    REG_SZ    127.0.0.1:7890'), null);
+  assert.equal(parseWindowsSystemProxy(`${windowsStaticProxy}\r\n    AutoConfigURL    REG_SZ    http://127.0.0.1:7890/pac.js`), null);
+  assert.equal(parseWindowsSystemProxy('    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    socks=127.0.0.1:1080'), null);
+  assert.equal(parseWindowsSystemProxy('    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    http://user:pass@127.0.0.1:7890'), null);
 });
 
 test('PAC is left to the CLI and a cancelled system lookup cannot start a quota child', async () => {
@@ -125,4 +185,37 @@ test('the Antigravity Limits runtime passes resolved proxies to the real quota s
   await runtime.refresh({ provider: 'antigravity' }, 'settings-change');
   assert.equal(envs[3].HTTPS_PROXY, expected);
   assert.equal(parent.HTTPS_PROXY, 'http://shell:1');
+});
+
+test('the Antigravity Limits runtime injects Windows system proxy into the quota subprocess when unset', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-agy-win-proxy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy'), '');
+  const envs = [];
+  const runtime = createLimitsRuntime({ limitProviders: ['antigravity'], antigravityQuotaSource: 'cli' }, {
+    env: { PATH: dir },
+    autoStart: false,
+    autoRetry: false,
+    resolveLimitsCliEnv: createLimitsCliEnvironment({
+      getSettings: () => ({}),
+      platform: 'win32',
+      readWindowsProxy: async () => windowsStaticProxy
+    }),
+    execFile(_command, args, options, cb) {
+      envs.push(options.env);
+      return execFile(process.execPath, ['-e', `
+        if (process.env.HTTP_PROXY !== 'http://127.0.0.1:7890' || process.env.HTTPS_PROXY !== 'http://127.0.0.1:7890') process.exit(2);
+        const report = { status: 'SUCCESS', num_turns: 0, command: { data: { groups: [
+          { name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 0.85 }] }
+        ] } } };
+        console.log(process.argv[1] === '--version' ? '1.5.3' : JSON.stringify(report));
+      `, '--', args[0]], options, cb);
+    }
+  });
+  t.after(() => runtime.stop());
+  await runtime.refresh({ provider: 'antigravity' }, 'manual');
+  assert.equal(runtime.getSnapshot().providers[0].windows[0]?.remainingPercent, 85);
+  assert.equal(envs[1].HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(envs[1].HTTPS_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(envs[1].https_proxy, undefined);
 });

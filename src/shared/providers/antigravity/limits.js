@@ -112,6 +112,48 @@ function antigravityAccountError(account, error, nowMs) {
 
 const RPC_SOURCE_BINDINGS_STATE_KEY = 'antigravity.rpc-source-bindings';
 const RPC_SOURCE_BINDINGS_MAX_ENTRIES = 16;
+const CLI_TIMEOUT_COOLDOWN_STATE_KEY = 'antigravity.cli-timeout-cooldown';
+// Legacy `-p /usage` (< 1.5.22) can fall back to interactive browser OAuth when
+// silent auth fails, so a timeout backs off past the 5s default retry floor to
+// prevent a browser-tab popup storm.
+const LEGACY_CLI_TIMEOUT_BACKOFF_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000];
+const CLI_TIMEOUT_BACKOFF_MS = [60_000, 2 * 60_000, 5 * 60_000, 15 * 60_000];
+const CLI_COOLDOWN_BYPASS_REASONS = new Set([
+  'manual',
+  'enabled',
+  'login',
+  'provider-added',
+  'settings-change',
+  'credential-change',
+  'credential-edit',
+  'credential-save'
+]);
+
+function cliTimeoutState(deps) {
+  if (!(deps.providerRuntimeState instanceof Map)) return null;
+  return deps.providerRuntimeState.get(CLI_TIMEOUT_COOLDOWN_STATE_KEY) || null;
+}
+
+function clearCliTimeoutCooldown(deps) {
+  if (deps.providerRuntimeState instanceof Map) {
+    deps.providerRuntimeState.delete(CLI_TIMEOUT_COOLDOWN_STATE_KEY);
+  }
+}
+
+function recordCliTimeoutCooldown(error, nowMs, deps) {
+  const previous = cliTimeoutState(deps);
+  const count = (previous?.consecutiveTimeouts || 0) + 1;
+  const schedule = error?.cliLegacyPrintMode ? LEGACY_CLI_TIMEOUT_BACKOFF_MS : CLI_TIMEOUT_BACKOFF_MS;
+  const delayMs = schedule[Math.min(count - 1, schedule.length - 1)];
+  if (deps.providerRuntimeState instanceof Map) {
+    deps.providerRuntimeState.set(CLI_TIMEOUT_COOLDOWN_STATE_KEY, {
+      consecutiveTimeouts: count,
+      until: nowMs + delayMs,
+      legacyPrintMode: Boolean(error?.cliLegacyPrintMode)
+    });
+  }
+  return delayMs;
+}
 
 // A process kind can expose several sources across app restarts. Remember which
 // source produced each account's reading so an authentication rejection clears
@@ -189,17 +231,36 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
   if (quotaSource === 'cli' || (quotaSource === 'auto' && accounts.length === 0 && !scope)) {
     const readCli = deps.antigravityCliQuota || readAntigravityCliQuota;
     let cliStatus = 'notConfigured';
-    try {
-      const cli = await readCli(deps);
-      if (cli) {
-        const reading = mapAntigravitySnapshot(cli, { nowMs, source: 'cli', deviceId: options.deviceId });
-        const removals = retireLocalSource(reading, 'cli');
-        return removals.length ? [reading, ...removals] : reading;
+    const bypassCooldown = CLI_COOLDOWN_BYPASS_REASONS.has(String(deps.limitRefreshReason || ''));
+    if (bypassCooldown) clearCliTimeoutCooldown(deps);
+    const activeCooldown = !bypassCooldown ? cliTimeoutState(deps) : null;
+    const cooldownRemainingMs = activeCooldown && activeCooldown.until > nowMs
+      ? activeCooldown.until - nowMs
+      : 0;
+    if (cooldownRemainingMs > 0) {
+      cliStatus = 'unavailable';
+      deps.noteLimitRetryAfter?.(cooldownRemainingMs);
+    } else {
+      try {
+        const cli = await readCli(deps);
+        clearCliTimeoutCooldown(deps);
+        if (cli) {
+          const reading = mapAntigravitySnapshot(cli, { nowMs, source: 'cli', deviceId: options.deviceId });
+          const removals = retireLocalSource(reading, 'cli');
+          return removals.length ? [reading, ...removals] : reading;
+        }
+      } catch (error) {
+        if (deps.signal?.aborted) throw error;
+        deps.noteLimitFailure?.(error, { source: 'cli' });
+        cliStatus = providerStatusFromError(error);
+        if (error?.cliTimedOut) {
+          const failureNowMs = (deps.now || Date.now)();
+          const delayMs = recordCliTimeoutCooldown(error, failureNowMs, deps);
+          deps.noteLimitRetryAfter?.(delayMs);
+        } else {
+          clearCliTimeoutCooldown(deps);
+        }
       }
-    } catch (error) {
-      if (deps.signal?.aborted) throw error;
-      deps.noteLimitFailure?.(error, { source: 'cli' });
-      cliStatus = providerStatusFromError(error);
     }
     const previousCli = previousRows.find(row => row.provider === 'antigravity'
       && row.source === 'cli' && row.windows?.length);

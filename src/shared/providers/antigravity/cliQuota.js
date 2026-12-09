@@ -41,6 +41,30 @@ function findAgy(env) {
     .find(file => fs.existsSync(file));
 }
 
+/** @param {unknown} error */
+function isCliTimeoutError(error) {
+  if (!error || typeof error !== 'object') return false;
+  const err = /** @type {{ code?: unknown, killed?: unknown, signal?: unknown }} */ (error);
+  return err.code === 'REQUEST_TIMEOUT'
+    || err.code === 'ETIMEDOUT'
+    || (Boolean(err.killed) && err.signal === 'SIGKILL');
+}
+
+/**
+ * @param {Error & { code?: string | number | null, killed?: boolean, signal?: NodeJS.Signals | null, cliTimedOut?: boolean, cliLegacyPrintMode?: boolean }} error
+ * @param {boolean} [legacyPrintMode]
+ */
+function annotateCliTimeout(error, legacyPrintMode = false) {
+  /** @type {Error & { code?: string | number | null, killed?: boolean, signal?: NodeJS.Signals | null, cliTimedOut?: boolean, cliLegacyPrintMode?: boolean }} */
+  const target = Object.isExtensible(error)
+    ? error
+    : Object.assign(new Error(error.message, { cause: error }), { killed: true, signal: /** @type {NodeJS.Signals} */ ('SIGKILL') });
+  if (!target.code) target.code = 'REQUEST_TIMEOUT';
+  target.cliTimedOut = true;
+  if (legacyPrintMode) target.cliLegacyPrintMode = true;
+  return target;
+}
+
 /** @param {string} command @param {string[]} args @param {number} timeout @param {CliDeps} deps */
 function runAgy(command, args, timeout, deps) {
   if (deps.signal?.aborted) return Promise.reject(abortError(deps.signal));
@@ -56,7 +80,7 @@ function runAgy(command, args, timeout, deps) {
     }, (error, stdout) => {
       deps.signal?.removeEventListener('abort', onAbort);
       if (deps.signal?.aborted) reject(abortError(deps.signal));
-      else if (error) reject(error);
+      else if (error) reject(isCliTimeoutError(error) ? annotateCliTimeout(error) : error);
       else resolve(stdout);
     });
     const onAbort = () => child.kill('SIGKILL');
@@ -79,10 +103,19 @@ async function readAntigravityCliQuota(deps = {}) {
   const [major, minor, patch] = match.slice(1).map(Number);
   // Older versions can interpret /usage as a model prompt.
   if (major < 1 || (major === 1 && (minor < 1 || (minor === 1 && patch < 11)))) return null;
-  const usageArgs = major > 1 || minor > 5 || (minor === 5 && patch >= 22)
-    ? ['usage', '--json']
-    : ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull];
-  const stdout = await runAgy(command, usageArgs, 20_000, cliDeps);
+  const legacyPrintMode = !(major > 1 || minor > 5 || (minor === 5 && patch >= 22));
+  const usageArgs = legacyPrintMode
+    ? ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull]
+    : ['usage', '--json'];
+  let stdout;
+  try {
+    stdout = await runAgy(command, usageArgs, 20_000, cliDeps);
+  } catch (error) {
+    if (!deps.signal?.aborted && isCliTimeoutError(error)) {
+      throw annotateCliTimeout(/** @type {Error} */ (error), legacyPrintMode);
+    }
+    throw error;
+  }
   const reading = parseCliUsage(stdout);
   if (!reading) throw new Error('Antigravity CLI returned no usable quota');
   return reading;

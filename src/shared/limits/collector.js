@@ -213,9 +213,11 @@ async function probeLimitProvider(provider, options = {}, context = {}, deps = {
       ...deps,
       fetch: createProbeFetch(resolveProviderFetch(provider, deps), { ...context, signal }, deps),
       signal,
+      ...(context.reason ? { limitRefreshReason: context.reason } : {}),
       // Diagnostic-only: a provider that turns a caught failure into a row
       // (one account of several, a fallback source) reports the cause here.
-      ...(context.onFailure ? { noteLimitFailure: context.onFailure } : {})
+      ...(context.onFailure ? { noteLimitFailure: context.onFailure } : {}),
+      ...(context.onRetryAfter ? { noteLimitRetryAfter: context.onRetryAfter } : {})
     });
     const entry = limitProviderEntry(provider);
     const products = [...new Set((entry?.sources || []).flatMap(source => source.products))];
