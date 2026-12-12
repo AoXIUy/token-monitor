@@ -8,6 +8,16 @@ const {
   createAntigravityManagerScheduler
 } = require('../src/electron/antigravityManager/scheduler');
 
+function waitWithKeepalive(promise, timeoutMs = 2000) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 test('DEFAULT_CONFIG disables both startupRefresh and autoRefresh with 10-minute default interval', () => {
   assert.equal(DEFAULT_CONFIG.startupRefresh, false);
   assert.equal(DEFAULT_CONFIG.autoRefresh, false);
@@ -50,7 +60,7 @@ test('scheduler skips startup refresh when startupRefresh is false and triggers 
     startupDelayMs: 5
   });
   onScheduler.start();
-  await startupDone;
+  await waitWithKeepalive(startupDone);
   onScheduler.stop();
   assert.deepEqual(startupReasons, ['startup']);
 });
@@ -97,7 +107,7 @@ test('scheduler keeps lastRefreshTimestamp=0 at start and notifies onRefreshStat
   scheduler.start();
   // Before any actual refresh completes, lastRefreshAt must stay 0 (not app launch time)
   assert.equal(scheduler.getLastRefreshTimestamp(), 0);
-  await refreshFinished;
+  await waitWithKeepalive(refreshFinished);
   scheduler.stop();
 
   assert.deepEqual(observed, [

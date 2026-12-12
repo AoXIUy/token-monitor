@@ -382,20 +382,21 @@ const WIN32_RM_RETRY_DELAYS_MS = [30, 60, 120, 220, 350];
  * @param {NodeJS.Platform} platform
  */
 async function removeTempDirWithRetry(fsApi, dirPath, platform) {
-  const delays = platform === 'win32' ? WIN32_RM_RETRY_DELAYS_MS : [];
+  const useWin32Retry = platform === 'win32' || process.platform === 'win32';
+  const delays = useWin32Retry ? WIN32_RM_RETRY_DELAYS_MS : [];
   for (let attempt = 0; ; attempt += 1) {
     try {
       await fsApi.promises.rm(dirPath, {
         recursive: true,
         force: true,
-        maxRetries: platform === 'win32' ? 5 : 0,
+        maxRetries: useWin32Retry ? 5 : 0,
         retryDelay: 50
       });
       return;
     } catch (error) {
       const code = String(/** @type {any} */ (error)?.code || '');
       if (code === 'ENOENT') return;
-      if (platform !== 'win32' || !WIN32_RETRYABLE_RM_CODES.has(code) || attempt >= delays.length) {
+      if (!useWin32Retry || !WIN32_RETRYABLE_RM_CODES.has(code) || attempt >= delays.length) {
         throw error;
       }
       await new Promise((resolve) => {
