@@ -1,6 +1,7 @@
 // @ts-check
 'use strict';
 
+const crypto = require('node:crypto');
 const { ensureFreshToken } = require('./oauth');
 const { normalizeSubscriptionTier } = require('../../shared/antigravityManagerProtocol');
 
@@ -23,6 +24,44 @@ const QUOTA_API_ENDPOINTS = Object.freeze([
 const QUOTA_SUMMARY_ENDPOINTS = Object.freeze([
   'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
   'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary'
+]);
+
+const BAN_PROBE_ENDPOINTS = Object.freeze([
+  'https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent',
+  'https://cloudcode-pa.googleapis.com/v1internal:generateContent'
+]);
+
+// Fallback ban-probe model when no live background model can be resolved from fetchAvailableModels.
+const BAN_PROBE_MODEL = 'gemini-3.8-flash-low';
+const BAN_PROBE_NORMAL_COOLDOWN_SECONDS = 21_600;
+const BAN_PROBE_BANNED_COOLDOWN_SECONDS = 3_600;
+
+const LOCATION_UNSUPPORTED_PHRASES = Object.freeze([
+  'user location is not supported',
+  'location not supported',
+  'location is not supported',
+  'location not allowed',
+  'unsupported_location'
+]);
+
+const VALIDATION_CHALLENGE_PHRASES = Object.freeze([
+  'validation_required',
+  'validation_url',
+  'verify your account',
+  'further action is required'
+]);
+
+const ACCOUNT_INELIGIBLE_PHRASES = Object.freeze([
+  'not eligible for antigravity',
+  'not eligible for gemini code assist'
+]);
+
+const BAN_SEMANTIC_REASON_MARKERS = Object.freeze([
+  'violation',
+  'suspend',
+  'account_disabled',
+  'user_disabled',
+  'ban'
 ]);
 
 const BAN_REASON_CODES = Object.freeze([
@@ -125,7 +164,181 @@ function shouldTryNextEndpointForUrl(status, url) {
 }
 
 /**
- * Classify 403 body into validation, model-scoped, or high-confidence account ban.
+ * Detect upstream location/region restriction 403s (proxy exit IP issue, not an account ban).
+ * @param {string} bodyText
+ * @returns {boolean}
+ */
+function isLocationUnsupportedError(bodyText) {
+  const lower = String(bodyText || '').toLowerCase();
+  return LOCATION_UNSUPPORTED_PHRASES.some((phrase) => lower.includes(phrase));
+}
+
+/**
+ * Detect upstream account verification / validation challenges.
+ * @param {string} bodyText
+ * @returns {boolean}
+ */
+function isValidationChallengeBody(bodyText) {
+  const lower = String(bodyText || '').toLowerCase();
+  return VALIDATION_CHALLENGE_PHRASES.some((phrase) => lower.includes(phrase));
+}
+
+/**
+ * Detect account-level product ineligibility responses.
+ * @param {string} bodyText
+ * @returns {boolean}
+ */
+function isAccountIneligibleBody(bodyText) {
+  const lower = String(bodyText || '').toLowerCase();
+  return ACCOUNT_INELIGIBLE_PHRASES.some((phrase) => lower.includes(phrase));
+}
+
+/**
+ * Extract full appeal/validation URL from raw or JSON-escaped text (handles `https:\/\/...` and `\u0026`).
+ * @param {string} text
+ * @returns {string}
+ */
+function extractUrlFromText(text) {
+  const raw = String(text || '');
+  if (!raw) return '';
+  const appealIdx = raw.indexOf('appeal_url');
+  const valIdx = raw.indexOf('validation_url');
+  const source = appealIdx >= 0
+    ? raw.slice(appealIdx)
+    : (valIdx >= 0 ? raw.slice(valIdx) : raw);
+  const matches = source.match(/https?:\\?\/\\?\/[^\s"'<>]+/gi) || [];
+  for (const candidate of matches) {
+    const decoded = candidate
+      .replace(/\\\//g, '/')
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\u003d/gi, '=')
+      .replace(/&amp;/gi, '&')
+      .replace(/[,"\\}\]).]+$/, '');
+    if (decoded.startsWith('http://') || decoded.startsWith('https://')) {
+      return decoded;
+    }
+  }
+  return '';
+}
+
+/**
+ * Extract structured ban metadata from a parsed upstream JSON error payload.
+ * @param {any} parsed
+ * @param {{ message: string, code: string, appealUrl: string }} out
+ */
+function extractBanInfoFromJson(parsed, out) {
+  if (!parsed || typeof parsed !== 'object') return;
+  const errObj = parsed.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+  if (!out.message && typeof errObj.message === 'string' && errObj.message.trim()) {
+    out.message = errObj.message.trim();
+  }
+  if (Array.isArray(errObj.details)) {
+    for (const detail of errObj.details) {
+      if (!detail || typeof detail !== 'object') continue;
+      if (typeof detail.reason === 'string' && detail.reason.trim()) {
+        const lowerReason = detail.reason.toLowerCase();
+        if (BAN_SEMANTIC_REASON_MARKERS.some((marker) => lowerReason.includes(marker))) {
+          out.code = detail.reason.trim().toUpperCase();
+        }
+      }
+      if (!out.appealUrl && typeof detail.metadata?.appeal_url === 'string' && detail.metadata.appeal_url.trim()) {
+        out.appealUrl = detail.metadata.appeal_url.trim();
+      }
+      if (!out.appealUrl && Array.isArray(detail.links)) {
+        for (const link of detail.links) {
+          const desc = String(link?.description || '').toLowerCase();
+          if (desc.includes('appeal') && typeof link?.url === 'string' && link.url.trim()) {
+            out.appealUrl = link.url.trim();
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!out.appealUrl && typeof errObj.appeal_url === 'string' && errObj.appeal_url.trim()) {
+    out.appealUrl = errObj.appeal_url.trim();
+  }
+}
+
+/**
+ * Identify high-confidence account-level TOS ban evidence from a 403 body or persisted reason text.
+ * Matches Antigravity-Manager v5.0.6 `AccountBanInfo::classify_text`.
+ * @param {string} bodyText
+ * @returns {{ code: string, message: string, appealUrl: string } | null}
+ */
+function classifyBanText(bodyText) {
+  const text = String(bodyText || '');
+  const lower = text.toLowerCase();
+  const reasonCode = BAN_REASON_CODES.find((code) => lower.includes(code)) || '';
+  const hasPhrase = BAN_PHRASES.some((phrase) => lower.includes(phrase));
+  if (!reasonCode && !hasPhrase) return null;
+
+  const out = {
+    code: reasonCode ? reasonCode.toUpperCase() : 'ACCOUNT_BANNED',
+    message: '',
+    appealUrl: ''
+  };
+  try {
+    const parsed = JSON.parse(text);
+    extractBanInfoFromJson(parsed, out);
+    if (typeof parsed?.error === 'string') {
+      try {
+        extractBanInfoFromJson(JSON.parse(parsed.error), out);
+      } catch (_) {}
+    }
+  } catch (_) {}
+
+  if (!out.appealUrl) {
+    out.appealUrl = extractUrlFromText(text);
+  }
+  if (out.appealUrl) {
+    out.appealUrl = out.appealUrl
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\\//g, '/')
+      .trim()
+      .replace(/[,"\\}\]]+$/, '');
+  }
+  const fallbackMsg = text.trim().replace(/^Forbidden \(403\):\s*/i, '');
+  out.message = out.message || fallbackMsg.slice(0, 800) || 'Upstream account ban detected';
+  return out;
+}
+
+/**
+ * Classify a persisted account lock / forbidden reason string matching `models/account.rs::classify_lock_reason`.
+ * @param {string | null | undefined} reason
+ * @returns {'banned' | 'hardForbidden' | 'validation' | 'quotaProtection' | 'manual'}
+ */
+function classifyLockReason(reason) {
+  const lower = String(reason || '').trim().toLowerCase();
+  if (lower.startsWith('banned:')) return 'banned';
+  if (isValidationChallengeBody(lower)) return 'validation';
+  if (lower.startsWith('forbidden (403)') || lower.includes('403 forbidden')) return 'hardForbidden';
+  if (lower === 'quota_protection') return 'quotaProtection';
+  return 'manual';
+}
+
+/**
+ * Extract a model token from a 403 message while ignoring email addresses (e.g. `gemini-code-assist-user-feedback@google.com`).
+ * @param {string} lower
+ * @returns {string | null}
+ */
+function extractModelScopeToken(lower) {
+  const re = /(^|[^a-z0-9._@-])(claude[a-z0-9._-]*|gemini-[a-z0-9._-]+)(?=$|[^a-z0-9._@-])/g;
+  let match;
+  while ((match = re.exec(lower)) !== null) {
+    const token = match[2];
+    const endIdx = match.index + match[0].length;
+    const prevChar = match.index > 0 ? lower[match.index - 1] : '';
+    const nextChar = endIdx < lower.length ? lower[endIdx] : '';
+    if (prevChar === '@' || nextChar === '@') continue;
+    if (token) return token;
+  }
+  return null;
+}
+
+/**
+ * Classify 403 body into location restriction, account ban, validation, model-scoped, ineligible, or generic forbidden.
+ * Enforces Antigravity-Manager v5.0.6 priority: location guard -> banned > validation -> model-scoped -> ineligible.
  * Never classifies 429/5xx/network errors as banned.
  * @param {number} status
  * @param {string} bodyText
@@ -135,45 +348,41 @@ function classify403Response(status, bodyText) {
   const text = String(bodyText || '');
   const lower = text.toLowerCase();
 
-  if (lower.includes('validation_required') || lower.includes('verify your account') || lower.includes('validation_url')) {
+  if (isLocationUnsupportedError(lower)) {
+    return {
+      kind: 'locationUnsupported',
+      message: 'Region or proxy exit IP is not supported by Antigravity. Check your proxy region and refresh.'
+    };
+  }
+
+  const banInfo = classifyBanText(text);
+  if (banInfo) {
+    return {
+      kind: 'banned',
+      banInfo
+    };
+  }
+
+  if (isValidationChallengeBody(lower)) {
     return {
       kind: 'validationRequired',
       message: 'Google requires account verification. Open Antigravity and complete verification, then refresh.'
     };
   }
 
-  // Model-scoped 403 (e.g. model unavailable/forbidden for tier)
-  const modelScopeMatch = lower.match(/\b(claude[a-z0-9._-]*|gemini-[a-z0-9._-]+)\b/);
-  if (modelScopeMatch && !BAN_REASON_CODES.some((c) => lower.includes(c)) && !BAN_PHRASES.some((p) => lower.includes(p))) {
+  // Model-scoped 403 (e.g. model unavailable/forbidden for tier), ignoring email addresses.
+  const modelScope = extractModelScopeToken(lower);
+  if (modelScope) {
     return {
       kind: 'modelForbidden',
-      modelScope: modelScopeMatch[1]
+      modelScope
     };
   }
 
-  const reasonCode = BAN_REASON_CODES.find((code) => lower.includes(code)) || '';
-  const hasPhrase = BAN_PHRASES.some((phrase) => lower.includes(phrase));
-  if (reasonCode || hasPhrase) {
-    let message = '';
-    try {
-      const parsed = JSON.parse(text);
-      message = String(parsed?.error?.message || parsed?.message || '');
-      if (typeof parsed?.error === 'string') {
-        try {
-          const inner = JSON.parse(parsed.error);
-          message = String(inner?.error?.message || inner?.message || message);
-        } catch (_) {}
-      }
-    } catch (_) {}
-    const urls = text.match(/https?:\/\/[^\s"'<>]+/g) || [];
-    const appealUrl = urls.find((u) => /appeal|support\.google\.com/i.test(u)) || '';
+  if (isAccountIneligibleBody(lower)) {
     return {
-      kind: 'banned',
-      banInfo: {
-        code: reasonCode ? reasonCode.toUpperCase() : 'ACCOUNT_BANNED',
-        message: message || text.slice(0, 800) || 'Upstream account ban detected',
-        appealUrl
-      }
+      kind: 'ineligible',
+      message: text.slice(0, 512) || 'Account is not eligible for Antigravity'
     };
   }
 
@@ -386,6 +595,444 @@ function isModelCompliantWithBaseline(name) {
 }
 
 /**
+ * Check whether a model ID is retired / excluded from live background probing.
+ * @param {string} name
+ * @returns {boolean}
+ */
+function isRetiredModelId(name) {
+  const m = String(name || '').trim().toLowerCase();
+  if (!m) return true;
+  return !isModelCompliantWithBaseline(m);
+}
+
+/**
+ * Parse `(major, minor)` version tuple from a `gemini-<major>[.<minor>]...` string.
+ * @param {string} modelIdLower
+ * @returns {[number, number] | null}
+ */
+function parseGeminiVersionTuple(modelIdLower) {
+  if (!modelIdLower.startsWith('gemini-')) return null;
+  const match = modelIdLower.slice('gemini-'.length).match(/^(\d+)(?:\.(\d+))?/);
+  if (!match) return null;
+  return [Number.parseInt(match[1], 10), match[2] ? Number.parseInt(match[2], 10) : 0];
+}
+
+/**
+ * Resolve a deprecated model redirect chain with cycle protection.
+ * @param {string} rawId
+ * @param {Record<string, string>} deprecatedRedirects
+ * @returns {string}
+ */
+function resolveDeprecatedRedirect(rawId, deprecatedRedirects) {
+  let current = String(rawId || '').trim();
+  const seen = new Set();
+  while (current && !seen.has(current.toLowerCase())) {
+    seen.add(current.toLowerCase());
+    const next = deprecatedRedirects[current] || deprecatedRedirects[current.toLowerCase()];
+    if (!next || typeof next !== 'string' || !next.trim()) break;
+    current = next.trim();
+  }
+  return current;
+}
+
+/**
+ * Detect whether an official model entry is marked as leaving soon / deprecated.
+ * @param {string} modelId
+ * @param {Record<string, any>} models
+ * @returns {boolean}
+ */
+function isModelLeavingSoon(modelId, models) {
+  const info = models?.[modelId] || models?.[modelId.toLowerCase()];
+  if (!info || typeof info !== 'object') return false;
+  if (info.leavingSoon === true || info.isLeavingSoon === true || info.deprecated === true) return true;
+  const tag = String(info.tagTitle || info.tag || info.status || info.displayName || '').toLowerCase();
+  return tag.includes('leaving soon') || tag.includes('deprecated');
+}
+
+/**
+ * Check whether a model is valid as a lightweight background ban-probe candidate.
+ * @param {string} modelId
+ * @param {Record<string, any>} models
+ * @returns {boolean}
+ */
+function isValidBackgroundProbeCandidate(modelId, models) {
+  const id = String(modelId || '').trim();
+  if (!id || isRetiredModelId(id)) return false;
+  const lower = id.toLowerCase();
+  if (lower.includes('image') || lower.includes('imagen') || lower.includes('orchestrator') || lower.includes('sonar')) {
+    return false;
+  }
+  const info = models?.[id] || models?.[lower];
+  if (info && typeof info === 'object') {
+    if (info.disabled === true || info.isDisabled === true || info.isInternal === true) return false;
+  }
+  return true;
+}
+
+/**
+ * Derive ordered lightweight background probe model candidates from live `fetchAvailableModels` metadata
+ * (`tieredModelIds`, `deprecatedModelIds`, and model catalog), matching Antigravity-Manager v5.0.6 PR #4218.
+ *
+ * @param {{
+ *   accountTieredModels?: Iterable<{ flashLite?: string[], flash?: string[] }>,
+ *   tieredModelIds?: Record<string, any> | null,
+ *   deprecatedRedirects?: Record<string, string> | null,
+ *   models?: Record<string, any> | null
+ * }} state
+ * @returns {string[]}
+ */
+function deriveBackgroundModelCandidates(state = {}) {
+  const deprecated = state.deprecatedRedirects && typeof state.deprecatedRedirects === 'object'
+    ? state.deprecatedRedirects
+    : {};
+  const catalog = state.models && typeof state.models === 'object' ? state.models : {};
+
+  /** @type {Array<{ flashLite: string[], flash: string[] }>} */
+  const tieredConfigs = [];
+  if (state.accountTieredModels) {
+    for (const cfg of state.accountTieredModels) {
+      if (cfg && typeof cfg === 'object') {
+        tieredConfigs.push({
+          flashLite: Array.isArray(cfg.flashLite) ? cfg.flashLite : [],
+          flash: Array.isArray(cfg.flash) ? cfg.flash : []
+        });
+      }
+    }
+  } else if (state.tieredModelIds && typeof state.tieredModelIds === 'object') {
+    tieredConfigs.push(extractTieredListsFromPayload(state.tieredModelIds));
+  }
+
+  if (tieredConfigs.length > 0) {
+    /**
+     * @param {(cfg: { flashLite: string[], flash: string[] }) => string[]} selector
+     */
+    const collectTier = (selector) => {
+      /** @type {Map<string, { minRank: number, support: number }>} */
+      const active = new Map();
+      /** @type {Map<string, { minRank: number, support: number }>} */
+      const leaving = new Map();
+      for (const cfg of tieredConfigs) {
+        const seenInAccount = new Set();
+        const ids = selector(cfg);
+        for (let rank = 0; rank < ids.length; rank += 1) {
+          const resolved = resolveDeprecatedRedirect(ids[rank], deprecated);
+          if (!isValidBackgroundProbeCandidate(resolved, catalog)) continue;
+          const bucket = isModelLeavingSoon(resolved, catalog) ? leaving : active;
+          const firstForAccount = !seenInAccount.has(resolved);
+          seenInAccount.add(resolved);
+          const prev = bucket.get(resolved) || { minRank: rank, support: 0 };
+          if (rank < prev.minRank) prev.minRank = rank;
+          if (firstForAccount) prev.support += 1;
+          bucket.set(resolved, prev);
+        }
+      }
+      /** @param {Map<string, { minRank: number, support: number }>} map */
+      const sortBucket = (map) => [...map.entries()]
+        .sort((a, b) => (a[1].minRank - b[1].minRank) || (b[1].support - a[1].support) || a[0].localeCompare(b[0]))
+        .map(([id]) => id);
+      return [sortBucket(active), sortBucket(leaving)];
+    };
+
+    const [flashLiteActive, flashLiteLeaving] = collectTier((c) => c.flashLite);
+    const [flashActive, flashLeaving] = collectTier((c) => c.flash);
+    /** @type {string[]} */
+    const out = [];
+    const seen = new Set();
+    for (const list of [flashLiteActive, flashActive, flashLiteLeaving, flashLeaving]) {
+      for (const id of list) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  // Cold-start fallback: derive from catalog recommended/active Gemini flash-lite -> lightweight Gemini models
+  /** @type {Array<{ ver: [number, number], id: string }>} */
+  const flashLites = [];
+  /** @type {Array<{ ver: [number, number], prio: number, id: string }>} */
+  const lightExecs = [];
+  for (const [id, info] of Object.entries(catalog)) {
+    if (info && typeof info === 'object' && info.recommended === false) continue;
+    if (!isValidBackgroundProbeCandidate(id, catalog) || isModelLeavingSoon(id, catalog)) continue;
+    const lower = id.toLowerCase();
+    const ver = parseGeminiVersionTuple(lower);
+    if (!ver) continue;
+    if (lower.endsWith('-flash-lite')) {
+      flashLites.push({ ver, id });
+    } else if (
+      !lower.includes('-pro')
+      && (lower.endsWith('-tiered-high') || lower.endsWith('-low') || lower.includes('-flash'))
+    ) {
+      const prio = lower.endsWith('-tiered-high') ? 0 : (lower.endsWith('-low') ? 1 : 2);
+      lightExecs.push({ ver, prio, id });
+    }
+  }
+  flashLites.sort((a, b) => (b.ver[0] - a.ver[0]) || (b.ver[1] - a.ver[1]) || a.id.localeCompare(b.id));
+  lightExecs.sort((a, b) => (b.ver[0] - a.ver[0]) || (b.ver[1] - a.ver[1]) || (a.prio - b.prio) || a.id.localeCompare(b.id));
+
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  for (const item of flashLites) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item.id);
+    }
+  }
+  for (const item of lightExecs) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item.id);
+    }
+  }
+  return out;
+}
+
+/**
+ * Extract `flashLite` / `flash` arrays from a `fetchAvailableModels` `tieredModelIds` map.
+ * @param {Record<string, any> | null | undefined} tieredModelIds
+ * @returns {{ flashLite: string[], flash: string[] }}
+ */
+function extractTieredListsFromPayload(tieredModelIds) {
+  /** @type {string[]} */
+  const flashLite = [];
+  /** @type {string[]} */
+  const flash = [];
+  if (!tieredModelIds || typeof tieredModelIds !== 'object') {
+    return { flashLite, flash };
+  }
+  for (const [rawKey, rawIds] of Object.entries(tieredModelIds)) {
+    if (!Array.isArray(rawIds)) continue;
+    const keyLower = rawKey.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const cleanIds = rawIds.map((v) => String(v || '').trim()).filter(Boolean);
+    if (keyLower.includes('flashlite') || keyLower.includes('lite')) {
+      flashLite.push(...cleanIds);
+    } else if (keyLower.includes('flash')) {
+      flash.push(...cleanIds);
+    }
+  }
+  return { flashLite, flash };
+}
+
+/**
+ * Isolated per-service live background model catalog matching Antigravity-Manager v5.0.6
+ * `OfficialModelCatalog::resolved_background_model()` for dynamic ban-probe model resolution (PR #4218).
+ */
+class BackgroundModelCatalog {
+  constructor() {
+    /** @type {Map<string, { flashLite: string[], flash: string[] }>} */
+    this.accountTieredModels = new Map();
+    /** @type {Record<string, string>} */
+    this.deprecatedRedirects = {};
+    /** @type {Record<string, any>} */
+    this.liveModels = {};
+    /** @type {string | null} */
+    this.lastKnownGood = null;
+  }
+
+  /**
+   * @param {string} accountKey
+   * @param {Record<string, any> | null | undefined} modelsPayload
+   */
+  syncFromPayload(accountKey, modelsPayload) {
+    if (!modelsPayload || typeof modelsPayload !== 'object') return;
+    const rawModels = modelsPayload.models && typeof modelsPayload.models === 'object' ? modelsPayload.models : {};
+    for (const [id, info] of Object.entries(rawModels)) {
+      if (id && info && typeof info === 'object') {
+        this.liveModels[id] = info;
+      }
+    }
+    if (modelsPayload.deprecatedModelIds && typeof modelsPayload.deprecatedModelIds === 'object') {
+      for (const [oldId, depInfo] of Object.entries(modelsPayload.deprecatedModelIds)) {
+        const target = typeof depInfo === 'string' ? depInfo : depInfo?.newModelId;
+        if (oldId && typeof target === 'string' && target.trim()) {
+          this.deprecatedRedirects[oldId] = target.trim();
+        }
+      }
+    }
+    if (modelsPayload.tieredModelIds && typeof modelsPayload.tieredModelIds === 'object') {
+      const extracted = extractTieredListsFromPayload(modelsPayload.tieredModelIds);
+      if (extracted.flashLite.length > 0 || extracted.flash.length > 0) {
+        this.accountTieredModels.set(String(accountKey || 'default').trim().toLowerCase(), extracted);
+      }
+    }
+    const candidates = this.getBackgroundModelCandidates();
+    if (candidates.length > 0) {
+      this.lastKnownGood = candidates[0];
+    }
+  }
+
+  /** @returns {string[]} */
+  getBackgroundModelCandidates() {
+    const derived = deriveBackgroundModelCandidates({
+      accountTieredModels: this.accountTieredModels.size > 0 ? this.accountTieredModels.values() : undefined,
+      deprecatedRedirects: this.deprecatedRedirects,
+      models: this.liveModels
+    });
+    if (derived.length > 0) return derived;
+    if (this.lastKnownGood && !isRetiredModelId(this.lastKnownGood)) {
+      return [this.lastKnownGood];
+    }
+    return [];
+  }
+
+  /** @returns {string | null} */
+  resolveBackgroundModel() {
+    return this.getBackgroundModelCandidates()[0] || null;
+  }
+}
+
+/**
+ * Resolve the active ban-probe model dynamically from the live background model catalog,
+ * skipping retired models and falling back to `BAN_PROBE_MODEL` (PR #4218).
+ *
+ * @param {BackgroundModelCatalog | { resolveBackgroundModel?: () => string | null } | null} [catalog]
+ * @returns {string}
+ */
+function resolveBanProbeModel(catalog = null) {
+  const candidate = typeof catalog?.resolveBackgroundModel === 'function'
+    ? catalog.resolveBackgroundModel()
+    : null;
+  if (typeof candidate === 'string' && candidate.trim() && !isRetiredModelId(candidate)) {
+    return candidate.trim();
+  }
+  return BAN_PROBE_MODEL;
+}
+
+/**
+ * Determine whether a data-plane ban probe should run based on force flag and persisted cooldown.
+ * Matches Antigravity-Manager v5.0.6 `account.rs`: 6h for healthy accounts, 1h for banned accounts.
+ *
+ * @param {Record<string, any> | null | undefined} account
+ * @param {{ forceProbe?: boolean, nowSec?: number }} [options]
+ * @returns {boolean}
+ */
+function shouldRunBanProbe(account, options = {}) {
+  if (options.forceProbe === true) return true;
+  const nowSec = Number.isFinite(Number(options.nowSec)) ? Number(options.nowSec) : Math.floor(Date.now() / 1000);
+  const lastRaw = Number(account?.lastBanProbedAt ?? account?.last_ban_probed_at ?? 0);
+  if (!Number.isFinite(lastRaw) || lastRaw <= 0) return true;
+  const elapsed = Math.max(0, nowSec - lastRaw);
+  const cooldown = account?.banned === true ? BAN_PROBE_BANNED_COOLDOWN_SECONDS : BAN_PROBE_NORMAL_COOLDOWN_SECONDS;
+  return elapsed >= cooldown;
+}
+
+/**
+ * Pure classifier for data-plane ban-probe responses matching Antigravity-Manager v5.0.6 `classify_ban_probe_response`.
+ * - 2xx with `"candidates"` -> `notBanned` (authoritative recovery/healthy proof)
+ * - 403 with high-confidence TOS ban evidence (excluding validation challenges & region errors) -> `banned`
+ * - Everything else (429/5xx/400/HTML/empty 200/validation/location/model-403) -> `unknown`
+ *
+ * @param {number} status
+ * @param {string} bodyText
+ * @returns {{ kind: 'notBanned' } | { kind: 'banned', banInfo: { code: string, message: string, appealUrl: string } } | { kind: 'unknown' }}
+ */
+function classifyBanProbeResponse(status, bodyText) {
+  const text = String(bodyText || '');
+  if (status >= 200 && status < 300) {
+    if (text.includes('"candidates"')) {
+      return { kind: 'notBanned' };
+    }
+    return { kind: 'unknown' };
+  }
+  if (status !== 403) {
+    return { kind: 'unknown' };
+  }
+  if (isValidationChallengeBody(text) || isLocationUnsupportedError(text)) {
+    return { kind: 'unknown' };
+  }
+  const banInfo = classifyBanText(text);
+  if (banInfo) {
+    return { kind: 'banned', banInfo };
+  }
+  return { kind: 'unknown' };
+}
+
+/**
+ * Build a minimal official Antigravity `v1internal:generateContent` ban-probe envelope.
+ * @param {{ modelName: string, projectId?: string | null, sessionId?: string }} params
+ */
+function buildBanProbeEnvelope({ modelName, projectId = '', sessionId }) {
+  const sid = sessionId || `ban_probe_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const cleanProject = String(projectId || '').trim();
+  return {
+    ...(cleanProject ? { project: cleanProject } : {}),
+    model: String(modelName || BAN_PROBE_MODEL).trim() || BAN_PROBE_MODEL,
+    request: {
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      systemInstruction: {
+        role: 'user',
+        parts: [{ text: 'You are Antigravity, a helpful assistant.' }]
+      },
+      generationConfig: {
+        maxOutputTokens: 1,
+        thinkingConfig: {
+          includeThoughts: true,
+          thinkingLevel: 'LOW'
+        }
+      },
+      sessionId: sid
+    }
+  };
+}
+
+/**
+ * Run data-plane account ban probe against `v1internal:generateContent` (Daily -> Prod fallback).
+ * Uses `Connection: close` and dynamically resolved lightweight background probe model (v5.0.6 PR #4218).
+ *
+ * @param {{
+ *   accessToken: string,
+ *   projectId?: string | null,
+ *   accountId?: string | null,
+ *   modelName?: string | null,
+ *   catalog?: BackgroundModelCatalog | { resolveBackgroundModel?: () => string | null } | null,
+ *   fetch?: typeof fetch,
+ *   signal?: AbortSignal,
+ *   userAgent?: string
+ * }} params
+ * @returns {Promise<{ kind: 'notBanned', model: string } | { kind: 'banned', banInfo: { code: string, message: string, appealUrl: string }, model: string } | { kind: 'unknown', model: string }>}
+ */
+async function probeAccountBan(params) {
+  const fetchFn = params.fetch || fetch;
+  const ua = params.userAgent || defaultEgressUserAgent();
+  const probeModel = String(params.modelName || '').trim() || resolveBanProbeModel(params.catalog || null);
+  const payload = buildBanProbeEnvelope({
+    modelName: probeModel,
+    projectId: params.projectId || ''
+  });
+
+  for (const url of BAN_PROBE_ENDPOINTS) {
+    try {
+      const response = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${String(params.accessToken || '').trim()}`,
+          'content-type': 'application/json',
+          'user-agent': ua,
+          connection: 'close'
+        },
+        body: JSON.stringify(payload),
+        signal: params.signal
+      });
+      const text = await response.text().catch(() => '');
+      const outcome = classifyBanProbeResponse(response.status, text);
+      if (outcome.kind === 'banned') {
+        return { kind: 'banned', banInfo: outcome.banInfo, model: probeModel };
+      }
+      if (outcome.kind === 'notBanned') {
+        return { kind: 'notBanned', model: probeModel };
+      }
+    } catch (error) {
+      if (isAbortError(error, params.signal)) throw error;
+    }
+  }
+  return { kind: 'unknown', model: probeModel };
+}
+
+/**
  * Proto3 JSON omits 0 remainingFraction when resetTime is present -> treat as 0%.
  * @param {any} quotaInfo
  * @returns {number | null}
@@ -508,7 +1155,7 @@ async function fetchProjectAndTier(accessToken, deps) {
         const data = await response.json().catch(() => ({}));
         const projectId = typeof data?.cloudaicompanionProject === 'string'
           ? data.cloudaicompanionProject.trim()
-          : '';
+          : (typeof data?.cloudaicompanionProject?.id === 'string' ? data.cloudaicompanionProject.id.trim() : '');
         const allowedDefault = Array.isArray(data?.allowedTiers)
           ? data.allowedTiers.find((/** @type {any} */ t) => t?.id === 'free-tier' || t?.isDefault === true)
           : null;
@@ -566,7 +1213,7 @@ async function fetchQuotaSummaryOutcome(accessToken, projectId, deps = {}) {
         if (response.status === 403) {
           const text = await response.text().catch(() => '');
           const classified = classify403Response(403, text);
-          if (classified.kind === 'validationRequired' || classified.kind === 'banned') {
+          if (classified.kind === 'validationRequired' || classified.kind === 'banned' || classified.kind === 'ineligible') {
             return { kind: 'blocked', classified, rawBody: text };
           }
           break;
@@ -644,6 +1291,7 @@ async function fetchQuotaSummary(accessToken, projectId, deps) {
  * @param {{
  *   fetch?: typeof fetch,
  *   healthTracker?: EndpointHealthTracker,
+ *   backgroundCatalog?: BackgroundModelCatalog | null,
  *   signal?: AbortSignal,
  *   nowMs?: () => number,
  *   nowSec?: () => number,
@@ -724,6 +1372,18 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
         if (response.status === 403) {
           const text = await response.text().catch(() => '');
           const classified = classify403Response(403, text);
+          if (classified.kind === 'locationUnsupported') {
+            const quota = {
+              lastUpdatedAt: nowMs(),
+              isForbidden: Boolean(account?.quota?.isForbidden),
+              forbiddenReason: account?.quota?.forbiddenReason || '',
+              subscriptionTier,
+              rawTier,
+              groups: account?.quota?.groups || [],
+              models: account?.quota?.models || []
+            };
+            return { ok: true, quota, subscriptionTier, classification: classified, token: activeToken };
+          }
           const quota = {
             lastUpdatedAt: nowMs(),
             isForbidden: true,
@@ -746,6 +1406,7 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
       tracker.markSuccess(url);
       const modelsPayload = await response.json();
       const rawModels = modelsPayload?.models && typeof modelsPayload.models === 'object' ? modelsPayload.models : {};
+      deps.backgroundCatalog?.syncFromPayload(account?.email || account?.id || 'default', modelsPayload);
 
       // Official supported IDs from agentModelSorts + imageGenerationModelIds + tieredModelIds
       const officialSupported = new Set();
@@ -821,13 +1482,21 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
 
       models.sort((a, b) => a.name.localeCompare(b.name));
 
+      // [3P ISOLATION] Strip phantom 3P/Claude quota groups when fetchAvailableModels returned models
+      // but none of them are Claude models (matches Antigravity-Manager v5.0.6 quota.rs).
+      const hasRawModels = Object.keys(rawModels).length > 0;
+      const hasClaudeModels = models.some((m) => m.name.toLowerCase().startsWith('claude'));
+      const effectiveGroups = hasRawModels && !hasClaudeModels
+        ? groups.filter((g) => !isClaudeOr3pGroup(g))
+        : groups;
+
       const quota = {
         lastUpdatedAt: nowMs(),
         isForbidden: false,
         forbiddenReason: '',
         subscriptionTier,
         rawTier,
-        groups,
+        groups: effectiveGroups,
         models
       };
       return { ok: true, quota, subscriptionTier, classification: { kind: 'ok' }, token: activeToken };
@@ -1119,6 +1788,11 @@ function selectModelsForManualWarmup(freshQuota, options = {}) {
 }
 
 module.exports = {
+  BAN_PROBE_BANNED_COOLDOWN_SECONDS,
+  BAN_PROBE_ENDPOINTS,
+  BAN_PROBE_MODEL,
+  BAN_PROBE_NORMAL_COOLDOWN_SECONDS,
+  BackgroundModelCatalog,
   CLOUD_CODE_LOAD_PROJECT_ENDPOINTS,
   EndpointHealthTracker,
   KNOWN_STABLE_VERSION,
@@ -1126,21 +1800,34 @@ module.exports = {
   OFFICIAL_HUB_VERSION,
   QUOTA_API_ENDPOINTS,
   QUOTA_SUMMARY_ENDPOINTS,
+  buildBanProbeEnvelope,
   classify403Response,
+  classifyBanProbeResponse,
+  classifyBanText,
+  classifyLockReason,
   defaultEgressUserAgent,
+  deriveBackgroundModelCandidates,
   extractGemini4Codename,
+  extractUrlFromText,
   fetchAccountQuota,
   fetchProjectAndTier,
   fetchQuotaSummary,
   fetchQuotaSummaryOutcome,
   groupNeedsWarmup,
   isAccountEligibleForWarmup,
+  isAccountIneligibleBody,
+  isLocationUnsupportedError,
   isModelCompliantWithBaseline,
+  isRetiredModelId,
+  isValidationChallengeBody,
   matchQuotaGroupForModel,
   modelQuotaPercentage,
   pickMostRestrictiveBucket,
+  probeAccountBan,
+  resolveBanProbeModel,
   resolveEffectiveModelQuota,
   runSlidingWindowBatch,
   selectModelsForManualWarmup,
+  shouldRunBanProbe,
   warmupCandidateRank
 };

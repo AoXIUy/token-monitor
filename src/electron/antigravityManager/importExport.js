@@ -273,6 +273,7 @@ function importFromManagerDataDir(dirPath, { store }) {
               appealUrl: String(rawAcc.ban_info.appeal_url || '')
             }
           : null,
+        lastBanProbedAt: rawAcc.last_ban_probed_at ?? rawAcc.lastBanProbedAt ?? null,
         validationBlocked: rawAcc.validation_blocked === true,
         validationMessage: rawAcc.validation_blocked_reason || '',
         forbiddenModels: Array.isArray(rawAcc.forbidden_models) ? rawAcc.forbidden_models : [],

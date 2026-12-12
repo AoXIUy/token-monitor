@@ -783,3 +783,230 @@ test('service warmup lock blocks overlapping warmups/switches and auto-switch du
   assert.equal(firstRes.ok, true);
   assert.equal(service.getState().isWarming, false);
 });
+
+test('v5.0.6 ban probe persists lastBanProbedAt only on conclusive NotBanned/Banned, allows Unknown retry, and blocks control-plane 200 unban washout', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-ban-probe-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const mgrDir = path.join(dir, 'mgr');
+  let nowSec = 1_800_000_000;
+  const futureExp = nowSec + 7200;
+  let probeMode = 'unknown';
+  const calls = [];
+
+  const makeService = () => createAntigravityManagerService({
+    baseDir: mgrDir,
+    nowMs: () => nowSec * 1000,
+    fetch: async (url, init) => {
+      const s = String(url);
+      calls.push({ url: s, body: init?.body ? JSON.parse(init.body) : null });
+      if (s.includes('generateContent')) {
+        if (probeMode === 'unknown') {
+          return new Response('<html>Gateway Timeout</html>', { status: 200 });
+        }
+        if (probeMode === 'banned') {
+          return new Response(JSON.stringify({
+            error: { message: 'Account suspended due to TOS_VIOLATION', details: [{ reason: 'TOS_VIOLATION' }] }
+          }), { status: 403 });
+        }
+        return new Response(JSON.stringify({ response: { candidates: [{ index: 0 }] } }), { status: 200 });
+      }
+      if (s.includes('loadCodeAssist')) {
+        return new Response(JSON.stringify({ cloudaicompanionProject: 'proj-1', paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+      }
+      if (s.includes('fetchAvailableModels')) {
+        return new Response(JSON.stringify({
+          models: {
+            'gemini-3.9-flash-lite': { displayName: 'Gemini 3.9 Flash Lite', recommended: true },
+            'gemini-4-neon-low': { displayName: 'Gemini 4 Neon Low', recommended: true }
+          },
+          tieredModelIds: { flash_lite: ['gemini-3.9-flash-lite'] }
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.95 }] }]
+      }), { status: 200 });
+    }
+  });
+
+  const svc1 = makeService();
+  t.after(() => svc1.stop());
+  svc1.updateConfig({ autoBanProbeOnQuota: true });
+
+  const seedDir = path.join(dir, 'seed');
+  fs.mkdirSync(path.join(seedDir, 'accounts'), { recursive: true });
+  fs.writeFileSync(path.join(seedDir, 'accounts', 'a1.json'), JSON.stringify({
+    email: 'probe@example.com',
+    token: { access_token: 'ya29.valid', refresh_token: '1//rt', expiry_timestamp: futureExp }
+  }));
+  svc1.importDataDir(seedDir);
+  const accId = svc1.getState().accounts[0].id;
+
+  // 1. Unknown ban-probe result must NOT persist lastBanProbedAt (allows immediate retry on next refresh)
+  probeMode = 'unknown';
+  const r1 = await svc1.refreshAccounts([accId]);
+  assert.equal(r1.ok, true);
+  assert.equal(svc1.getState().accounts[0].lastBanProbedAt, null);
+  assert.ok(calls.some((c) => c.url.includes('generateContent')));
+
+  // 2. Authoritative NotBanned persists lastBanProbedAt AND uses dynamically resolved model from previous catalog sync
+  calls.length = 0;
+  probeMode = 'notBanned';
+  const r2 = await svc1.refreshAccounts([accId]);
+  assert.equal(r2.ok, true);
+  assert.equal(svc1.getState().accounts[0].lastBanProbedAt, nowSec);
+  const probeCall2 = calls.find((c) => c.url.includes('generateContent'));
+  assert.ok(probeCall2);
+  assert.equal(probeCall2.body.model, 'gemini-3.9-flash-lite');
+
+  // 3. Reloading service from disk preserves lastBanProbedAt so 6h cooldown skips re-probing (Fixes #4201)
+  svc1.stop();
+  const svc2 = makeService();
+  t.after(() => svc2.stop());
+  calls.length = 0;
+  nowSec += 60;
+  await svc2.refreshAccounts([accId]);
+  assert.equal(calls.some((c) => c.url.includes('generateContent')), false);
+
+  // 4. Explicit probeAccountBan detects Banned and marks account banned; subsequent Unknown must NOT let quota 200 unban it
+  calls.length = 0;
+  probeMode = 'banned';
+  const banProbeRes = await svc2.probeAccountBan(accId);
+  assert.equal(banProbeRes.ok, true);
+  assert.equal(banProbeRes.outcome, 'banned');
+  assert.equal(svc2.getState().accounts[0].banned, true);
+
+  calls.length = 0;
+  probeMode = 'unknown';
+  nowSec += 120;
+  const rBannedUnknown = await svc2.refreshAccount(accId);
+  assert.equal(rBannedUnknown.ok, true);
+  assert.equal(svc2.getState().accounts[0].banned, true);
+  assert.equal(calls.some((c) => c.url.includes('fetchAvailableModels')), false);
+
+  // 5. Authoritative NotBanned clears ban and fetches fresh quota
+  calls.length = 0;
+  probeMode = 'notBanned';
+  nowSec += 120;
+  const rRecovered = await svc2.refreshAccount(accId);
+  assert.equal(rRecovered.ok, true);
+  assert.equal(svc2.getState().accounts[0].banned, false);
+  assert.equal(svc2.getState().accounts[0].lastBanProbedAt, nowSec);
+  assert.equal(calls.some((c) => c.url.includes('fetchAvailableModels')), true);
+});
+
+test('v5.0.6 OAuth supports manual callback URL/code submission and treats late resubmission after callback completion as success (PR #4196)', async (t) => {
+  // 1. parseManualOAuthInput unit coverage
+  assert.deepEqual(
+    oauth.parseManualOAuthInput('http://127.0.0.1:12345/callback?code=4%2F0Aabc&state=st1'),
+    { code: '4/0Aabc', state: 'st1' }
+  );
+  assert.deepEqual(
+    oauth.parseManualOAuthInput('localhost:8045/oauth-callback?code=plain_code&state=st2'),
+    { code: 'plain_code', state: 'st2' }
+  );
+  assert.deepEqual(
+    oauth.parseManualOAuthInput('  4%2F0Aencoded_raw  '),
+    { code: '4/0Aencoded_raw', state: null }
+  );
+  assert.throws(() => oauth.parseManualOAuthInput('http://localhost/callback?error=access_denied'), /access_denied/);
+  assert.throws(() => oauth.parseManualOAuthInput('   '), /cannot be empty/);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-oauth-v506-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const oauthEvents = [];
+  let tokenExchangeCount = 0;
+  let capturedAuthUrl = '';
+  let resolveAuthUrl = () => {};
+  let authUrlReady = new Promise((r) => { resolveAuthUrl = r; });
+
+  const service = createAntigravityManagerService({
+    baseDir: path.join(dir, 'mgr'),
+    openExternal: (url) => {
+      capturedAuthUrl = url;
+      resolveAuthUrl(url);
+    },
+    onOAuthState: (ev) => oauthEvents.push(ev),
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.includes('/token')) {
+        tokenExchangeCount += 1;
+        return new Response(JSON.stringify({
+          access_token: `ya29.tok-${tokenExchangeCount}`,
+          refresh_token: `1//rt-${tokenExchangeCount}`,
+          expires_in: 3600
+        }), { status: 200 });
+      }
+      if (s.includes('userinfo')) {
+        return new Response(JSON.stringify({
+          email: `oauth${tokenExchangeCount}@example.com`,
+          name: `OAuth User ${tokenExchangeCount}`
+        }), { status: 200 });
+      }
+      if (s.includes('loadCodeAssist')) {
+        return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+      }
+      if (s.includes('fetchAvailableModels')) {
+        return new Response(JSON.stringify({ models: {} }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ groups: [] }), { status: 200 });
+    }
+  });
+  t.after(() => service.stop());
+
+  // 2. Manual submission path: CSRF state mismatch is rejected without breaking the active flow, then valid manual URL completes it
+  const flow1Promise = service.startOAuthLogin();
+  await authUrlReady;
+  const parsed1 = new URL(capturedAuthUrl);
+  const state1 = parsed1.searchParams.get('state');
+  const flow1Id = service.getOAuthState().flowId;
+  assert.ok(flow1Id);
+  assert.ok(oauthEvents.some((e) => e.active === true && e.authUrl === capturedAuthUrl));
+
+  const badStateRes = await service.submitOAuthCode(`http://127.0.0.1:9999/callback?code=c1&state=wrong-state`, { flowId: flow1Id });
+  assert.equal(badStateRes.ok, false);
+  assert.match(badStateRes.error, /state mismatch/i);
+
+  const manualRes = await service.submitOAuthCode(`http://127.0.0.1:9999/callback?code=good-manual&state=${encodeURIComponent(state1)}`, { flowId: flow1Id });
+  const flow1Res = await flow1Promise;
+  assert.equal(manualRes.ok, true);
+  assert.equal(flow1Res.ok, true);
+  assert.equal(manualRes.account.email, 'oauth1@example.com');
+  assert.equal(tokenExchangeCount, 1);
+
+  // 3. Late manual resubmission after loopback callback already completed login returns success (PR #4196 / Fixes #4193)
+  authUrlReady = new Promise((r) => { resolveAuthUrl = r; });
+  const flow2Promise = service.startOAuthLogin();
+  await authUrlReady;
+  const parsed2 = new URL(capturedAuthUrl);
+  const redirectUri2 = parsed2.searchParams.get('redirect_uri');
+  const state2 = parsed2.searchParams.get('state');
+  const flow2Id = service.getOAuthState().flowId;
+
+  const cbResp = await fetch(`${redirectUri2}?code=loopback-code&state=${encodeURIComponent(state2)}`);
+  assert.equal(cbResp.status, 200);
+  const flow2Res = await flow2Promise;
+  assert.equal(flow2Res.ok, true);
+  assert.equal(flow2Res.account.email, 'oauth2@example.com');
+  assert.equal(service.getOAuthState().active, false);
+  assert.equal(tokenExchangeCount, 2);
+
+  // Late manual submit with matching callback URL succeeds without re-exchanging token
+  const lateUrlRes = await service.submitOAuthCode(`${redirectUri2}?code=loopback-code&state=${encodeURIComponent(state2)}`, { flowId: flow2Id });
+  assert.equal(lateUrlRes.ok, true);
+  assert.equal(lateUrlRes.alreadyCompleted, true);
+  assert.equal(lateUrlRes.account.email, 'oauth2@example.com');
+  assert.equal(tokenExchangeCount, 2);
+
+  // Late manual submit with raw code + same flowId also succeeds
+  const lateRawRes = await service.submitOAuthCode('loopback-code', { flowId: flow2Id });
+  assert.equal(lateRawRes.ok, true);
+  assert.equal(lateRawRes.alreadyCompleted, true);
+  assert.equal(tokenExchangeCount, 2);
+
+  // Late submit with mismatched state for the completed flowId is rejected
+  const lateWrongState = await service.submitOAuthCode(`${redirectUri2}?code=loopback-code&state=forged`, { flowId: flow2Id });
+  assert.equal(lateWrongState.ok, false);
+  assert.match(lateWrongState.error, /state mismatch/i);
+});

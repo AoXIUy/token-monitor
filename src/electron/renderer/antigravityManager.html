@@ -136,6 +136,13 @@
             </div>
             <label class="agm-toggle-row agm-toggle-divider">
               <span class="agm-toggle-text">
+                <strong data-i18n="agManager.autoBanProbe">Ban-probe healthy accounts on refresh</strong>
+                <small data-i18n="agManager.autoBanProbeDesc">Run a 6h-cooldown data-plane ban probe during quota refresh (default off; banned accounts still verify on refresh).</small>
+              </span>
+              <input id="agmAutoBanProbeInput" type="checkbox" />
+            </label>
+            <label class="agm-toggle-row agm-toggle-divider">
+              <span class="agm-toggle-text">
                 <strong data-i18n="agManager.syncToHub">Sync to Hub (Android view)</strong>
                 <small data-i18n="agManager.syncToHubDesc">Push sanitized quota snapshots (no tokens) to Node Hub for read-only viewing on Android.</small>
               </span>
@@ -282,6 +289,22 @@
         <div class="agm-dialog-actions">
           <button id="agmStartOAuthBtn" class="agm-btn agm-btn-primary" type="button" data-i18n="agManager.startOAuth">Sign in with Google</button>
           <button id="agmCancelOAuthBtn" class="agm-btn agm-btn-danger hidden" type="button" data-i18n="agManager.cancel">Cancel</button>
+        </div>
+        <div id="agmOAuthManualPanel" class="agm-oauth-manual hidden">
+          <label class="agm-field">
+            <span data-i18n="agManager.oauthUrlLabel">Authorization link</span>
+            <div class="agm-oauth-url-row">
+              <input id="agmOAuthUrlInput" class="agm-oauth-url-input" type="text" readonly autocomplete="off" spellcheck="false" data-i18n-aria-label="agManager.oauthUrlLabel" aria-label="Authorization link" />
+              <button id="agmCopyOAuthUrlBtn" class="agm-btn" type="button" data-i18n="agManager.oauthCopyUrl">Copy Link</button>
+            </div>
+          </label>
+          <label class="agm-field">
+            <span data-i18n="agManager.oauthManualCodeLabel">Manual callback URL or authorization code</span>
+            <input id="agmOAuthCodeInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="agManager.oauthManualCodePlaceholder" placeholder="Paste http://127.0.0.1:.../callback?code=... or code" />
+          </label>
+          <div class="agm-dialog-actions">
+            <button id="agmSubmitOAuthCodeBtn" class="agm-btn agm-btn-primary" type="button" data-i18n="agManager.oauthSubmitCode">Submit Code</button>
+          </div>
         </div>
       </div>
     </dialog>

@@ -495,3 +495,146 @@ test('quota removes direct v1internal warmup exports and ranks AGY CLI candidate
   assert.equal(claudePick.model, 'claude-sonnet-5-5-low');
   assert.deepEqual(claudePick.fallbackModels, ['claude-opus-5-5-high']);
 });
+
+test('v5.0.6 403 classification enforces location guard, banned > validation priority, escaped appeal URLs, and email exclusion', () => {
+  // Location unsupported must never be treated as ban, validation, or model ban
+  const loc = quota.classify403Response(403, '{"error":{"message":"User location is not supported for gemini-3.8-flash"}}');
+  assert.equal(loc.kind, 'locationUnsupported');
+
+  // Banned > validation priority when both appear
+  const banAndVal = quota.classify403Response(403, JSON.stringify({
+    error: {
+      message: 'TOS_VIOLATION: verify your account',
+      details: [
+        { reason: 'PERMISSION_DENIED' },
+        { reason: 'TOS_VIOLATION', metadata: { appeal_url: 'https:\\/\\/support.google.com\\/appeal?a=1\\u0026b=2' } }
+      ]
+    }
+  }));
+  assert.equal(banAndVal.kind, 'banned');
+  assert.equal(banAndVal.banInfo.code, 'TOS_VIOLATION');
+  assert.equal(banAndVal.banInfo.appealUrl, 'https://support.google.com/appeal?a=1&b=2');
+
+  // Validation recognizes "further action is required"
+  const further = quota.classify403Response(403, '{"error":{"message":"Further action is required before using this service"}}');
+  assert.equal(further.kind, 'validationRequired');
+
+  // Email address containing "gemini-..." must not trigger modelForbidden
+  const feedbackEmail = quota.classify403Response(403, '{"error":{"message":"Contact gemini-code-assist-user-feedback@google.com; not eligible for Antigravity"}}');
+  assert.equal(feedbackEmail.kind, 'ineligible');
+
+  // Lock reason classifier aligns with v5.0.6
+  assert.equal(quota.classifyLockReason('banned: TOS_VIOLATION'), 'banned');
+  assert.equal(quota.classifyLockReason('Forbidden (403): access denied'), 'hardForbidden');
+  assert.equal(quota.classifyLockReason('VALIDATION_REQUIRED'), 'validation');
+  assert.equal(quota.classifyLockReason('quota_protection'), 'quotaProtection');
+  assert.equal(quota.classifyLockReason('manual'), 'manual');
+});
+
+test('v5.0.6 ban probe classifies responses strictly, resolves probe model dynamically from catalog, and respects cooldowns', async () => {
+  // Pure response classification
+  assert.equal(quota.classifyBanProbeResponse(200, '{"response":{"candidates":[{"content":{}}]}}').kind, 'notBanned');
+  assert.equal(quota.classifyBanProbeResponse(200, '{}').kind, 'unknown');
+  assert.equal(quota.classifyBanProbeResponse(200, '<html>Proxy Error</html>').kind, 'unknown');
+  assert.equal(quota.classifyBanProbeResponse(403, '{"error":{"message":"VALIDATION_REQUIRED"}}').kind, 'unknown');
+  assert.equal(quota.classifyBanProbeResponse(403, '{"error":{"message":"User location is not supported"}}').kind, 'unknown');
+  assert.equal(quota.classifyBanProbeResponse(403, '{"error":{"message":"PERMISSION_DENIED"}}').kind, 'unknown');
+  assert.equal(quota.classifyBanProbeResponse(403, '{"error":{"message":"Account suspended due to TOS_VIOLATION"}}').kind, 'banned');
+  assert.equal(quota.classifyBanProbeResponse(429, '{}').kind, 'unknown');
+  assert.equal(quota.classifyBanProbeResponse(500, '{}').kind, 'unknown');
+
+  // Dynamic background probe model resolution (PR #4218): prefers active flash_lite, follows deprecated redirect, skips leaving soon & retired
+  const catalog = new quota.BackgroundModelCatalog();
+  assert.equal(quota.resolveBanProbeModel(catalog), quota.BAN_PROBE_MODEL);
+
+  catalog.syncFromPayload('u@example.com', {
+    models: {
+      'gemini-3.8-flash-low': { displayName: 'Gemini 3.8 Flash Low (Leaving Soon)', leavingSoon: true },
+      'gemini-3.8-flash-medium': { displayName: 'Gemini 3.8 Flash Medium', recommended: true },
+      'gemini-3.9-flash-lite': { displayName: 'Gemini 3.9 Flash Lite', recommended: true },
+      'gpt-oss-120b': { displayName: 'GPT-OSS 120B', recommended: true }
+    },
+    deprecatedModelIds: {
+      'gemini-3.5-flash-lite': { newModelId: 'gemini-3.9-flash-lite' }
+    },
+    tieredModelIds: {
+      flash_lite: ['gpt-oss-120b', 'gemini-3.5-flash-lite'],
+      flash: ['gemini-3.8-flash-low', 'gemini-3.8-flash-medium']
+    }
+  });
+  assert.equal(quota.resolveBanProbeModel(catalog), 'gemini-3.9-flash-lite');
+
+  // Cooldown rules: 6h normal, 1h banned, forceProbe overrides
+  const nowSec = 100_000;
+  assert.equal(quota.shouldRunBanProbe({ banned: false, lastBanProbedAt: null }, { nowSec }), true);
+  assert.equal(quota.shouldRunBanProbe({ banned: false, lastBanProbedAt: nowSec - 1000 }, { nowSec }), false);
+  assert.equal(quota.shouldRunBanProbe({ banned: false, lastBanProbedAt: nowSec - 21_600 }, { nowSec }), true);
+  assert.equal(quota.shouldRunBanProbe({ banned: true, lastBanProbedAt: nowSec - 1000 }, { nowSec }), false);
+  assert.equal(quota.shouldRunBanProbe({ banned: true, lastBanProbedAt: nowSec - 3600 }, { nowSec }), true);
+  assert.equal(quota.shouldRunBanProbe({ banned: true, lastBanProbedAt: nowSec - 10 }, { nowSec, forceProbe: true }), true);
+
+  // probeAccountBan sends dynamically resolved model with Connection: close and falls back Daily -> Prod on Unknown
+  const seenRequests = [];
+  const outcome = await quota.probeAccountBan({
+    accessToken: 'ya29.tok',
+    projectId: 'proj-1',
+    catalog,
+    fetch: async (url, init) => {
+      seenRequests.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+      if (String(url).includes('daily-cloudcode-pa')) {
+        return new Response('rate limited', { status: 429 });
+      }
+      return new Response(JSON.stringify({ response: { candidates: [{ index: 0 }] } }), { status: 200 });
+    }
+  });
+  assert.equal(outcome.kind, 'notBanned');
+  assert.equal(outcome.model, 'gemini-3.9-flash-lite');
+  assert.equal(seenRequests.length, 2);
+  assert.equal(seenRequests[0].headers.connection, 'close');
+  assert.equal(seenRequests[0].body.model, 'gemini-3.9-flash-lite');
+});
+
+test('fetchAccountQuota applies 3P isolation when models contain no Claude models and preserves non-forbidden state on locationUnsupported', async () => {
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+  const isoRes = await quota.fetchAccountQuota(
+    { id: 'acc-no-3p', email: 'no3p@example.com' },
+    { accessToken: 'ya29.ok', refreshToken: '1//rt', expiryTimestamp: futureExp },
+    {
+      fetch: async (url) => {
+        if (String(url).includes('loadCodeAssist')) {
+          return new Response(JSON.stringify({ currentTier: { id: 'free-tier' } }), { status: 200 });
+        }
+        if (String(url).includes('fetchAvailableModels')) {
+          return new Response(JSON.stringify({
+            models: {
+              'gemini-4-neon-low': { displayName: 'Gemini 4 Neon Low' }
+            }
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          groups: [
+            { displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.9 }] },
+            { displayName: 'Claude and GPT models', buckets: [{ bucketId: 'c-5h', window: '5h', remainingFraction: 1 }] }
+          ]
+        }), { status: 200 });
+      }
+    }
+  );
+  assert.equal(isoRes.ok, true);
+  assert.deepEqual(isoRes.quota.groups.map((g) => g.displayName), ['Gemini Models']);
+
+  const locRes = await quota.fetchAccountQuota(
+    { id: 'acc-loc', email: 'loc@example.com', quota: { isForbidden: false, groups: [{ displayName: 'Gemini', buckets: [] }], models: [] } },
+    { accessToken: 'ya29.ok', refreshToken: '1//rt', expiryTimestamp: futureExp },
+    {
+      fetch: async (url) => {
+        if (String(url).includes('loadCodeAssist')) {
+          return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: { message: 'User location is not supported for the API use.' } }), { status: 403 });
+      }
+    }
+  );
+  assert.equal(locRes.classification.kind, 'locationUnsupported');
+  assert.equal(locRes.quota.isForbidden, false);
+});

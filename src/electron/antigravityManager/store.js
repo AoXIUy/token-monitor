@@ -33,6 +33,7 @@ const DEFAULT_CONFIG = Object.freeze({
   autoResumeEnabled: true,
   autoResumePrompt: DEFAULT_AUTO_RESUME_PROMPT,
   hideClaudeGptQuota: false,
+  autoBanProbeOnQuota: false,
   customExecutablePaths: { classic: '', ide: '', cli: '' }
 });
 
@@ -158,6 +159,7 @@ function normalizeConfig(raw) {
     autoResumeEnabled: src.autoResumeEnabled !== false,
     autoResumePrompt: normalizeAutoResumePrompt(src.autoResumePrompt, DEFAULT_CONFIG.autoResumePrompt),
     hideClaudeGptQuota: src.hideClaudeGptQuota === true,
+    autoBanProbeOnQuota: src.autoBanProbeOnQuota === true,
     customExecutablePaths: {
       classic: typeof customPathsRaw.classic === 'string' ? customPathsRaw.classic.trim() : '',
       ide: typeof customPathsRaw.ide === 'string' ? customPathsRaw.ide.trim() : '',
@@ -249,6 +251,7 @@ function sanitizeAccountMeta(raw) {
           appealUrl: raw.banInfo.appealUrl ? String(raw.banInfo.appealUrl) : ''
         }
       : null,
+    lastBanProbedAt: optionalPositiveNumber(raw?.lastBanProbedAt ?? raw?.last_ban_probed_at),
     validationBlocked: raw?.validationBlocked === true,
     validationMessage: typeof raw?.validationMessage === 'string' ? raw.validationMessage : '',
     forbiddenModels: Array.isArray(raw?.forbiddenModels)
@@ -594,6 +597,9 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
       quota: meta?.quota !== undefined ? meta.quota : (existing?.quota || null),
       deviceProfile: meta?.deviceProfile !== undefined ? meta.deviceProfile : (existing?.deviceProfile || null),
       deviceVersions: meta?.deviceVersions !== undefined ? meta.deviceVersions : (existing?.deviceVersions || []),
+      lastBanProbedAt: meta?.lastBanProbedAt !== undefined
+        ? meta.lastBanProbedAt
+        : (meta?.last_ban_probed_at !== undefined ? meta.last_ban_probed_at : (existing?.lastBanProbedAt ?? null)),
       createdAt: existing?.createdAt || meta?.createdAt || Math.floor(Date.now() / 1000)
     });
 
@@ -694,7 +700,7 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
 /**
  * @param {string} id
  * @param {Record<string, any>} quota
- * @param {{ subscriptionTier?: string, name?: string, validationBlocked?: boolean, validationMessage?: string, banned?: boolean, banInfo?: any, forbiddenModels?: string[], disabled?: boolean, disabledReason?: string, disabledAt?: number | null }} [extra]
+ * @param {{ subscriptionTier?: string, name?: string, validationBlocked?: boolean, validationMessage?: string, banned?: boolean, banInfo?: any, lastBanProbedAt?: number | null, forbiddenModels?: string[], disabled?: boolean, disabledReason?: string, disabledAt?: number | null }} [extra]
  */
   function updateAccountQuota(id, quota, extra = {}) {
     const idx = accountsDoc.accounts.findIndex((a) => a.id === id);

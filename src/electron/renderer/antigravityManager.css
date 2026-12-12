@@ -1273,6 +1273,24 @@ textarea:focus-visible {
 }
 .agm-checkbox-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
 .agm-inline-actions, .agm-dialog-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.agm-oauth-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.agm-oauth-url-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.agm-oauth-url-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
 .agm-db-option {
   padding: 10px;
   border-radius: 8px;

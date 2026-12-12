@@ -30,6 +30,10 @@ const state = {
   pendingPushedState: null,
   stateRevision: 0,
   oauthBusy: false,
+  oauthSubmitBusy: false,
+  oauthFlowId: '',
+  oauthAuthUrl: '',
+  oauthBaselineAccountIds: null,
   importBusy: false,
   switchBestBusy: false,
   switchingId: '',
@@ -81,6 +85,7 @@ const els = {
   intervalInput: document.getElementById('agmIntervalInput'),
   concurrencyInput: document.getElementById('agmConcurrencyInput'),
   slideDelayInput: document.getElementById('agmSlideDelayInput'),
+  autoBanProbeInput: document.getElementById('agmAutoBanProbeInput'),
   syncToHubInput: document.getElementById('agmSyncToHubInput'),
   cliPathInput: document.getElementById('agmCliPathInput'),
   warmupSplit: document.getElementById('agmWarmupSplit'),
@@ -125,6 +130,11 @@ const els = {
   oauthClientSelect: document.getElementById('agmOAuthClientSelect'),
   startOAuthBtn: document.getElementById('agmStartOAuthBtn'),
   cancelOAuthBtn: document.getElementById('agmCancelOAuthBtn'),
+  oauthManualPanel: document.getElementById('agmOAuthManualPanel'),
+  oauthUrlInput: document.getElementById('agmOAuthUrlInput'),
+  copyOAuthUrlBtn: document.getElementById('agmCopyOAuthUrlBtn'),
+  oauthCodeInput: document.getElementById('agmOAuthCodeInput'),
+  submitOAuthCodeBtn: document.getElementById('agmSubmitOAuthCodeBtn'),
   deviceDialog: document.getElementById('agmDeviceDialog'),
   closeDeviceDialog: document.getElementById('agmCloseDeviceDialog'),
   deviceBody: document.getElementById('agmDeviceBody')
@@ -846,6 +856,9 @@ function renderSummaryAndControls() {
   if (document.activeElement !== els.intervalInput) els.intervalInput.value = String(cfg.refreshIntervalMinutes || 10);
   if (document.activeElement !== els.concurrencyInput) els.concurrencyInput.value = String(cfg.refreshConcurrency || 5);
   if (document.activeElement !== els.slideDelayInput) els.slideDelayInput.value = String(cfg.refreshSlideDelaySecs ?? 0.2);
+  if (els.autoBanProbeInput) {
+    els.autoBanProbeInput.checked = cfg.autoBanProbeOnQuota === true;
+  }
   els.syncToHubInput.checked = cfg.syncToHub !== false;
   if (els.cliPathInput && document.activeElement !== els.cliPathInput) {
     els.cliPathInput.value = String(cfg.customExecutablePaths?.cli || '');
@@ -1948,6 +1961,39 @@ function renderAccountCard(acc, activeAccounts) {
       menu.appendChild(modelsItem);
     }
 
+    if (acc.hasToken) {
+      const probeItem = document.createElement('button');
+      probeItem.type = 'button';
+      probeItem.className = 'agm-more-item';
+      probeItem.setAttribute('role', 'menuitem');
+      probeItem.textContent = t('agManager.probeBan');
+      probeItem.addEventListener('click', async () => {
+        state.openMoreId = '';
+        renderAccounts();
+        const revBefore = state.stateRevision;
+        try {
+          const res = await agmApi().probeAccountBan?.(acc.id);
+          if (res?.ok) {
+            if (res.outcome === 'banned') {
+              showToast(t('agManager.toast.probeBanned', { email: acc.email || acc.id }), true);
+            } else if (res.outcome === 'notBanned') {
+              showToast(t('agManager.toast.probeNotBanned', { email: acc.email || acc.id }));
+            } else {
+              showToast(t('agManager.toast.probeUnknown', { email: acc.email || acc.id }), true);
+            }
+          } else {
+            showToast(res?.error || t('agManager.toast.actionFailed'), true);
+          }
+        } catch (err) {
+          showToast(err?.message || t('agManager.toast.actionFailed'), true);
+        } finally {
+          if (state.stateRevision === revBefore) await loadState();
+          else renderAll();
+        }
+      });
+      menu.appendChild(probeItem);
+    }
+
     const deviceItem = document.createElement('button');
     deviceItem.type = 'button';
     deviceItem.className = 'agm-more-item';
@@ -2143,10 +2189,39 @@ function clearAccountFilters() {
   renderAccounts();
 }
 
+function resetOAuthManualUi() {
+  state.oauthAuthUrl = '';
+  state.oauthSubmitBusy = false;
+  if (els.oauthUrlInput) els.oauthUrlInput.value = '';
+  if (els.oauthCodeInput) els.oauthCodeInput.value = '';
+  els.oauthManualPanel?.classList.add('hidden');
+  if (els.submitOAuthCodeBtn) els.submitOAuthCodeBtn.disabled = false;
+}
+
+function applyOAuthStateEvent(oauthState) {
+  if (!oauthState || typeof oauthState !== 'object') return;
+  if (oauthState.flowId) {
+    state.oauthFlowId = String(oauthState.flowId);
+  }
+  if (oauthState.active && oauthState.authUrl) {
+    state.oauthAuthUrl = String(oauthState.authUrl);
+    if (els.oauthUrlInput) els.oauthUrlInput.value = state.oauthAuthUrl;
+    els.oauthManualPanel?.classList.remove('hidden');
+  } else if (oauthState.active === false && oauthState.completed === true) {
+    state.oauthAuthUrl = '';
+    if (els.oauthUrlInput) els.oauthUrlInput.value = '';
+  }
+}
+
 function openImportModal() {
   closeRefreshPopover();
   closeAutoSwitchPopover();
   setImportStatus('');
+  if (!state.oauthBusy) {
+    state.oauthFlowId = '';
+    state.oauthBaselineAccountIds = null;
+    resetOAuthManualUi();
+  }
   els.importDialog.showModal();
 }
 
@@ -2666,6 +2741,9 @@ function wireEvents() {
   els.autoRefreshInput.addEventListener('change', () => {
     void persistConfigPatch({ autoRefresh: els.autoRefreshInput.checked });
   });
+  els.autoBanProbeInput?.addEventListener('change', () => {
+    void persistConfigPatch({ autoBanProbeOnQuota: els.autoBanProbeInput.checked });
+  });
   els.syncToHubInput.addEventListener('change', () => {
     void persistConfigPatch({ syncToHub: els.syncToHubInput.checked });
   });
@@ -2835,6 +2913,9 @@ function wireEvents() {
 
   els.importDialog.addEventListener('close', () => {
     if (state.oauthBusy) void agmApi().cancelOAuthLogin();
+    state.oauthFlowId = '';
+    state.oauthBaselineAccountIds = null;
+    resetOAuthManualUi();
   });
   els.importDialog.addEventListener('click', (ev) => {
     if (ev.target === els.importDialog) els.importDialog.close();
@@ -2931,28 +3012,88 @@ function wireEvents() {
   els.startOAuthBtn.addEventListener('click', async () => {
     if (state.importBusy || state.oauthBusy) return;
     setImportStatus('');
+    state.oauthBaselineAccountIds = new Set((state.manager?.accounts || []).map((acc) => acc.id));
+    state.oauthFlowId = '';
+    resetOAuthManualUi();
     state.oauthBusy = true;
     setImportControlsBusy(false);
     els.cancelOAuthBtn.classList.remove('hidden');
     try {
       const res = await agmApi().startOAuthLogin(els.oauthClientSelect.value);
       if (res?.ok) {
-        showToast(t('agManager.toast.importSingleOk', { email: res.account?.email || '' }));
-        els.importDialog.close();
-      } else {
+        if (els.importDialog.open) {
+          showToast(t('agManager.toast.importSingleOk', { email: res.account?.email || '' }));
+          els.importDialog.close();
+        }
+      } else if (els.importDialog.open) {
         const msg = res?.error || t('agManager.toast.actionFailed');
         setImportStatus(msg, true);
         showToast(msg, true);
       }
     } catch (err) {
-      const msg = err?.message || t('agManager.toast.actionFailed');
-      setImportStatus(msg, true);
-      showToast(msg, true);
+      if (els.importDialog.open) {
+        const msg = err?.message || t('agManager.toast.actionFailed');
+        setImportStatus(msg, true);
+        showToast(msg, true);
+      }
     } finally {
       state.oauthBusy = false;
       setImportControlsBusy(false);
       els.cancelOAuthBtn.classList.add('hidden');
       await loadState();
+    }
+  });
+
+  els.copyOAuthUrlBtn?.addEventListener('click', async () => {
+    const url = state.oauthAuthUrl || els.oauthUrlInput?.value || '';
+    if (!url) return;
+    try {
+      await copyEmailText(url);
+      showToast(t('agManager.toast.oauthUrlCopied'));
+    } catch (err) {
+      showToast(err?.message || t('agManager.toast.copyFailed'), true);
+    }
+  });
+
+  els.submitOAuthCodeBtn?.addEventListener('click', async () => {
+    if (state.oauthSubmitBusy) return;
+    const rawCode = String(els.oauthCodeInput?.value || '').trim();
+    if (!rawCode) {
+      setImportStatus(t('agManager.oauthEmptyCode'), true);
+      return;
+    }
+    state.oauthSubmitBusy = true;
+    if (els.submitOAuthCodeBtn) els.submitOAuthCodeBtn.disabled = true;
+    setImportStatus('');
+    try {
+      const res = await agmApi().submitOAuthCode?.(rawCode, { flowId: state.oauthFlowId || undefined });
+      if (res?.ok) {
+        showToast(t('agManager.toast.importSingleOk', { email: res.account?.email || '' }));
+        els.importDialog.close();
+        return;
+      }
+      const msg = String(res?.error || t('agManager.toast.actionFailed'));
+      // v5.0.6 PR #4196: If the browser callback already saved the account before manual resubmission,
+      // refresh accounts and finish as success instead of displaying "No active OAuth flow".
+      if (msg.includes('No active OAuth flow') && state.oauthBaselineAccountIds) {
+        await loadState();
+        const latestAccounts = state.manager?.accounts || [];
+        const added = latestAccounts.find((acc) => !state.oauthBaselineAccountIds.has(acc.id));
+        if (added) {
+          showToast(t('agManager.toast.importSingleOk', { email: added.email || '' }));
+          els.importDialog.close();
+          return;
+        }
+      }
+      setImportStatus(msg, true);
+      showToast(msg, true);
+    } catch (err) {
+      const msg = err?.message || t('agManager.toast.actionFailed');
+      setImportStatus(msg, true);
+      showToast(msg, true);
+    } finally {
+      state.oauthSubmitBusy = false;
+      if (els.submitOAuthCodeBtn) els.submitOAuthCodeBtn.disabled = false;
     }
   });
 
@@ -3074,6 +3215,9 @@ function wireEvents() {
       total: p.total,
       email: p.email || ''
     }), p.current, p.total);
+  }));
+  registerCleanup(agmApi().onOAuthState?.((oauthState) => {
+    applyOAuthStateEvent(oauthState);
   }));
 }
 

@@ -49,6 +49,7 @@ const {
  *   onRefreshProgress?: (progress: any) => void,
  *   onWarmupProgress?: (progress: any) => void,
  *   onImportProgress?: (progress: any) => void,
+ *   onOAuthState?: (oauthState: any) => void,
  *   logger?: { log?: Function, warn?: Function, error?: Function },
  *   schedulerOptions?: { pollMs?: number, startupDelayMs?: number },
  *   autoSwitchMonitorOptions?: {
@@ -74,6 +75,7 @@ function createAntigravityManagerService(options) {
     logger
   });
   const healthTracker = new quota.EndpointHealthTracker();
+  const backgroundModelCatalog = new quota.BackgroundModelCatalog();
   const REFRESH_STATE_THROTTLE_MS = 280;
   const AUTO_SWITCH_MONITOR_POLL_MS = Math.max(200, Number(options.autoSwitchMonitorOptions?.pollMs || 25_000));
   const AUTO_SWITCH_ACTIVITY_DEBOUNCE_MS = Math.max(20, Number(options.autoSwitchMonitorOptions?.activityDebounceMs || 1200));
@@ -96,8 +98,20 @@ function createAntigravityManagerService(options) {
   let activeRefreshAbort = null;
   /** @type {AbortController | null} */
   let activeWarmupAbort = null;
-  /** @type {AbortController | null} */
-  let activeOAuthAbort = null;
+  /**
+   * @type {{
+   *   flowId: string,
+   *   state: string,
+   *   authUrl: string,
+   *   clientKey: string,
+   *   session: Awaited<ReturnType<typeof oauth.createOAuthLoginSession>>,
+   *   controller: AbortController,
+   *   completionPromise: Promise<Record<string, any>>
+   * } | null}
+   */
+  let activeOAuthSession = null;
+  /** @type {{ flowId: string, state: string, accountId: string, email: string, completedAtMs: number } | null} */
+  let lastCompletedOAuthFlow = null;
   /** @type {AbortController | null} */
   let activeLocalProbeAbort = null;
   /** @type {Set<string>} */
@@ -320,19 +334,199 @@ function createAntigravityManagerService(options) {
   }
 
   /**
-   * Refresh a single account's quota and persist classification / token renewal.
+   * Run the v5.0.6 data-plane ban probe for an account and persist `lastBanProbedAt`
+   * ONLY after a conclusive `NotBanned` or `Banned` outcome (Fixes #4201, PR #4218 & #4221).
+   *
    * @param {string} accountId
-   * @param {AbortSignal} [signal]
+   * @param {AbortSignal | undefined} signal
+   * @returns {Promise<{ outcome: 'banned' | 'notBanned' | 'unknown', model: string, banInfo?: any, account: any }>}
    */
-  async function refreshSingleAccountInternal(accountId, signal) {
+  async function runBanProbeForAccountInternal(accountId, signal) {
     const account = store.getAccount(accountId);
     if (!account) throw new Error('Account not found');
     const token = store.getAccountToken(accountId);
     if (!token) throw new Error('Account has no stored token');
 
+    /** @type {any} */
+    let activeToken;
+    try {
+      activeToken = await oauth.ensureFreshToken(/** @type {any} */ (token), {
+        fetch: options.fetch,
+        signal,
+        nowSec: nowSecFn
+      });
+    } catch (error) {
+      const msg = String(error instanceof Error ? error.message : error);
+      if (msg.toLowerCase().includes('invalid_grant')) {
+        store.updateAccountQuota(accountId, account.quota || {}, {
+          disabled: true,
+          disabledReason: msg || 'invalid_grant',
+          disabledAt: nowSecFn()
+        });
+      }
+      throw error;
+    }
+
+    if (
+      activeToken.accessToken !== token.accessToken
+      || activeToken.refreshToken !== token.refreshToken
+      || activeToken.oauthClientKey !== token.oauthClientKey
+    ) {
+      store.saveAccountToken(accountId, activeToken);
+    }
+
+    let probeProjectId = String(activeToken.projectId || '').trim();
+    if (!probeProjectId) {
+      const loadRes = await quota.fetchProjectAndTier(String(activeToken.accessToken || ''), {
+        fetch: options.fetch,
+        healthTracker,
+        signal
+      });
+      if (loadRes.projectId) {
+        probeProjectId = loadRes.projectId;
+        activeToken = { ...activeToken, projectId: probeProjectId };
+        store.saveAccountToken(accountId, activeToken);
+      }
+    }
+
+    const probeResult = await quota.probeAccountBan({
+      accessToken: String(activeToken.accessToken || ''),
+      projectId: probeProjectId,
+      accountId,
+      catalog: backgroundModelCatalog,
+      fetch: options.fetch,
+      signal
+    });
+
+    const probedAtSec = nowSecFn();
+    const legacyBanInfo = !account.banned ? quota.classifyBanText(account.quota?.forbiddenReason || '') : null;
+    const isHardForbidden = Boolean(
+      account.quota?.isForbidden && quota.classifyLockReason(account.quota?.forbiddenReason) === 'hardForbidden'
+    );
+
+    if (probeResult.kind === 'banned') {
+      const banQuota = {
+        ...(account.quota || {}),
+        lastUpdatedAt: nowMsFn(),
+        isForbidden: true,
+        forbiddenReason: probeResult.banInfo?.message || 'Upstream account ban detected'
+      };
+      store.updateAccountQuota(accountId, banQuota, {
+        banned: true,
+        banInfo: probeResult.banInfo,
+        lastBanProbedAt: probedAtSec
+      });
+      return {
+        outcome: 'banned',
+        model: probeResult.model,
+        banInfo: probeResult.banInfo,
+        account: store.getAccount(accountId)
+      };
+    }
+
+    if (probeResult.kind === 'notBanned') {
+      // PR #4221: Persist lastBanProbedAt only after an authoritative NotBanned outcome,
+      // even when the account was already healthy, so the 6h cooldown survives reload.
+      const recoveredQuota = (account.banned || isHardForbidden || legacyBanInfo)
+        ? {
+            ...(account.quota || {}),
+            isForbidden: false,
+            forbiddenReason: ''
+          }
+        : (account.quota || {});
+      store.updateAccountQuota(accountId, recoveredQuota, {
+        ...(account.banned || isHardForbidden || legacyBanInfo
+          ? {
+              banned: false,
+              banInfo: null,
+              validationBlocked: false,
+              validationMessage: ''
+            }
+          : {}),
+        lastBanProbedAt: probedAtSec
+      });
+      return {
+        outcome: 'notBanned',
+        model: probeResult.model,
+        account: store.getAccount(accountId)
+      };
+    }
+
+    // Unknown outcome: intentionally do NOT persist lastBanProbedAt so subsequent refreshes can retry immediately.
+    if (!account.banned && legacyBanInfo) {
+      const banQuota = {
+        ...(account.quota || {}),
+        lastUpdatedAt: nowMsFn(),
+        isForbidden: true,
+        forbiddenReason: legacyBanInfo.message || account.quota?.forbiddenReason || 'Upstream account ban detected'
+      };
+      store.updateAccountQuota(accountId, banQuota, {
+        banned: true,
+        banInfo: legacyBanInfo
+      });
+    }
+    return {
+      outcome: 'unknown',
+      model: probeResult.model,
+      account: store.getAccount(accountId)
+    };
+  }
+
+  /**
+   * Refresh a single account's quota and persist classification / token renewal.
+   * Aligns with Antigravity-Manager v5.0.6 ban-probe persistence and control-plane 200 lock protection.
+   *
+   * @param {string} accountId
+   * @param {AbortSignal} [signal]
+   * @param {{ forceProbe?: boolean }} [refreshOpts]
+   */
+  async function refreshSingleAccountInternal(accountId, signal, refreshOpts = {}) {
+    const initialAccount = store.getAccount(accountId);
+    if (!initialAccount) throw new Error('Account not found');
+    const initialToken = store.getAccountToken(accountId);
+    if (!initialToken) throw new Error('Account has no stored token');
+    let account = initialAccount;
+    let token = initialToken;
+
+    const cfg = store.getConfig();
+    const legacyBanInfo = !account.banned ? quota.classifyBanText(account.quota?.forbiddenReason || '') : null;
+    const isHardForbidden = Boolean(
+      account.quota?.isForbidden && quota.classifyLockReason(account.quota?.forbiddenReason) === 'hardForbidden'
+    );
+    const isLockedAccount = Boolean(account.banned || legacyBanInfo || isHardForbidden);
+    const shouldProbe = (isLockedAccount || cfg.autoBanProbeOnQuota === true)
+      && quota.shouldRunBanProbe(account, {
+        forceProbe: Boolean(refreshOpts.forceProbe),
+        nowSec: nowSecFn()
+      });
+
+    /** @type {'banned' | 'notBanned' | 'unknown' | null} */
+    let banProbeOutcome = null;
+
+    if (shouldProbe) {
+      const probeRes = await runBanProbeForAccountInternal(accountId, signal);
+      banProbeOutcome = probeRes.outcome;
+      account = probeRes.account || store.getAccount(accountId) || account;
+      token = store.getAccountToken(accountId) || token;
+
+      if (banProbeOutcome === 'banned') {
+        return account;
+      }
+      if (banProbeOutcome === 'unknown') {
+        // Prevent control-plane HTTP 200 from falsely washing away an existing ban or HardForbidden lock.
+        if (account?.banned || legacyBanInfo || isHardForbidden) {
+          return account;
+        }
+      }
+    } else if (isLockedAccount) {
+      // Within cooldown on an already-banned or hard-forbidden account: preserve lock and skip control-plane quota fetch.
+      return account;
+    }
+
     const result = await quota.fetchAccountQuota(account, token, {
       fetch: options.fetch,
       healthTracker,
+      backgroundCatalog: backgroundModelCatalog,
       signal,
       nowMs: nowMsFn,
       nowSec: nowSecFn,
@@ -345,7 +539,7 @@ function createAntigravityManagerService(options) {
       store.updateAccountQuota(accountId, account.quota || {}, {
         disabled: true,
         disabledReason: result.error || 'invalid_grant',
-        disabledAt: Math.floor(Date.now() / 1000)
+        disabledAt: nowSecFn()
       });
       throw new Error(result.error || 'invalid_grant');
     }
@@ -354,19 +548,30 @@ function createAntigravityManagerService(options) {
       subscriptionTier: result.subscriptionTier
     });
     const cls = result.classification;
+    if (cls?.kind === 'locationUnsupported') {
+      // Region/proxy IP restriction must never lock or ban the account (#3995).
+      store.updateAccountQuota(accountId, result.quota || account.quota || {}, extra);
+      return store.getAccount(accountId);
+    }
     if (cls?.kind === 'validationRequired') {
       extra.validationBlocked = true;
       extra.validationMessage = cls.message || '';
     } else if (cls?.kind === 'banned') {
       extra.banned = true;
       extra.banInfo = cls.banInfo;
+      extra.lastBanProbedAt = nowSecFn();
     } else if (cls?.kind === 'modelForbidden' && cls.modelScope) {
       extra.forbiddenModels = [...new Set([...(account.forbiddenModels || []), cls.modelScope])];
+    } else if (cls?.kind === 'ineligible') {
+      extra.validationBlocked = false;
+      extra.validationMessage = '';
     } else if (cls?.kind === 'ok') {
       extra.validationBlocked = false;
       extra.validationMessage = '';
-      extra.banned = false;
-      extra.banInfo = null;
+      if (banProbeOutcome === 'notBanned') {
+        extra.banned = false;
+        extra.banInfo = null;
+      }
       if (account.quota?.isForbidden) {
         extra.forbiddenModels = [];
       }
@@ -429,9 +634,41 @@ function createAntigravityManagerService(options) {
   /** @param {string} accountId */
   async function refreshAccount(accountId) {
     try {
-      const account = await refreshSingleAccountInternal(accountId);
+      const account = await refreshSingleAccountInternal(accountId, undefined, { forceProbe: true });
       notifyStateChanged(true);
       return { ok: true, account };
+    } catch (error) {
+      notifyStateChanged(true);
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /**
+   * Explicitly run a data-plane ban probe for a single account (v5.0.6 PR #4218 & #4221).
+   * Persists `lastBanProbedAt` only on conclusive `notBanned` or `banned`, never on `unknown`.
+   *
+   * @param {string} accountId
+   */
+  async function probeAccountBan(accountId) {
+    try {
+      const prevAccount = store.getAccount(accountId);
+      const wasLocked = Boolean(
+        prevAccount?.banned
+        || (prevAccount?.quota?.isForbidden && quota.classifyLockReason(prevAccount.quota.forbiddenReason) === 'hardForbidden')
+      );
+      const res = await runBanProbeForAccountInternal(accountId, undefined);
+      if (res.outcome === 'notBanned' && wasLocked) {
+        try {
+          await refreshSingleAccountInternal(accountId, undefined, { forceProbe: false });
+        } catch (_) {}
+      }
+      notifyStateChanged(true);
+      return {
+        ok: true,
+        outcome: res.outcome,
+        model: res.model,
+        account: store.getAccount(accountId)
+      };
     } catch (error) {
       notifyStateChanged(true);
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -1053,45 +1290,204 @@ function createAntigravityManagerService(options) {
     return { ok: true, config: updated };
   }
 
+  /** @param {Record<string, any>} payload */
+  function emitOAuthState(payload) {
+    try {
+      options.onOAuthState?.(payload);
+    } catch (_) {}
+  }
+
+  function getOAuthState() {
+    if (!activeOAuthSession) {
+      return {
+        active: false,
+        flowId: '',
+        authUrl: '',
+        clientKey: ''
+      };
+    }
+    return {
+      active: true,
+      flowId: activeOAuthSession.flowId,
+      authUrl: activeOAuthSession.authUrl,
+      clientKey: activeOAuthSession.clientKey
+    };
+  }
+
+  /** @param {string} targetFlowId */
+  function clearActiveOAuthSessionIfMatch(targetFlowId) {
+    if (activeOAuthSession && activeOAuthSession.flowId === targetFlowId) {
+      activeOAuthSession = null;
+    }
+  }
+
   /**
    * @param {string} [clientKey]
    */
   async function startOAuthLogin(clientKey) {
-    if (activeOAuthAbort) return { ok: false, error: 'OAuth login already in progress' };
+    if (activeOAuthSession) return { ok: false, error: 'OAuth login already in progress' };
     if (typeof options.openExternal !== 'function') return { ok: false, error: 'openExternal unavailable' };
+    lastCompletedOAuthFlow = null;
     const controller = new AbortController();
-    activeOAuthAbort = controller;
+    /** @type {Awaited<ReturnType<typeof oauth.createOAuthLoginSession>> | null} */
+    let session = null;
     try {
-      const { identity, token } = await oauth.runOAuthLogin({
+      session = await oauth.createOAuthLoginSession({
         clientKey,
         fetch: options.fetch,
-        openExternal: options.openExternal,
         signal: controller.signal
       });
-      const saved = store.upsertAccount({
-        email: identity.email,
-        name: identity.name,
-        disabled: false,
-        disabledReason: '',
-        disabledAt: null
-      }, token);
-      if (!saved?.id) return { ok: false, error: 'Failed to store OAuth account' };
-      resetEmptyPoolBackoff();
-      try {
-        await refreshSingleAccountInternal(saved.id);
-      } catch (_) {}
-      notifyStateChanged(true);
-      return { ok: true, account: store.getAccount(saved.id) };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
-    } finally {
-      if (activeOAuthAbort === controller) activeOAuthAbort = null;
     }
+
+    const flowId = session.flowId;
+    const completionPromise = (async () => {
+      try {
+        const { identity, token } = await session.waitForResult();
+        const saved = store.upsertAccount({
+          email: identity.email,
+          name: identity.name,
+          disabled: false,
+          disabledReason: '',
+          disabledAt: null
+        }, token);
+        if (!saved?.id) return { ok: false, error: 'Failed to store OAuth account' };
+        lastCompletedOAuthFlow = {
+          flowId,
+          state: session.state,
+          accountId: saved.id,
+          email: saved.email || identity.email,
+          completedAtMs: nowMsFn()
+        };
+        clearActiveOAuthSessionIfMatch(flowId);
+        resetEmptyPoolBackoff();
+        try {
+          await refreshSingleAccountInternal(saved.id, undefined, { forceProbe: false });
+        } catch (_) {}
+        const finalAccount = store.getAccount(saved.id);
+        notifyStateChanged(true);
+        emitOAuthState({
+          active: false,
+          completed: true,
+          flowId,
+          authUrl: '',
+          clientKey: session.clientKey,
+          account: finalAccount
+        });
+        return { ok: true, flowId, account: finalAccount };
+      } catch (error) {
+        clearActiveOAuthSessionIfMatch(flowId);
+        emitOAuthState({
+          active: false,
+          completed: false,
+          flowId,
+          authUrl: '',
+          clientKey: session.clientKey
+        });
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    })();
+
+    activeOAuthSession = {
+      flowId,
+      state: session.state,
+      authUrl: session.authUrl,
+      clientKey: session.clientKey,
+      session,
+      controller,
+      completionPromise
+    };
+
+    emitOAuthState({
+      active: true,
+      flowId,
+      authUrl: session.authUrl,
+      clientKey: session.clientKey
+    });
+
+    try {
+      await Promise.resolve(options.openExternal(session.authUrl));
+    } catch (err) {
+      (logger.warn || console.warn)(`[antigravity-manager] openExternal failed during OAuth login: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    return await completionPromise;
+  }
+
+  /**
+   * Manually submit a pasted OAuth callback URL or authorization code.
+   * Matches Antigravity-Manager v5.0.6 PR #4196 (Fixes #4193): if the browser loopback callback
+   * already saved the account and cleared the active flow, report success instead of "No active OAuth flow".
+   *
+   * @param {string} codeInput
+   * @param {{ flowId?: string }} [opts]
+   */
+  async function submitOAuthCode(codeInput, opts = {}) {
+    /** @type {{ code: string, state: string | null }} */
+    let parsed;
+    try {
+      parsed = oauth.parseManualOAuthInput(codeInput);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+
+    const current = activeOAuthSession;
+    if (current) {
+      try {
+        const submitRes = await current.session.submitManualCode(codeInput);
+        const finalRes = await current.completionPromise;
+        return {
+          ...finalRes,
+          ...(submitRes?.alreadyCompleted ? { alreadyCompleted: true } : {})
+        };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+
+    const recent = lastCompletedOAuthFlow;
+    const requestedFlowId = typeof opts?.flowId === 'string' ? opts.flowId.trim() : '';
+    const isRecent = Boolean(recent && nowMsFn() - recent.completedAtMs <= 10 * 60_000);
+    if (recent && isRecent) {
+      if (parsed.state) {
+        if (oauth.timingSafeEqualStr(parsed.state, recent.state)) {
+          return {
+            ok: true,
+            alreadyCompleted: true,
+            flowId: recent.flowId,
+            account: store.getAccount(recent.accountId)
+          };
+        }
+        if (requestedFlowId && requestedFlowId === recent.flowId) {
+          return { ok: false, error: 'OAuth state mismatch (CSRF protection)' };
+        }
+      } else if (!requestedFlowId || requestedFlowId === recent.flowId) {
+        return {
+          ok: true,
+          alreadyCompleted: true,
+          flowId: recent.flowId,
+          account: store.getAccount(recent.accountId)
+        };
+      }
+    }
+
+    return { ok: false, error: 'No active OAuth flow found. Please start OAuth login first.' };
   }
 
   function cancelOAuthLogin() {
-    if (!activeOAuthAbort) return false;
-    activeOAuthAbort.abort();
+    if (!activeOAuthSession) return false;
+    const current = activeOAuthSession;
+    activeOAuthSession = null;
+    current.controller.abort();
+    current.session.cancel();
+    emitOAuthState({
+      active: false,
+      completed: false,
+      flowId: current.flowId,
+      authUrl: '',
+      clientKey: current.clientKey
+    });
     return true;
   }
 
@@ -2042,7 +2438,12 @@ function createAntigravityManagerService(options) {
     }
     activeRefreshAbort?.abort();
     activeWarmupAbort?.abort();
-    activeOAuthAbort?.abort();
+    if (activeOAuthSession) {
+      const current = activeOAuthSession;
+      activeOAuthSession = null;
+      current.controller.abort();
+      current.session.cancel();
+    }
   }
 
   return {
@@ -2052,11 +2453,14 @@ function createAntigravityManagerService(options) {
     updateConfig,
     refreshAccounts,
     refreshAccount,
+    probeAccountBan,
     cancelRefresh,
     warmupAccounts,
     warmupAccount,
     cancelWarmup,
     startOAuthLogin,
+    submitOAuthCode,
+    getOAuthState,
     cancelOAuthLogin,
     importFromString,
     importDataDir,

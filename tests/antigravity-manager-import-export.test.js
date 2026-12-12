@@ -329,3 +329,24 @@ test('scanAndImportLocalAccounts aggregates keyring, stateDb, and fileCredential
   assert.equal(isolatedRes2.success, 1);
   assert.deepEqual(store3.listAccounts().map((a) => a.email), ['only-kr@example.com']);
 });
+
+test('importFromManagerDataDir preserves v5.0.6 last_ban_probed_at cooldown timestamp', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-imp-v506-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const dataDir = path.join(dir, 'tools');
+  fs.mkdirSync(path.join(dataDir, 'accounts'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'accounts.json'), JSON.stringify({
+    accounts: [{ id: 'acc-probed' }]
+  }));
+  fs.writeFileSync(path.join(dataDir, 'accounts', 'acc-probed.json'), JSON.stringify({
+    email: 'probed@example.com',
+    last_ban_probed_at: 1_795_500_000,
+    token: { access_token: 'ya29.p', refresh_token: '1//p', expiry_timestamp: 1_800_000_000 }
+  }));
+
+  const store = createAntigravityManagerStore({ baseDir: path.join(dir, 'store') });
+  const res = importExport.importFromManagerDataDir(dataDir, { store });
+  assert.equal(res.imported, 1);
+  assert.equal(store.listAccounts()[0].lastBanProbedAt, 1_795_500_000);
+});

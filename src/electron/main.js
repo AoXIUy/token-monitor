@@ -9222,6 +9222,11 @@ function ensureAntigravityManagerService() {
         try { antigravityManagerWindow.webContents.send('antigravityManager:importProgress', progress); } catch (_) {}
       }
     },
+    onOAuthState: (oauthState) => {
+      if (antigravityManagerWindow && !antigravityManagerWindow.isDestroyed()) {
+        try { antigravityManagerWindow.webContents.send('antigravityManager:oauthState', oauthState); } catch (_) {}
+      }
+    },
     logger: {
       log: (msg) => console.log(`[ag-manager] ${msg}`),
       warn: (msg) => console.warn(`[ag-manager] ${msg}`),
@@ -11870,6 +11875,7 @@ app.whenReady().then(() => {
   ipcMain.handle('antigravityManager:getState', () => ensureAntigravityManagerService().getState());
   ipcMain.handle('antigravityManager:updateConfig', (_event, patch) => ensureAntigravityManagerService().updateConfig(patch || {}));
   ipcMain.handle('antigravityManager:refreshAccount', (_event, id) => ensureAntigravityManagerService().refreshAccount(id));
+  ipcMain.handle('antigravityManager:probeAccountBan', (_event, id) => ensureAntigravityManagerService().probeAccountBan(id));
   ipcMain.handle('antigravityManager:refreshAccounts', (_event, ids) => ensureAntigravityManagerService().refreshAccounts(Array.isArray(ids) ? ids : []));
   ipcMain.handle('antigravityManager:refreshAll', () => ensureAntigravityManagerService().refreshAccounts([]));
   ipcMain.handle('antigravityManager:cancelRefresh', () => ensureAntigravityManagerService().cancelRefresh());
@@ -11881,6 +11887,8 @@ app.whenReady().then(() => {
   ipcMain.handle('antigravityManager:switchBestAccount', (_event, targetClient) => ensureAntigravityManagerService().switchBestAccount(targetClient));
   ipcMain.handle('antigravityManager:detectActiveClients', () => ensureAntigravityManagerService().detectActiveClientsAsync());
   ipcMain.handle('antigravityManager:startOAuthLogin', (_event, clientKey) => ensureAntigravityManagerService().startOAuthLogin(clientKey));
+  ipcMain.handle('antigravityManager:submitOAuthCode', (_event, codeInput, opts) => ensureAntigravityManagerService().submitOAuthCode(codeInput, opts || {}));
+  ipcMain.handle('antigravityManager:getOAuthState', () => ensureAntigravityManagerService().getOAuthState());
   ipcMain.handle('antigravityManager:cancelOAuthLogin', () => ensureAntigravityManagerService().cancelOAuthLogin());
   ipcMain.handle('antigravityManager:importFromString', (_event, content, options) => ensureAntigravityManagerService().importFromString(content, options || {}));
   ipcMain.handle('antigravityManager:pickAndImportJson', async (event, options) => {

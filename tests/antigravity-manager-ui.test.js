@@ -979,3 +979,60 @@ test('antigravityManager strips retired GPT models in visibleModelsForAccount an
   }
   assert.ok(i18nJs.length > 0);
 });
+
+test('antigravityManager v5.0.6 UI exposes ban-probe controls, manual OAuth submission with late callback recovery, and complete 7-locale i18n', () => {
+  const html = readRenderer('antigravityManager.html');
+  const js = readRenderer('antigravityManager.js');
+  const preload = fs.readFileSync(path.join(__dirname, '..', 'src', 'electron', 'preload.js'), 'utf8');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'electron', 'main.js'), 'utf8');
+  const { MESSAGES } = require('../src/electron/renderer/i18n');
+
+  // Refresh settings ban-probe toggle & card probe menu item
+  assert.match(html, /id="agmAutoBanProbeInput"/);
+  assert.match(js, /autoBanProbeOnQuota/);
+  assert.match(js, /probeAccountBan/);
+
+  // OAuth copy link + manual code submission + PR #4196 late-resubmission fallback
+  assert.match(html, /id="agmOAuthManualPanel"/);
+  assert.match(html, /id="agmOAuthUrlInput"/);
+  assert.match(html, /id="agmCopyOAuthUrlBtn"/);
+  assert.match(html, /id="agmOAuthCodeInput"/);
+  assert.match(html, /id="agmSubmitOAuthCodeBtn"/);
+  assert.match(js, /submitOAuthCode/);
+  assert.match(js, /oauthBaselineAccountIds/);
+  assert.match(js, /No active OAuth flow/);
+  assert.match(js, /onOAuthState/);
+
+  // Preload & main IPC wiring
+  assert.match(preload, /probeAccountBan:/);
+  assert.match(preload, /submitOAuthCode:/);
+  assert.match(preload, /onOAuthState:/);
+  assert.match(main, /antigravityManager:probeAccountBan/);
+  assert.match(main, /antigravityManager:submitOAuthCode/);
+  assert.match(main, /antigravityManager:oauthState/);
+
+  // No native HTML title tooltips introduced
+  assert.equal(/\stitle="/.test(html), false);
+
+  // All 13 new v5.0.6 i18n keys present across all 7 locales
+  const requiredKeys = [
+    'agManager.autoBanProbe',
+    'agManager.autoBanProbeDesc',
+    'agManager.probeBan',
+    'agManager.toast.probeBanned',
+    'agManager.toast.probeNotBanned',
+    'agManager.toast.probeUnknown',
+    'agManager.oauthUrlLabel',
+    'agManager.oauthCopyUrl',
+    'agManager.oauthManualCodeLabel',
+    'agManager.oauthManualCodePlaceholder',
+    'agManager.oauthSubmitCode',
+    'agManager.oauthEmptyCode',
+    'agManager.toast.oauthUrlCopied'
+  ];
+  for (const locale of Object.keys(MESSAGES)) {
+    for (const key of requiredKeys) {
+      assert.ok(String(MESSAGES[locale][key] || '').trim().length > 0, `Missing ${locale}.${key}`);
+    }
+  }
+});

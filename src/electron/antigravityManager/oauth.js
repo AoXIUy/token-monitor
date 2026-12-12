@@ -319,6 +319,330 @@ function timingSafeEqualStr(a, b) {
 }
 
 /**
+ * Parse manual OAuth input (full callback URL, schemeless localhost/127.0.0.1/[::1] URL,
+ * query fragment, or raw/percent-encoded authorization code).
+ * Matches Antigravity-Manager v5.0.6 `oauth_server.rs::parse_manual_oauth_input`.
+ *
+ * @param {string} rawInput
+ * @returns {{ code: string, state: string | null }}
+ */
+function parseManualOAuthInput(rawInput) {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) {
+    throw new Error('Authorization code cannot be empty');
+  }
+
+  /** @param {URL} urlObj */
+  const extractFromUrl = (urlObj) => {
+    const oauthError = String(urlObj.searchParams.get('error') || '').trim();
+    if (oauthError) {
+      throw new Error(`OAuth callback returned error: ${oauthError}`);
+    }
+    const code = String(urlObj.searchParams.get('code') || '').trim();
+    if (!code) return null;
+    const extractedState = String(urlObj.searchParams.get('state') || '').trim();
+    return { code, state: extractedState || null };
+  };
+
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    /** @type {URL} */
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch (err) {
+      throw new Error(`Invalid callback URL: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    }
+    const extracted = extractFromUrl(parsed);
+    if (extracted) return extracted;
+    throw new Error("Callback URL does not contain a 'code' query parameter");
+  }
+
+  if (
+    trimmed.startsWith('localhost:')
+    || trimmed.startsWith('127.0.0.1:')
+    || trimmed.startsWith('[::1]:')
+    || trimmed.includes('code=')
+    || trimmed.includes('error=')
+  ) {
+    let candidate;
+    if (trimmed.startsWith('?') || trimmed.startsWith('/')) {
+      candidate = `http://localhost${trimmed}`;
+    } else if (trimmed.includes('://')) {
+      candidate = trimmed;
+    } else if (
+      trimmed.startsWith('localhost')
+      || trimmed.startsWith('127.0.0.1')
+      || trimmed.startsWith('[::1]')
+    ) {
+      candidate = `http://${trimmed}`;
+    } else {
+      candidate = `http://localhost/?${trimmed.replace(/^&+/, '')}`;
+    }
+    let parsed = null;
+    try {
+      parsed = new URL(candidate);
+    } catch (_) {}
+    if (parsed) {
+      const extracted = extractFromUrl(parsed);
+      if (extracted) return extracted;
+    }
+  }
+
+  /** @type {string} */
+  let decodedCode;
+  try {
+    const dummyUrl = new URL(`http://localhost/?code=${trimmed}`);
+    decodedCode = String(dummyUrl.searchParams.get('code') || '').trim();
+  } catch (err) {
+    throw new Error('Invalid authorization code format', { cause: err });
+  }
+  if (!decodedCode) {
+    throw new Error('Authorization code cannot be empty');
+  }
+  return { code: decodedCode, state: null };
+}
+
+/**
+ * Start a loopback PKCE OAuth session on 127.0.0.1 that accepts completion from either
+ * the browser callback OR manual callback URL / authorization code submission (v5.0.6 PR #4196).
+ *
+ * @param {{
+ *   clientKey?: string,
+ *   fetch?: typeof fetch,
+ *   signal?: AbortSignal,
+ *   env?: NodeJS.ProcessEnv,
+ *   timeoutMs?: number,
+ *   onAuthUrl?: (url: string) => void
+ * }} options
+ */
+async function createOAuthLoginSession(options = {}) {
+  const { clientKey, fetch: fetchFn, signal, env, onAuthUrl } = options;
+  const timeoutMs = Number.isFinite(Number(options.timeoutMs)) ? Math.max(0, Number(options.timeoutMs)) : DEFAULT_OAUTH_TIMEOUT_MS;
+  const client = selectAuthClient(clientKey, env);
+  const flowId = `oauth-${crypto.randomUUID()}`;
+  const state = crypto.randomBytes(32).toString('base64url');
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+
+  /** @type {http.Server | null} */
+  let server = null;
+  let redirectUri = '';
+  let authUrl = '';
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let timer = null;
+  let settled = false;
+  /** @type {'callback' | 'manual' | null} */
+  let claimedBy = null;
+  /** @type {Promise<{ identity: { email: string, name: string, picture: string }, token: Record<string, any> }> | null} */
+  let exchangePromise = null;
+
+  /** @type {(value: { identity: { email: string, name: string, picture: string }, token: Record<string, any> }) => void} */
+  let resolveResult = () => {};
+  /** @type {(err: any) => void} */
+  let rejectResult = () => {};
+  /** @type {Promise<{ identity: { email: string, name: string, picture: string }, token: Record<string, any> }>} */
+  const resultPromise = new Promise((resolve, reject) => {
+    resolveResult = resolve;
+    rejectResult = reject;
+  });
+  // Prevent unhandledRejection when caller abandons session via cancel before awaiting waitForResult.
+  resultPromise.catch(() => {});
+
+  const cleanupListener = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    signal?.removeEventListener('abort', onAbort);
+    const active = server;
+    server = null;
+    try { active?.closeAllConnections?.(); } catch (_) {}
+    try { active?.close(); } catch (_) {}
+  };
+
+  /** @param {any} err */
+  const failBeforeClaim = (err) => {
+    if (settled || claimedBy) return;
+    settled = true;
+    cleanupListener();
+    rejectResult(err);
+  };
+
+  /**
+   * Atomically claim the code exchange slot so loopback callback and manual code submission
+   * can never double-exchange the same authorization code.
+   * @param {'callback' | 'manual'} source
+   * @param {string} authCode
+   */
+  const claimAndExchange = (source, authCode) => {
+    if (exchangePromise) {
+      return exchangePromise;
+    }
+    claimedBy = source;
+    cleanupListener();
+    exchangePromise = exchangeAuthorizationCode(
+      { code: authCode, redirectUri, codeVerifier, clientKey: client.key },
+      { fetch: fetchFn, env, signal }
+    ).then((res) => {
+      settled = true;
+      resolveResult(res);
+      return res;
+    }, (err) => {
+      settled = true;
+      rejectResult(err);
+      throw err;
+    });
+    exchangePromise.catch(() => {});
+    return exchangePromise;
+  };
+
+  const onAbort = () => {
+    const err = new Error('OAuth login cancelled');
+    err.name = 'AbortError';
+    failBeforeClaim(err);
+  };
+
+  if (signal?.aborted) {
+    const err = new Error('OAuth login cancelled');
+    err.name = 'AbortError';
+    throw err;
+  }
+
+  await new Promise((resolveReady, rejectReady) => {
+    const activeServer = http.createServer((req, res) => {
+      const baseHeaders = {
+        'cache-control': 'no-store',
+        connection: 'close'
+      };
+      if (req.method !== 'GET') {
+        res.writeHead(405, { ...baseHeaders, 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Method not allowed');
+        return;
+      }
+      /** @type {URL} */
+      let reqUrl;
+      try {
+        reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      } catch (_) {
+        res.writeHead(400, { ...baseHeaders, 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Invalid request URL');
+        return;
+      }
+      if (reqUrl.pathname === '/favicon.ico') {
+        res.writeHead(204, baseHeaders);
+        res.end();
+        return;
+      }
+      if (reqUrl.pathname !== '/callback' && reqUrl.pathname !== '/oauth-callback') {
+        res.writeHead(404, { ...baseHeaders, 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      const incomingState = reqUrl.searchParams.get('state') || '';
+      const oauthError = reqUrl.searchParams.get('error');
+      const authCode = reqUrl.searchParams.get('code') || '';
+      if (!incomingState && !oauthError && !authCode) {
+        // Preconnect / blank probe: keep listener alive for the real OAuth callback
+        res.writeHead(204, baseHeaders);
+        res.end();
+        return;
+      }
+      if (!incomingState || !timingSafeEqualStr(incomingState, state)) {
+        res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
+        res.end('<html><body><h3>Invalid OAuth state</h3></body></html>');
+        return;
+      }
+      if (oauthError) {
+        res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
+        res.end('<html><body><h3>Authorization failed. You may close this tab.</h3></body></html>');
+        failBeforeClaim(new Error(`Google OAuth denied: ${oauthError}`));
+        return;
+      }
+      if (!authCode) {
+        res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
+        res.end('<html><body><h3>Missing authorization code</h3></body></html>');
+        return;
+      }
+      res.writeHead(200, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
+      res.end('<html><body><h3>Login complete. You may close this window and return to Token Monitor.</h3></body></html>');
+      void claimAndExchange('callback', authCode);
+    });
+    server = activeServer;
+
+    let readySettled = false;
+    activeServer.on('error', (err) => {
+      if (!readySettled) {
+        readySettled = true;
+        cleanupListener();
+        rejectReady(err);
+      } else {
+        failBeforeClaim(err);
+      }
+    });
+    activeServer.listen(0, '127.0.0.1', () => {
+      if (readySettled) return;
+      readySettled = true;
+      const addr = activeServer.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      redirectUri = `http://127.0.0.1:${port}/callback`;
+      const urlObj = new URL(AUTH_URL);
+      urlObj.searchParams.set('client_id', client.clientId);
+      urlObj.searchParams.set('redirect_uri', redirectUri);
+      urlObj.searchParams.set('response_type', 'code');
+      urlObj.searchParams.set('scope', SCOPES.join(' '));
+      urlObj.searchParams.set('access_type', 'offline');
+      urlObj.searchParams.set('prompt', 'select_account consent');
+      urlObj.searchParams.set('state', state);
+      urlObj.searchParams.set('code_challenge', codeChallenge);
+      urlObj.searchParams.set('code_challenge_method', 'S256');
+      authUrl = urlObj.toString();
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const err = new Error('OAuth login timed out');
+          err.name = 'TimeoutError';
+          failBeforeClaim(err);
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      onAuthUrl?.(authUrl);
+      resolveReady(undefined);
+    });
+  });
+
+  return {
+    flowId,
+    authUrl,
+    redirectUri,
+    state,
+    clientKey: client.key,
+    waitForResult: () => resultPromise,
+    /**
+     * @param {string} rawInput
+     * @returns {Promise<{ identity: { email: string, name: string, picture: string }, token: Record<string, any>, alreadyCompleted?: boolean }>}
+     */
+    submitManualCode: async (rawInput) => {
+      const { code, state: extractedState } = parseManualOAuthInput(rawInput);
+      if (extractedState && !timingSafeEqualStr(extractedState, state)) {
+        throw new Error('OAuth state mismatch (CSRF protection)');
+      }
+      if (claimedBy === 'callback' && exchangePromise) {
+        const res = await exchangePromise;
+        return { ...res, alreadyCompleted: true };
+      }
+      if (settled && !exchangePromise) {
+        throw new Error('No active OAuth flow found. Please start OAuth login first.');
+      }
+      return await claimAndExchange('manual', code);
+    },
+    cancel: () => {
+      onAbort();
+    }
+  };
+}
+
+/**
  * Run loopback browser OAuth flow on 127.0.0.1 ephemeral port with PKCE + 32-byte state.
  * @param {{
  *   clientKey?: string,
@@ -331,145 +655,14 @@ function timingSafeEqualStr(a, b) {
  * }} options
  */
 async function runOAuthLogin(options) {
-  const { clientKey, fetch: fetchFn, openExternal, signal, env, onAuthUrl } = options;
-  const timeoutMs = Number.isFinite(Number(options.timeoutMs)) ? Math.max(0, Number(options.timeoutMs)) : DEFAULT_OAUTH_TIMEOUT_MS;
-  const client = selectAuthClient(clientKey, env);
-  const state = crypto.randomBytes(32).toString('base64url');
-  const codeVerifier = crypto.randomBytes(32).toString('base64url');
-  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-
-  /** @type {http.Server | null} */
-  let server = null;
-  let redirectUri = '';
-  /** @type {string} */
-  let code;
+  const session = await createOAuthLoginSession(options);
   try {
-    code = await new Promise((resolve, reject) => {
-      let settled = false;
-      /** @type {ReturnType<typeof setTimeout> | null} */
-      let timer = null;
-      /**
-       * @param {any} err
-       * @param {string} [value]
-       */
-      const finish = (err, value) => {
-        if (settled) return;
-        settled = true;
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        signal?.removeEventListener('abort', onAbort);
-        if (err) reject(err);
-        else resolve(String(value || ''));
-      };
-      const onAbort = () => {
-        const err = new Error('OAuth login cancelled');
-        err.name = 'AbortError';
-        finish(err);
-      };
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
-      signal?.addEventListener('abort', onAbort, { once: true });
-
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          const err = new Error('OAuth login timed out');
-          err.name = 'TimeoutError';
-          finish(err);
-        }, timeoutMs);
-        timer.unref?.();
-      }
-
-      const activeServer = http.createServer((req, res) => {
-        const baseHeaders = {
-          'cache-control': 'no-store',
-          connection: 'close'
-        };
-        if (req.method !== 'GET') {
-          res.writeHead(405, { ...baseHeaders, 'content-type': 'text/plain; charset=utf-8' });
-          res.end('Method not allowed');
-          return;
-        }
-        /** @type {URL} */
-        let reqUrl;
-        try {
-          reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-        } catch (_) {
-          res.writeHead(400, { ...baseHeaders, 'content-type': 'text/plain; charset=utf-8' });
-          res.end('Invalid request URL');
-          return;
-        }
-        if (reqUrl.pathname === '/favicon.ico') {
-          res.writeHead(204, baseHeaders);
-          res.end();
-          return;
-        }
-        if (reqUrl.pathname !== '/callback' && reqUrl.pathname !== '/oauth-callback') {
-          res.writeHead(404, { ...baseHeaders, 'content-type': 'text/plain; charset=utf-8' });
-          res.end('Not found');
-          return;
-        }
-        const incomingState = reqUrl.searchParams.get('state') || '';
-        const oauthError = reqUrl.searchParams.get('error');
-        const authCode = reqUrl.searchParams.get('code') || '';
-        if (!incomingState && !oauthError && !authCode) {
-          // Preconnect / blank probe: keep listener alive for the real OAuth callback
-          res.writeHead(204, baseHeaders);
-          res.end();
-          return;
-        }
-        if (!incomingState || !timingSafeEqualStr(incomingState, state)) {
-          res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
-          res.end('<html><body><h3>Invalid OAuth state</h3></body></html>');
-          return;
-        }
-        if (oauthError) {
-          res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
-          res.end('<html><body><h3>Authorization failed. You may close this tab.</h3></body></html>');
-          finish(new Error(`Google OAuth denied: ${oauthError}`));
-          return;
-        }
-        if (!authCode) {
-          res.writeHead(400, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
-          res.end('<html><body><h3>Missing authorization code</h3></body></html>');
-          return;
-        }
-        res.writeHead(200, { ...baseHeaders, 'content-type': 'text/html; charset=utf-8' });
-        res.end('<html><body><h3>Login complete. You may close this window and return to Token Monitor.</h3></body></html>');
-        finish(null, authCode);
-      });
-      server = activeServer;
-
-      activeServer.on('error', (err) => finish(err));
-      activeServer.listen(0, '127.0.0.1', () => {
-        const addr = activeServer.address();
-        const port = typeof addr === 'object' && addr ? addr.port : 0;
-        redirectUri = `http://127.0.0.1:${port}/callback`;
-        const authUrl = new URL(AUTH_URL);
-        authUrl.searchParams.set('client_id', client.clientId);
-        authUrl.searchParams.set('redirect_uri', redirectUri);
-        authUrl.searchParams.set('response_type', 'code');
-        authUrl.searchParams.set('scope', SCOPES.join(' '));
-        authUrl.searchParams.set('access_type', 'offline');
-        authUrl.searchParams.set('prompt', 'select_account consent');
-        authUrl.searchParams.set('state', state);
-        authUrl.searchParams.set('code_challenge', codeChallenge);
-        authUrl.searchParams.set('code_challenge_method', 'S256');
-        const urlStr = authUrl.toString();
-        onAuthUrl?.(urlStr);
-        Promise.resolve(openExternal(urlStr)).catch((err) => finish(err));
-      });
-    });
-  } finally {
-    const active = /** @type {http.Server | null} */ (server);
-    try { active?.closeAllConnections?.(); } catch (_) {}
-    try { active?.close(); } catch (_) {}
+    await Promise.resolve(options.openExternal(session.authUrl));
+  } catch (err) {
+    session.cancel();
+    throw err;
   }
-
-  return await exchangeAuthorizationCode({ code, redirectUri, codeVerifier, clientKey: client.key }, { fetch: fetchFn, env, signal });
+  return await session.waitForResult();
 }
 
 module.exports = {
@@ -480,12 +673,15 @@ module.exports = {
   SCOPES,
   TOKEN_REFRESH_SKEW_SECONDS,
   buildOAuthClients,
+  createOAuthLoginSession,
   ensureFreshToken,
   exchangeAuthorizationCode,
   fetchUserInfo,
   getCandidateClients,
   isGcpEnterpriseClient,
+  parseManualOAuthInput,
   refreshAccessToken,
   runOAuthLogin,
-  selectAuthClient
+  selectAuthClient,
+  timingSafeEqualStr
 };

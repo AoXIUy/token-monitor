@@ -189,6 +189,7 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     getState: () => ipcRenderer.invoke('antigravityManager:getState'),
     updateConfig: (patch) => ipcRenderer.invoke('antigravityManager:updateConfig', patch),
     refreshAccount: (id) => ipcRenderer.invoke('antigravityManager:refreshAccount', id),
+    probeAccountBan: (id) => ipcRenderer.invoke('antigravityManager:probeAccountBan', id),
     refreshAccounts: (ids) => ipcRenderer.invoke('antigravityManager:refreshAccounts', ids),
     refreshAll: () => ipcRenderer.invoke('antigravityManager:refreshAll'),
     cancelRefresh: () => ipcRenderer.invoke('antigravityManager:cancelRefresh'),
@@ -200,6 +201,8 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     switchBestAccount: (targetClient) => ipcRenderer.invoke('antigravityManager:switchBestAccount', targetClient),
     detectActiveClients: () => ipcRenderer.invoke('antigravityManager:detectActiveClients'),
     startOAuthLogin: (clientKey) => ipcRenderer.invoke('antigravityManager:startOAuthLogin', clientKey),
+    submitOAuthCode: (codeInput, opts) => ipcRenderer.invoke('antigravityManager:submitOAuthCode', codeInput, opts),
+    getOAuthState: () => ipcRenderer.invoke('antigravityManager:getOAuthState'),
     cancelOAuthLogin: () => ipcRenderer.invoke('antigravityManager:cancelOAuthLogin'),
     importFromString: (content, options) => ipcRenderer.invoke('antigravityManager:importFromString', content, options),
     pickAndImportJson: (options) => ipcRenderer.invoke('antigravityManager:pickAndImportJson', options),
@@ -234,6 +237,11 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
       const listener = (_event, progress) => { try { callback(progress); } catch (_) {} };
       ipcRenderer.on('antigravityManager:importProgress', listener);
       return () => ipcRenderer.removeListener('antigravityManager:importProgress', listener);
+    },
+    onOAuthState: (callback) => {
+      const listener = (_event, oauthState) => { try { callback(oauthState); } catch (_) {} };
+      ipcRenderer.on('antigravityManager:oauthState', listener);
+      return () => ipcRenderer.removeListener('antigravityManager:oauthState', listener);
     }
   },
   workbuddy: {
