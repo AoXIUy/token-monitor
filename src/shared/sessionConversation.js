@@ -517,8 +517,17 @@ function parseAntigravityConversation(records) {
   return messages;
 }
 
-function inside(root, file) {
-  const relative = path.relative(fs.realpathSync(root), fs.realpathSync(file));
+function stripWin32VerbatimPrefix(filePath, platform = process.platform) {
+  if (platform !== 'win32' || typeof filePath !== 'string') return filePath;
+  if (/^\\\\\?\\UNC\\/i.test(filePath)) return `\\\\${filePath.slice(8)}`;
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(filePath)) return filePath.slice(4);
+  return filePath;
+}
+
+function inside(root, file, platform = process.platform) {
+  const realRoot = stripWin32VerbatimPrefix(fs.realpathSync(stripWin32VerbatimPrefix(root, platform)), platform);
+  const realFile = stripWin32VerbatimPrefix(fs.realpathSync(stripWin32VerbatimPrefix(file, platform)), platform);
+  const relative = path.relative(realRoot, realFile);
   return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
@@ -652,15 +661,15 @@ function sourceFile(client, sessionId, home, env, platform = process.platform) {
   if (client === 'antigravity') {
     for (const root of antigravityRoots(home, env, platform)) {
       const file = path.join(root, 'brain', sessionId, '.system_generated', 'logs', 'transcript_full.jsonl');
-      try { if (fs.statSync(file).isFile() && inside(root, file)) return file; } catch (_) {}
+      try { if (fs.statSync(file).isFile() && inside(root, file, platform)) return file; } catch (_) {}
     }
     return '';
   }
-  const root = (typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim())
+  const root = stripWin32VerbatimPrefix((typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.trim())
     ? env.CODEX_HOME.trim()
-    : path.join(home, '.codex');
+    : path.join(home, '.codex'), platform);
   const file = resolveSessionFile('codex', sessionId, home, { env });
-  if (file && inside(root, file)) return file;
+  if (file && inside(root, file, platform)) return file;
   // Dots/native thread identities can be bare UUIDs rather than rollout names.
   if (!/^[a-f0-9-]{36}$/i.test(sessionId)) return '';
   const { discoverDbPaths } = require('./providers/codex/sessionMetadata');
@@ -680,8 +689,9 @@ function sourceFile(client, sessionId, home, env, platform = process.platform) {
       db = openDb(dbPath, sqlite);
       const row = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(sessionId);
       if (!row?.rollout_path) continue;
-      const candidate = path.isAbsolute(row.rollout_path) ? row.rollout_path : path.join(root, row.rollout_path);
-      if (inside(root, candidate)) return candidate;
+      const rawRollout = stripWin32VerbatimPrefix(row.rollout_path, platform);
+      const candidate = path.isAbsolute(rawRollout) ? rawRollout : path.join(root, rawRollout);
+      if (inside(root, candidate, platform)) return candidate;
     } catch (_) {} finally { db?.close(); }
   }
   return '';

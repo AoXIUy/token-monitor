@@ -101,23 +101,51 @@ function buildWindowsLauncher({ scriptPath, execPath }) {
   ].join('\r\n');
 }
 
-function writeFileIfChangedAtomic(filePath, content, mode) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+const WIN32_RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WIN32_RENAME_RETRY_DELAYS_MS = [20, 40, 80, 140];
+let syncSleepCell = null;
+
+function sleepSyncBestEffort(ms) {
+  if (!(ms > 0)) return;
+  try {
+    if (!syncSleepCell) syncSleepCell = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(syncSleepCell, 0, 0, ms);
+  } catch (_) {}
+}
+
+function writeFileIfChangedAtomic(filePath, content, mode, { fsApi = fs, platform = process.platform } = {}) {
+  fsApi.mkdirSync(path.dirname(filePath), { recursive: true });
   let existing = null;
-  try { existing = fs.readFileSync(filePath, 'utf8'); } catch (_) {}
+  try { existing = fsApi.readFileSync(filePath, 'utf8'); } catch (_) {}
   if (existing === content) {
     if (mode !== undefined) {
-      try { fs.chmodSync(filePath, mode); } catch (_) {}
+      try { fsApi.chmodSync(filePath, mode); } catch (_) {}
     }
     return false;
   }
   const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tempPath, content, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
-  if (mode !== undefined) {
-    try { fs.chmodSync(tempPath, mode); } catch (_) {}
+  try {
+    fsApi.writeFileSync(tempPath, content, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
+    if (mode !== undefined) {
+      try { fsApi.chmodSync(tempPath, mode); } catch (_) {}
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        fsApi.renameSync(tempPath, filePath);
+        break;
+      } catch (err) {
+        const code = String(err?.code || '');
+        if (platform !== 'win32' || !WIN32_RENAME_RETRY_CODES.has(code) || attempt >= WIN32_RENAME_RETRY_DELAYS_MS.length) {
+          throw err;
+        }
+        sleepSyncBestEffort(WIN32_RENAME_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+    return true;
+  } catch (err) {
+    try { fsApi.unlinkSync(tempPath); } catch (_) {}
+    throw err;
   }
-  fs.renameSync(tempPath, filePath);
-  return true;
 }
 
 function ensureApprovalHookLauncher({
@@ -381,5 +409,6 @@ module.exports = {
   resolveCodexHooksPath,
   resolveLauncherPaths,
   uninstallAntigravityHook,
-  uninstallCodexHook
+  uninstallCodexHook,
+  writeFileIfChangedAtomic
 };

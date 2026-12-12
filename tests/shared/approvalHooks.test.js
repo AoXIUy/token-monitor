@@ -13,7 +13,8 @@ const {
   installAntigravityHook,
   installCodexHook,
   uninstallAntigravityHook,
-  uninstallCodexHook
+  uninstallCodexHook,
+  writeFileIfChangedAtomic
 } = require('../../src/shared/approvalHooks');
 
 test('Codex hook install/uninstall preserves existing entries, uses short timeout without wait message, and refuses invalid JSON', (t) => {
@@ -89,4 +90,39 @@ test('Antigravity hook install/uninstall preserves unrelated hooks, updates matc
   fs.writeFileSync(hooksFile, '[]', 'utf8');
   assert.throws(() => installAntigravityHook({ filePath: hooksFile, dataDir }), /Expected JSON object/);
   assert.equal(inspectAntigravityHook({ filePath: hooksFile, dataDir }).invalidJson, true);
+
+  // Windows atomic write retries transient EPERM and cleans up .tmp on fatal failure
+  const targetAtomic = path.join(dir, 'atomic', 'test.json');
+  let renames = 0;
+  writeFileIfChangedAtomic(targetAtomic, '{"ok":true}\n', undefined, {
+    platform: 'win32',
+    fsApi: {
+      ...fs,
+      renameSync: (src, dst) => {
+        renames += 1;
+        if (renames === 1) {
+          const e = new Error('transient lock');
+          e.code = 'EPERM';
+          throw e;
+        }
+        fs.renameSync(src, dst);
+      }
+    }
+  });
+  assert.equal(renames, 2);
+  assert.equal(fs.readFileSync(targetAtomic, 'utf8'), '{"ok":true}\n');
+
+  assert.throws(() => writeFileIfChangedAtomic(targetAtomic, '{"ok":false}\n', undefined, {
+    platform: 'win32',
+    fsApi: {
+      ...fs,
+      renameSync: () => {
+        const e = new Error('fatal failure');
+        e.code = 'EXDEV';
+        throw e;
+      }
+    }
+  }), /fatal failure/);
+  const leftTmp = fs.readdirSync(path.dirname(targetAtomic)).filter((n) => n.endsWith('.tmp'));
+  assert.deepEqual(leftTmp, []);
 });

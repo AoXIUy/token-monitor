@@ -402,4 +402,22 @@ test('Codex v4.0.52 sync: resolves threads via sqlite_home / CODEX_SQLITE_HOME a
   // Legacy unsalted Codex cursor must be rejected as source_changed.
   const legacyRevision = createHash('sha256').update(fs.readFileSync(rollout)).digest('hex').slice(0, 24);
   assert.equal(readSessionConversation(query(`codex:${thread}`, `${legacyRevision}:0`), { home: root, env: {} }).error, 'source_changed');
+
+  if (process.platform === 'win32') {
+    const winThread = '22222222-3333-4444-5555-666666666666';
+    const winRollout = path.join(root, `.codex/sessions/2026/12/10/rollout-2026-12-10T01-00-00-${winThread}.jsonl`);
+    write(winRollout, [
+      record('session_meta', { id: winThread }),
+      record('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'win32 verbatim rollout' }] })
+    ]);
+    const dbWin = new sqlite.DatabaseSync(path.join(sqliteDir, 'state_5.sqlite'));
+    dbWin.prepare('INSERT INTO threads VALUES (?, ?)').run(winThread, `\\\\?\\${winRollout}`);
+    dbWin.close();
+    const verbatimPage = readSessionConversation(query(`codex:${winThread}`), {
+      home: root,
+      env: { CODEX_HOME: `\\\\?\\${path.join(root, '.codex')}` },
+      platform: 'win32'
+    });
+    assert.equal(verbatimPage.messages[0].text, 'win32 verbatim rollout');
+  }
 });

@@ -37,15 +37,20 @@ test('scheduler skips startup refresh when startupRefresh is false and triggers 
   assert.equal(runs, 0);
 
   let startupReasons = [];
+  let resolveStartup;
+  const startupDone = new Promise((r) => { resolveStartup = r; });
   const onScheduler = createAntigravityManagerScheduler({
     getConfig: () => ({ startupRefresh: true, autoRefresh: false, refreshIntervalMinutes: 10 }),
     getAccountCount: () => 2,
-    onRefreshAll: async (reason) => { startupReasons.push(reason); },
+    onRefreshAll: async (reason) => {
+      startupReasons.push(reason);
+      resolveStartup();
+    },
     pollMs: 1000,
     startupDelayMs: 5
   });
   onScheduler.start();
-  await new Promise((r) => setTimeout(r, 30));
+  await startupDone;
   onScheduler.stop();
   assert.deepEqual(startupReasons, ['startup']);
 });
@@ -67,6 +72,8 @@ test('scheduler tryAcquireLock enforces single-flight exclusion', () => {
 test('scheduler keeps lastRefreshTimestamp=0 at start and notifies onRefreshStateChange after lock release', async () => {
   let clockSec = 10_000;
   const observed = [];
+  let resolveFinished;
+  const refreshFinished = new Promise((r) => { resolveFinished = r; });
   const scheduler = createAntigravityManagerScheduler({
     getConfig: () => ({ startupRefresh: true, autoRefresh: false, refreshIntervalMinutes: 10 }),
     getAccountCount: () => 1,
@@ -81,6 +88,7 @@ test('scheduler keeps lastRefreshTimestamp=0 at start and notifies onRefreshStat
         lockState: scheduler.isRefreshing(),
         lastRefreshAt: scheduler.getLastRefreshTimestamp()
       });
+      if (!isRefreshing) resolveFinished();
     },
     pollMs: 1000,
     startupDelayMs: 5
@@ -89,7 +97,7 @@ test('scheduler keeps lastRefreshTimestamp=0 at start and notifies onRefreshStat
   scheduler.start();
   // Before any actual refresh completes, lastRefreshAt must stay 0 (not app launch time)
   assert.equal(scheduler.getLastRefreshTimestamp(), 0);
-  await new Promise((r) => setTimeout(r, 40));
+  await refreshFinished;
   scheduler.stop();
 
   assert.deepEqual(observed, [

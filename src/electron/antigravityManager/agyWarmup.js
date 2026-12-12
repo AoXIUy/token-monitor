@@ -1,7 +1,7 @@
 // @ts-check
 'use strict';
 
-const { spawn } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -370,19 +370,66 @@ function resolveCommandInvocation(command, args, platform, env) {
   };
 }
 
+const WIN32_RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
+const WIN32_RM_RETRY_DELAYS_MS = [30, 60, 120, 220, 350];
+
 /**
- * Terminate a child process with SIGTERM followed by SIGKILL escalation.
+ * Remove a temporary credential directory reliably on Windows even when Defender or
+ * a just-exited `agy` process holds a short-lived file handle.
+ *
+ * @param {typeof fs} fsApi
+ * @param {string} dirPath
+ * @param {NodeJS.Platform} platform
+ */
+async function removeTempDirWithRetry(fsApi, dirPath, platform) {
+  const delays = platform === 'win32' ? WIN32_RM_RETRY_DELAYS_MS : [];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fsApi.promises.rm(dirPath, {
+        recursive: true,
+        force: true,
+        maxRetries: platform === 'win32' ? 5 : 0,
+        retryDelay: 50
+      });
+      return;
+    } catch (error) {
+      const code = String(/** @type {any} */ (error)?.code || '');
+      if (code === 'ENOENT') return;
+      if (platform !== 'win32' || !WIN32_RETRYABLE_RM_CODES.has(code) || attempt >= delays.length) {
+        throw error;
+      }
+      await new Promise((resolve) => {
+        setTimeout(resolve, delays[attempt]);
+      });
+    }
+  }
+}
+
+/**
+ * Terminate a child process with SIGTERM followed by SIGKILL (and Win32 process-tree taskkill) escalation.
  *
  * @param {any} child
  * @param {number} [graceMs]
+ * @param {{ platform?: NodeJS.Platform, killTree?: boolean }} [opts]
  * @returns {ReturnType<typeof setTimeout> | null}
  */
-function terminateChildProcess(child, graceMs = 1000) {
+function terminateChildProcess(child, graceMs = 1000, opts = {}) {
   if (!child) return null;
+  const killWin32Tree = () => {
+    if (opts.killTree && opts.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+      try {
+        execFile('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
+          windowsHide: true,
+          timeout: 4000
+        }, () => {});
+      } catch (_) {}
+    }
+  };
   try { child.kill('SIGTERM'); } catch (_) {
     try { child.kill(); } catch (_) {}
   }
   const forceTimer = setTimeout(() => {
+    killWin32Tree();
     try { child.kill('SIGKILL'); } catch (_) {}
   }, graceMs);
   forceTimer.unref?.();
@@ -490,8 +537,9 @@ function runAgyPrintCommand({
       return;
     }
 
+    const killOpts = { platform, killTree: !spawnFn && platform === 'win32' };
     const onAbort = () => {
-      killEscalationTimer = terminateChildProcess(child, 500);
+      killEscalationTimer = terminateChildProcess(child, 500, killOpts);
       child.once?.('close', clearKillTimer);
       child.once?.('error', clearKillTimer);
       const err = new Error('Aborted');
@@ -503,7 +551,7 @@ function runAgyPrintCommand({
     const hardTimeoutMs = Math.max(5_000, (Number(timeoutMs) || DEFAULT_AGY_WARMUP_TIMEOUT_MS) + 10_000);
     deadlineTimer = setTimeout(() => {
       timedOut = true;
-      killEscalationTimer = terminateChildProcess(child, 1000);
+      killEscalationTimer = terminateChildProcess(child, 1000, killOpts);
     }, hardTimeoutMs);
     deadlineTimer.unref?.();
 
@@ -515,7 +563,7 @@ function runAgyPrintCommand({
       if (!authPromptDetected && AUTH_PROMPT_RE.test(stderr)) {
         authPromptDetected = true;
         if (!killEscalationTimer) {
-          killEscalationTimer = terminateChildProcess(child, 500);
+          killEscalationTimer = terminateChildProcess(child, 500, killOpts);
         }
       }
     });
@@ -636,9 +684,9 @@ function createAgyCredentialSession(deps = {}) {
     }
 
     const cleanupTemp = async () => {
-      activeTempDirs.delete(tmpHome);
       try {
-        await fsApi.promises.rm(tmpHome, { recursive: true, force: true });
+        await removeTempDirWithRetry(fsApi, tmpHome, platform);
+        activeTempDirs.delete(tmpHome);
       } catch (_) {}
     };
 
@@ -704,10 +752,11 @@ function createAgyCredentialSession(deps = {}) {
 
   async function restore() {
     for (const dir of [...activeTempDirs]) {
-      activeTempDirs.delete(dir);
       try {
-        await fsApi.promises.rm(dir, { recursive: true, force: true });
-      } catch (_) {}
+        await removeTempDirWithRetry(fsApi, dir, platform);
+      } catch (_) {} finally {
+        activeTempDirs.delete(dir);
+      }
     }
 
     if (usesSystemKeyring && keyringModified) {

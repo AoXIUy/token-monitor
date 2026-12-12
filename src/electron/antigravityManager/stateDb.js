@@ -21,6 +21,27 @@ function getSqlite() {
 }
 
 /**
+ * Deduplicate paths while respecting case-insensitive NTFS semantics on Windows.
+ *
+ * @param {string[]} paths
+ * @param {NodeJS.Platform} platform
+ * @returns {string[]}
+ */
+function dedupePathsForPlatform(paths, platform) {
+  if (platform !== 'win32') return [...new Set(paths)];
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  for (const p of paths) {
+    const key = String(p).toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(p);
+    }
+  }
+  return out;
+}
+/**
  * Candidate state.vscdb paths matching Antigravity-Manager db.rs.
  * Strictly isolates `ide` and `classic`.
  *
@@ -70,17 +91,18 @@ function getAllCandidateDbPaths(targetIde = null, deps = {}) {
     }
   }
 
-  return [...new Set(paths)];
+  return dedupePathsForPlatform(paths, platform);
 }
 
 /**
  * @param {{ platform?: NodeJS.Platform, home?: string, env?: NodeJS.ProcessEnv }} [deps]
  */
 function getAllAntigravityDbPaths(deps = {}) {
-  return [...new Set([
+  const platform = deps.platform || process.platform;
+  return dedupePathsForPlatform([
     ...getAllCandidateDbPaths('classic', deps),
     ...getAllCandidateDbPaths('ide', deps)
-  ])];
+  ], platform);
 }
 
 /**

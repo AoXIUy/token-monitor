@@ -150,6 +150,11 @@ test('stateDb preserves isGcpTos=false on personal accounts, recovers corrupt oa
   });
   assert.ok(winPaths.includes('D:\\Apps\\Antigravity\\data\\user-data\\User\\globalStorage\\state.vscdb'));
   assert.ok(winPaths.includes('C:\\Users\\Alice\\AppData\\Roaming\\Antigravity\\User\\globalStorage\\state.vscdb'));
+  assert.equal(
+    winPaths.filter((p) => p.toLowerCase().includes('\\roaming\\antigravity\\')).length,
+    1,
+    'Windows case-insensitive APPDATA candidate must not duplicate Antigravity vs antigravity'
+  );
 });
 
 test('stateDb injectTokenToDbAsync writes token and machine IDs in one transaction and skips redundant fresh backups', async (t) => {

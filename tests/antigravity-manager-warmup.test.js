@@ -663,4 +663,43 @@ test('createAgyCredentialSession isolates Linux file credentials and safely snap
   assert.equal(deleted, true);
   assert.equal(winStore, null);
   assert.equal(fs.existsSync(sWin.tmpHome), false);
+
+  // 4. Windows transient EBUSY/EACCES file lock during cleanupTemp/restore retries until directory is removed
+  let rmAttempts = 0;
+  const flakyFs = {
+    ...fs,
+    promises: {
+      ...fs.promises,
+      rm: async (target, opts) => {
+        rmAttempts += 1;
+        if (rmAttempts <= 2) {
+          const err = new Error('transient AV scan lock');
+          err.code = rmAttempts === 1 ? 'EBUSY' : 'EACCES';
+          throw err;
+        }
+        return fs.promises.rm(target, opts);
+      }
+    }
+  };
+  const winFlakySess = agyWarmup.createAgyCredentialSession({
+    platform: 'win32',
+    tmpDir: tmpBase,
+    fs: flakyFs,
+    keyring: {
+      parseKeyringPayload: keyring.parseKeyringPayload,
+      readRawSystemKeyringAsync: async () => null,
+      writeToSystemKeyringAsync: async () => {},
+      writeRawSystemKeyringAsync: async () => {},
+      deleteFromSystemKeyringAsync: async () => {}
+    }
+  });
+  const stagedFlaky = await winFlakySess.stageAccount({
+    accessToken: 'ya29.flaky',
+    refreshToken: '1//flaky',
+    expiryTimestamp: 1800000000,
+    email: 'flaky@example.com'
+  });
+  await winFlakySess.restore();
+  assert.equal(rmAttempts, 3);
+  assert.equal(fs.existsSync(stagedFlaky.tmpHome), false);
 });
