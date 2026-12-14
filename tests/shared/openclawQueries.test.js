@@ -918,7 +918,7 @@ test('getLimitsOverviewQuery enriches reset countdowns and credits while never l
   assert.equal(overview.tightestUsedPct, 100);
 
   const claude = overview.providers.find((p) => p.provider === 'claude');
-  assert.equal(claude.providerLabel, 'Claude Code');
+  assert.equal(claude.providerLabel, 'Claude');
   assert.equal(claude.label, 'Max');
   assert.equal(claude.windows[0].label, 'Session');
   assert.equal(claude.windows[0].resetsInMs, 2 * 60 * 60 * 1000);

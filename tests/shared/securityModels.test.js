@@ -229,7 +229,11 @@ test('V-13: normalizeSubscriptions caps array count, top-ups, and text lengths',
   assert.ok(normalized[0].binding.profileName.length <= 256);
   assert.ok(normalized[0].binding.accountKey.length <= 256);
   assert.ok(normalized[0].binding.accountEmail.length <= 256);
-  assert.equal(normalized[0].topUps.length, 500);
+  assert.equal(normalized[0].topUps.length, 0);
+
+  const normalizedTopUps = normalizeSubscriptions([{ ...hugeInput[0], kind: 'topup' }]);
+  assert.equal(normalizedTopUps.length, 1);
+  assert.equal(normalizedTopUps[0].topUps.length, 500);
 });
 
 test('V-11: Date.UTC(0..99) year expansion DoS is blocked across usageReport and openclawQueries', () => {

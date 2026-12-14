@@ -322,7 +322,7 @@ test('Hub /api/query/*, privacy gates, OpenClaw push/history, approval alerts, a
   assert.equal(JSON.stringify(limRes).includes('secret-owner@example.com'), false);
   assert.equal(limRes.limitsHistory.available, false);
 
-  await fetch(`${baseUrl}/api/subscriptions`, {
+  await fetch(`${baseUrl}/api/v2/subscriptions`, {
     method: 'PUT',
     headers: { ...auth, 'content-type': 'application/json' },
     body: JSON.stringify({

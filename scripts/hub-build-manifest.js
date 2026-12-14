@@ -60,6 +60,7 @@ const WORKER_SHARED_PACKAGE = Object.freeze({
 const CORE_SOURCE_FILES = WORKER_SHARED_MODULES.map((name) => `src/shared/${name}`);
 const NODE_RUNTIME_SOURCE_FILES = Object.freeze([
   'src/hub/server.js',
+  'src/hub/sqliteStore.js',
   'src/hub/tls.js',
   'src/hub/reports.js',
   'src/hub/integrations.js',

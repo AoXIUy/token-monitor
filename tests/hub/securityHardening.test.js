@@ -219,7 +219,7 @@ test('V-09 & V-13 & V-14: hardened timeouts, SSE cap, upfront Content-Length 413
     if (process.platform !== 'win32') {
       fs.chmodSync(dir, 0o555);
       try {
-        const subErr = await fetch(`${base}/api/subscriptions`, {
+        const subErr = await fetch(`${base}/api/v2/subscriptions`, {
           method: 'PUT',
           headers: { ...auth, 'content-type': 'application/json' },
           body: JSON.stringify({ subscriptions: [] })
