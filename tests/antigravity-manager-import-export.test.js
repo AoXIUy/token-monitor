@@ -350,3 +350,224 @@ test('importFromManagerDataDir preserves v5.0.6 last_ban_probed_at cooldown time
   assert.equal(res.imported, 1);
   assert.equal(store.listAccounts()[0].lastBanProbedAt, 1_795_500_000);
 });
+
+test('fileCredentials expands GEMINI_HOME tilde, filters non-Antigravity oauth_creds.json, and reads backups/base64', async (t) => {
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-fc-ext-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. GEMINI_HOME tilde expansion on Linux and Windows
+  assert.equal(
+    fileCredentials.resolveGeminiDir({ GEMINI_HOME: '~/.custom-gemini' }, '/home/alice', 'linux'),
+    '/home/alice/.custom-gemini'
+  );
+  assert.equal(
+    fileCredentials.resolveGeminiDir({ GEMINI_HOME: '~\\.custom-gemini' }, 'C:\\Users\\Alice', 'win32'),
+    'C:\\Users\\Alice\\.custom-gemini'
+  );
+
+  // 2. Gemini CLI oauth_creds.json (no aicode scope) is skipped; backup & go-keyring-base64 files are discovered
+  const gemDir = path.join(dir, '.gemini');
+  fs.mkdirSync(path.join(gemDir, 'antigravity-cli'), { recursive: true });
+  fs.mkdirSync(path.join(gemDir, 'antigravity-acp'), { recursive: true });
+  fs.writeFileSync(path.join(gemDir, 'oauth_creds.json'), JSON.stringify({
+    refresh_token: '1//gemini-cli-not-ag',
+    scope: 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email'
+  }));
+  const b64Payload = `go-keyring-base64:${Buffer.from(JSON.stringify({
+    token: { refresh_token: '1//cli-bak-rt' },
+    id_token_email: 'bak@example.com'
+  }), 'utf8').toString('base64')}`;
+  fs.writeFileSync(path.join(gemDir, 'antigravity-cli', 'antigravity-oauth-token.antigravity.bak'), b64Payload);
+  fs.writeFileSync(path.join(gemDir, 'antigravity-acp', 'acp_token.json.bak'), JSON.stringify({
+    refresh_token: '1//acp-bak-rt',
+    project_id: 'proj-acp-bak'
+  }));
+
+  const entries = await fileCredentials.readLocalCredentialFilesAsync({ geminiDir: gemDir });
+  assert.equal(entries.some((e) => e.refreshToken === '1//gemini-cli-not-ag'), false, 'Gemini CLI oauth_creds.json must be skipped');
+  assert.deepEqual(entries, [
+    { source: 'cli-backup-antigravity', refreshToken: '1//cli-bak-rt', email: 'bak@example.com', projectId: '' },
+    { source: 'acp-backup', refreshToken: '1//acp-bak-rt', email: '', projectId: 'proj-acp-bak' }
+  ]);
+});
+
+test('scanAndImportLocalAccounts supports 2.40+ unified keyring, Linux secret-tool short-circuit, running user-data-dir, Windows WSL, stale backup tolerance, and id_token fallback', async (t) => {
+  const stateDb = require('../src/electron/antigravityManager/stateDb');
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const keyring = require('../src/electron/antigravityManager/keyring');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-scan-wl-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Unified 2.40+ keyring wins over stale backup for same email, and stale unrelated backup invalid_grant does not fail import
+  const gemDir = path.join(dir, '.gemini');
+  fs.mkdirSync(path.join(gemDir, 'antigravity-cli'), { recursive: true });
+  fs.writeFileSync(path.join(gemDir, 'antigravity-cli', 'antigravity-oauth-token.bak'), JSON.stringify({
+    token: { refresh_token: '1//stale-same-email' },
+    id_token_email: 'unified@example.com'
+  }));
+  fs.writeFileSync(path.join(gemDir, 'antigravity-cli', 'antigravity-oauth-token.antigravity.bak'), JSON.stringify({
+    token: { refresh_token: '1//revoked-backup-rt' }
+  }));
+
+  const store1 = createAntigravityManagerStore({ baseDir: path.join(dir, 'store1') });
+  const refreshedRts = [];
+  const jwtPayload = Buffer.from(JSON.stringify({ email: 'unified@example.com', name: 'Unified User' }), 'utf8').toString('base64url');
+  const fakeIdToken = `eyJhbGciOiJub25lIn0.${jwtPayload}.sig`;
+
+  const res1 = await importExport.scanAndImportLocalAccounts({
+    store: store1,
+    geminiDir: gemDir,
+    keyring: {
+      UNIFIED_ACCOUNT: keyring.UNIFIED_ACCOUNT,
+      DEFAULT_ACCOUNT: keyring.DEFAULT_ACCOUNT,
+      ACP_ACCOUNT: keyring.ACP_ACCOUNT,
+      readRawSystemKeyringDetailedAsync: async ({ account }) => {
+        if (account === 'antigravity-unified') {
+          return {
+            status: 'found',
+            raw: JSON.stringify({
+              token: { refresh_token: '1//fresh-unified-rt' },
+              unified: true,
+              id_token_email: 'unified@example.com'
+            })
+          };
+        }
+        return { status: 'not_found', raw: null };
+      }
+    },
+    stateDb: { getAllAntigravityDbPaths: () => [] },
+    fileCredentials,
+    oauth: {
+      BUILTIN_GCP_CLIENT_KEY: 'antigravity_gcp',
+      refreshAccessToken: async (rt) => {
+        refreshedRts.push(rt);
+        if (rt === '1//revoked-backup-rt') {
+          const err = new Error('Google OAuth refresh failed: Token has been expired or revoked.');
+          /** @type {any} */ (err).oauthError = 'invalid_grant';
+          throw err;
+        }
+        return {
+          accessToken: `ya29.${rt}`,
+          refreshToken: rt,
+          expiresIn: 3600,
+          expiryTimestamp: 1800000000,
+          idToken: fakeIdToken,
+          oauthClientKey: 'antigravity_enterprise'
+        };
+      },
+      fetchUserInfo: async () => {
+        // Exercise JWT id_token fallback when userinfo endpoint fails
+        throw new Error('HTTP 403 insufficient scope');
+      }
+    }
+  });
+  assert.equal(res1.success, 1);
+  assert.equal(res1.failed, 0);
+  assert.equal(refreshedRts.includes('1//stale-same-email'), false, 'must skip stale backup token for already-imported email');
+  const savedUnified = store1.findAccountByEmail('unified@example.com');
+  assert.ok(savedUnified);
+  assert.equal(savedUnified.name, 'Unified User');
+  assert.equal(store1.getAccountToken(savedUnified.id).refreshToken, '1//fresh-unified-rt');
+
+  // 2. Linux missing secret-tool short-circuits after first call, records diagnostic warning, and still discovers running --user-data-dir DB
+  const customProfileDir = path.join(dir, 'custom-profile');
+  const customDbPath = path.join(customProfileDir, 'User', 'globalStorage', 'state.vscdb');
+  stateDb.injectTokenToDb(customDbPath, {
+    accessToken: 'ya29.custom',
+    refreshToken: '1//custom-profile-rt',
+    expiry: 1800000000,
+    email: 'custom@example.com',
+    isGcpTos: false
+  }, { createBackup: false });
+
+  let keyringProbeCount = 0;
+  const store2 = createAntigravityManagerStore({ baseDir: path.join(dir, 'store2') });
+  const res2 = await importExport.scanAndImportLocalAccounts({
+    store: store2,
+    platform: 'linux',
+    home: path.join(dir, 'empty-home'),
+    keyring: {
+      UNIFIED_ACCOUNT: keyring.UNIFIED_ACCOUNT,
+      DEFAULT_ACCOUNT: keyring.DEFAULT_ACCOUNT,
+      ACP_ACCOUNT: keyring.ACP_ACCOUNT,
+      readRawSystemKeyringDetailedAsync: async () => {
+        keyringProbeCount += 1;
+        return { status: 'unavailable', raw: null, code: 'ENOENT', reason: "Linux Secret Service utility 'secret-tool' not found" };
+      }
+    },
+    processManager: {
+      listProcessesAsync: async () => [{
+        pid: 4242,
+        name: 'antigravity-ide',
+        exePath: '/opt/Antigravity IDE/antigravity-ide',
+        argv0: '/opt/Antigravity IDE/antigravity-ide',
+        args: `/opt/Antigravity IDE/antigravity-ide --user-data-dir="${customProfileDir}"`
+      }],
+      getUserDataDirFromProcess: (target) => (target === 'ide' ? customProfileDir : null),
+      getMainRunningInstances: () => []
+    },
+    stateDb,
+    fileCredentials: { readLocalCredentialFilesAsync: async () => [] },
+    oauth: {
+      BUILTIN_GCP_CLIENT_KEY: 'antigravity_gcp',
+      refreshAccessToken: async (rt) => ({
+        accessToken: `ya29.${rt}`,
+        refreshToken: rt,
+        expiresIn: 3600,
+        expiryTimestamp: 1800000000,
+        idToken: '',
+        oauthClientKey: 'antigravity_enterprise'
+      }),
+      fetchUserInfo: async () => ({ email: 'custom@example.com', name: 'Custom' })
+    }
+  });
+  assert.equal(keyringProbeCount, 1, 'unavailable secret-tool must short-circuit remaining keyring probes');
+  assert.equal(res2.success, 1);
+  assert.ok(res2.warnings.some((w) => w.includes('secret-tool')));
+
+  // 3. Windows scan discovers accounts from running WSL distro `.gemini`
+  const store3 = createAntigravityManagerStore({ baseDir: path.join(dir, 'store3') });
+  const wslGemDir = path.join(dir, 'wsl-home-gemini');
+  fs.mkdirSync(path.join(wslGemDir, 'antigravity-cli'), { recursive: true });
+  fs.writeFileSync(path.join(wslGemDir, 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
+    token: { refresh_token: '1//wsl-scanned-rt' },
+    id_token_email: 'wsl-user@example.com'
+  }));
+  const res3 = await importExport.scanAndImportLocalAccounts({
+    store: store3,
+    platform: 'win32',
+    execWsl: async () => Buffer.from('Ubuntu\r\n', 'utf16le'),
+    switcher: {
+      discoverRunningWslHomesAsync: async () => [{
+        distro: 'Ubuntu',
+        homeDir: path.join(dir, 'wsl-home'),
+        geminiDir: wslGemDir,
+        hasGeminiDir: true
+      }]
+    },
+    keyring: { readFromSystemKeyringAsync: async () => null },
+    stateDb: { getAllAntigravityDbPaths: () => [] },
+    fileCredentials: {
+      readLocalCredentialFilesAsync: async (opts) => (
+        opts?.geminiDir === wslGemDir
+          ? fileCredentials.readLocalCredentialFilesAsync({ geminiDir: wslGemDir, platform: process.platform })
+          : []
+      )
+    },
+    oauth: {
+      BUILTIN_GCP_CLIENT_KEY: 'antigravity_gcp',
+      refreshAccessToken: async (rt) => ({
+        accessToken: `ya29.${rt}`,
+        refreshToken: rt,
+        expiresIn: 3600,
+        expiryTimestamp: 1800000000,
+        idToken: '',
+        oauthClientKey: 'antigravity_enterprise'
+      }),
+      fetchUserInfo: async () => ({ email: 'wsl-user@example.com', name: 'WSL User' })
+    }
+  });
+  assert.equal(res3.success, 1);
+  assert.ok(store3.findAccountByEmail('wsl-user@example.com'));
+});

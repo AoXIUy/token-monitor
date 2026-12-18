@@ -1010,3 +1010,61 @@ test('v5.0.6 OAuth supports manual callback URL/code submission and treats late 
   assert.equal(lateWrongState.ok, false);
   assert.match(lateWrongState.error, /state mismatch/i);
 });
+
+test('service scanLocalAccounts reports empty discovery and total OAuth failure with actionable diagnostics', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-svc-scan-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Zero accounts discovered returns ok:false + noAccountsFound:true + diagnostic warning
+  const emptySvc = createAntigravityManagerService({
+    baseDir: path.join(dir, 's1'),
+    scanDeps: {
+      keyring: {
+        UNIFIED_ACCOUNT: 'antigravity-unified',
+        DEFAULT_ACCOUNT: 'antigravity',
+        ACP_ACCOUNT: 'antigravity-acp',
+        readRawSystemKeyringDetailedAsync: async () => ({
+          status: 'unavailable',
+          raw: null,
+          reason: "Linux Secret Service utility 'secret-tool' not found"
+        })
+      },
+      stateDb: { getAllAntigravityDbPaths: () => [] },
+      fileCredentials: { readLocalCredentialFilesAsync: async () => [] },
+      processManager: { listProcessesAsync: async () => [] }
+    }
+  });
+  t.after(() => emptySvc.stop());
+  const emptyRes = await emptySvc.scanLocalAccounts();
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.noAccountsFound, true);
+  assert.match(emptyRes.error, /secret-tool/);
+
+  // 2. Discovered token failing OAuth refresh returns ok:false with real error instead of silent ok:true
+  const failSvc = createAntigravityManagerService({
+    baseDir: path.join(dir, 's2'),
+    scanDeps: {
+      keyring: {
+        UNIFIED_ACCOUNT: 'antigravity-unified',
+        DEFAULT_ACCOUNT: 'antigravity',
+        ACP_ACCOUNT: 'antigravity-acp',
+        readFromSystemKeyringAsync: async ({ account }) => (
+          account === 'antigravity-unified' ? { refreshToken: '1//bad-rt', email: 'bad@example.com' } : null
+        )
+      },
+      stateDb: { getAllAntigravityDbPaths: () => [] },
+      fileCredentials: { readLocalCredentialFilesAsync: async () => [] },
+      processManager: { listProcessesAsync: async () => [] },
+      oauth: {
+        BUILTIN_GCP_CLIENT_KEY: 'antigravity_gcp',
+        refreshAccessToken: async () => { throw new Error('Google OAuth refresh failed: invalid_grant'); },
+        fetchUserInfo: async () => { throw new Error('should not be called'); }
+      }
+    }
+  });
+  t.after(() => failSvc.stop());
+  const failRes = await failSvc.scanLocalAccounts();
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.failed, 1);
+  assert.match(failRes.error, /invalid_grant/);
+});

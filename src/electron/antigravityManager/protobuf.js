@@ -424,6 +424,31 @@ function decodeUnifiedStateEntryWithTarget(outerB64, preferredKey = null) {
   }
 }
 
+/**
+ * Decode a raw (non-base64) unified-state Topic.data entry such as
+ * `authStateWithContextSentinelKey` without mangling UTF-8 JSON bytes.
+ *
+ * @param {string} outerB64
+ * @param {string} targetKey
+ * @returns {Buffer | null}
+ */
+function decodeUnifiedRawTopicEntry(outerB64, targetKey) {
+  const outerBlob = Buffer.from(String(outerB64 || ''), 'base64');
+  if (outerBlob.length === 0) return null;
+  const entries = findAllFields(outerBlob, 1);
+  for (const dataEntry of entries) {
+    const keyBuf = findField(dataEntry, 1);
+    const rowBlob = findField(dataEntry, 2);
+    if (!keyBuf || !rowBlob) continue;
+    if (keyBuf.toString('utf8') !== targetKey) continue;
+    const rawPayload = findField(rowBlob, 1);
+    if (rawPayload && rawPayload.length > 0) {
+      return rawPayload;
+    }
+  }
+  return null;
+}
+
 module.exports = {
   createMinimalUserStatusPayload,
   createOAuthInfo,
@@ -431,6 +456,7 @@ module.exports = {
   createUnifiedRawTopicEntry,
   createUnifiedStateEntry,
   createUnifiedTopicEntry,
+  decodeUnifiedRawTopicEntry,
   decodeUnifiedStateEntryWithTarget,
   encodeLenDelimField,
   encodeStringField,

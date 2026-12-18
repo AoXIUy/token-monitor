@@ -7,6 +7,7 @@ const path = require('node:path');
 const protobuf = require('./protobuf');
 const { isGcpEnterpriseClient } = require('./oauth');
 const { renameAtomicAsync, renameAtomicSync } = require('./winFs');
+const { nativeWindowsFolders } = require('../../shared/windowsKnownFolders');
 
 /** @type {any} */
 let defaultSqlite = null;
@@ -51,23 +52,41 @@ function dedupePathsForPlatform(paths, platform) {
  *   home?: string,
  *   env?: NodeJS.ProcessEnv,
  *   userDataDir?: string | null,
- *   executablePath?: string | null
+ *   userDataDirs?: string[],
+ *   executablePath?: string | null,
+ *   executablePaths?: string[],
+ *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string }
  * }} [deps]
  * @returns {string[]}
  */
 function getAllCandidateDbPaths(targetIde = null, deps = {}) {
   const platform = deps.platform || process.platform;
   const pathApi = platform === 'win32' ? path.win32 : path;
-  const home = deps.home || os.homedir();
   const env = deps.env || process.env;
+  const home = deps.home || (platform === 'win32'
+    ? String(env.USERPROFILE || env.UserProfile || env.HOME || '').trim() || (!deps.env ? os.homedir() : '')
+    : String(env.HOME || '').trim() || os.homedir());
   /** @type {string[]} */
   const paths = [];
 
-  if (deps.userDataDir) {
-    paths.push(pathApi.join(deps.userDataDir, 'User', 'globalStorage', 'state.vscdb'));
+  const userDataDirs = [
+    ...(deps.userDataDir ? [deps.userDataDir] : []),
+    ...(Array.isArray(deps.userDataDirs) ? deps.userDataDirs : [])
+  ].map((p) => String(p || '').trim()).filter(Boolean);
+  for (const dir of userDataDirs) {
+    paths.push(pathApi.join(dir, 'User', 'globalStorage', 'state.vscdb'));
   }
-  if (deps.executablePath) {
-    paths.push(pathApi.join(pathApi.dirname(deps.executablePath), 'data', 'user-data', 'User', 'globalStorage', 'state.vscdb'));
+
+  const customExe = targetIde === 'ide'
+    ? String(deps.customExecutablePaths?.ide || '').trim()
+    : String(deps.customExecutablePaths?.classic || '').trim();
+  const exePaths = [
+    ...(deps.executablePath ? [deps.executablePath] : []),
+    ...(Array.isArray(deps.executablePaths) ? deps.executablePaths : []),
+    ...(customExe ? [customExe] : [])
+  ].map((p) => String(p || '').trim()).filter(Boolean);
+  for (const exe of exePaths) {
+    paths.push(pathApi.join(pathApi.dirname(exe), 'data', 'user-data', 'User', 'globalStorage', 'state.vscdb'));
   }
 
   const folderNames = targetIde === 'ide'
@@ -79,15 +98,34 @@ function getAllCandidateDbPaths(targetIde = null, deps = {}) {
       paths.push(pathApi.join(home, 'Library', 'Application Support', folder, 'User', 'globalStorage', 'state.vscdb'));
     }
   } else if (platform === 'win32') {
-    const appData = env.APPDATA || '';
+    let appData = String(env.APPDATA || env.AppData || '').trim();
+    if (!appData && !deps.env && !deps.home && process.platform === 'win32') {
+      try {
+        appData = String(nativeWindowsFolders()?.roaming || '').trim();
+      } catch (_) {}
+    }
+    if (!appData && home) {
+      appData = pathApi.join(home, 'AppData', 'Roaming');
+    }
     if (appData) {
       for (const folder of folderNames) {
         paths.push(pathApi.join(appData, folder, 'User', 'globalStorage', 'state.vscdb'));
       }
     }
-  } else if (home) {
-    for (const folder of folderNames) {
-      paths.push(pathApi.join(home, '.config', folder, 'User', 'globalStorage', 'state.vscdb'));
+  } else {
+    /** @type {string[]} */
+    const configRoots = [];
+    const xdgConfig = String(env.XDG_CONFIG_HOME || '').trim();
+    if (xdgConfig && pathApi.isAbsolute(xdgConfig)) {
+      configRoots.push(xdgConfig);
+    }
+    if (home) {
+      configRoots.push(pathApi.join(home, '.config'));
+    }
+    for (const root of configRoots) {
+      for (const folder of folderNames) {
+        paths.push(pathApi.join(root, folder, 'User', 'globalStorage', 'state.vscdb'));
+      }
     }
   }
 
@@ -95,14 +133,50 @@ function getAllCandidateDbPaths(targetIde = null, deps = {}) {
 }
 
 /**
- * @param {{ platform?: NodeJS.Platform, home?: string, env?: NodeJS.ProcessEnv }} [deps]
+ * @param {{
+ *   platform?: NodeJS.Platform,
+ *   home?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   userDataDir?: string | null,
+ *   userDataDirs?: string[],
+ *   classicUserDataDir?: string | null,
+ *   ideUserDataDir?: string | null,
+ *   executablePath?: string | null,
+ *   executablePaths?: string[],
+ *   classicExecutablePath?: string | null,
+ *   ideExecutablePath?: string | null,
+ *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string }
+ * }} [deps]
  */
 function getAllAntigravityDbPaths(deps = {}) {
   const platform = deps.platform || process.platform;
-  return dedupePathsForPlatform([
-    ...getAllCandidateDbPaths('classic', deps),
-    ...getAllCandidateDbPaths('ide', deps)
-  ], platform);
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const env = deps.env || process.env;
+  const home = deps.home || (platform === 'win32'
+    ? String(env.USERPROFILE || env.UserProfile || env.HOME || '').trim() || (!deps.env ? os.homedir() : '')
+    : String(env.HOME || '').trim() || os.homedir());
+
+  const classicDeps = {
+    ...deps,
+    ...(deps.classicUserDataDir ? { userDataDir: deps.classicUserDataDir } : {}),
+    ...(deps.classicExecutablePath ? { executablePath: deps.classicExecutablePath } : {})
+  };
+  const ideDeps = {
+    ...deps,
+    ...(deps.ideUserDataDir ? { userDataDir: deps.ideUserDataDir } : {}),
+    ...(deps.ideExecutablePath ? { executablePath: deps.ideExecutablePath } : {})
+  };
+  const paths = [
+    ...getAllCandidateDbPaths('classic', classicDeps),
+    ...getAllCandidateDbPaths('ide', ideDeps)
+  ];
+  if (platform !== 'win32' && home) {
+    paths.push(
+      pathApi.join(home, '.antigravity-server', 'data', 'User', 'globalStorage', 'state.vscdb'),
+      pathApi.join(home, '.vscode-server', 'data', 'User', 'globalStorage', 'state.vscdb')
+    );
+  }
+  return dedupePathsForPlatform(paths, platform);
 }
 
 /**
@@ -164,11 +238,153 @@ function readOnboardingIsGcpTos(db) {
 }
 
 /**
- * Extract OAuth refresh_token, isGcpTos, and optional projectId from state.vscdb.
- * Supports both unified state sync format and legacy jetskiStateSync format.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isRetryableSqliteReadError(err) {
+  const code = String(/** @type {any} */ (err)?.code || '').toUpperCase();
+  if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') return true;
+  const msg = String(err instanceof Error ? err.message : err || '');
+  return /SQLITE_BUSY|SQLITE_LOCKED|SQLITE_CANTOPEN|SQLITE_READONLY|SQLITE_IOERR|database is locked|unable to open/i.test(msg);
+}
+
+/**
+ * Extract OAuth refresh_token, isGcpTos, and optional projectId from an already-opened state.vscdb handle.
+ * Supports unified protobuf (`oauthTokenInfoSentinelKey`), unified raw JSON (`authStateWithContextSentinelKey`),
+ * and legacy `jetskiStateSync.agentManagerInitState`.
+ *
+ * @param {any} db
+ * @returns {{ refreshToken: string, isGcpTos: boolean, projectId: string | null }}
+ */
+function readOAuthStateFromOpenedDb(db) {
+  if (typeof db.exec === 'function') {
+    db.exec('PRAGMA busy_timeout = 1000;');
+    db.exec('PRAGMA query_only = ON;');
+    db.exec('PRAGMA temp_store = MEMORY;');
+  }
+  const unifiedVal = readItemValue(db, 'antigravityUnifiedStateSync.oauthToken');
+  if (unifiedVal) {
+    try {
+      const { sentinelKey, payload } = protobuf.decodeUnifiedStateEntryWithTarget(
+        unifiedVal,
+        'oauthTokenInfoSentinelKey'
+      );
+      if (sentinelKey === 'oauthTokenInfoSentinelKey') {
+        const rtBytes = protobuf.findField(payload, 3);
+        const refreshToken = rtBytes ? rtBytes.toString('utf8').trim() : '';
+        if (refreshToken) {
+          const field6 = protobuf.findVarintField(payload, 6);
+          const isGcpTos = field6 !== null ? field6 !== 0n : readOnboardingIsGcpTos(db);
+          const projectId = extractEnterpriseProjectIdFromDb(db);
+          return { refreshToken, isGcpTos, projectId };
+        }
+      }
+    } catch (_) {}
+
+    try {
+      const authStateRaw = protobuf.decodeUnifiedRawTopicEntry(unifiedVal, 'authStateWithContextSentinelKey');
+      if (authStateRaw) {
+        const parsed = JSON.parse(authStateRaw.toString('utf8').replace(/^\uFEFF/, ''));
+        const refreshToken = String(parsed?.token?.refreshToken || parsed?.token?.refresh_token || '').trim();
+        if (refreshToken) {
+          const ctxProject = String(parsed?.context?.project || '').trim();
+          const projectId = extractEnterpriseProjectIdFromDb(db)
+            || (ctxProject && ctxProject !== 'aicode-consumers' ? ctxProject : null);
+          return { refreshToken, isGcpTos: readOnboardingIsGcpTos(db), projectId };
+        }
+      }
+    } catch (_) {}
+  }
+
+  const legacyVal = readItemValue(db, 'jetskiStateSync.agentManagerInitState');
+  if (!legacyVal) {
+    throw new Error('Login state data not found in either format');
+  }
+  const blob = Buffer.from(legacyVal, 'base64');
+  const oauthData = protobuf.findField(blob, 6);
+  if (!oauthData) throw new Error('OAuth data not found (Field 6)');
+  const rtBytes = protobuf.findField(oauthData, 3);
+  if (!rtBytes) throw new Error('Refresh Token not included in data (Field 3)');
+  const refreshToken = rtBytes.toString('utf8').trim();
+  if (!refreshToken) throw new Error('Refresh Token in legacy data is empty');
+  const projectId = extractEnterpriseProjectIdFromDb(db);
+  return { refreshToken, isGcpTos: readOnboardingIsGcpTos(db), projectId };
+}
+
+/**
+ * Open a SQLite file read-only and extract its OAuth state.
+ * @param {string} dbPath
+ * @param {any} sqlite
+ */
+function openAndExtractOAuthState(dbPath, sqlite) {
+  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return readOAuthStateFromOpenedDb(db);
+  } finally {
+    try { db.close(); } catch (_) {}
+  }
+}
+
+/**
+ * Copy a live/locked SQLite database (plus optional `-wal` / `-shm` sidecars) into a private temp directory
+ * so Antigravity IDE locks on Windows or read-only WAL dirs on Linux never block account scanning.
  *
  * @param {string} dbPath
- * @param {{ sqlite?: any }} [deps]
+ * @param {any} sqlite
+ */
+function extractOAuthStateViaSnapshotSync(dbPath, sqlite) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-agm-db-'));
+  try {
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(tmpDir, 0o700); } catch (_) {}
+    }
+    const snapPath = path.join(tmpDir, 'state.vscdb');
+    fs.copyFileSync(dbPath, snapPath);
+    for (const suffix of ['-wal', '-shm']) {
+      const sidecar = `${dbPath}${suffix}`;
+      if (fs.existsSync(sidecar)) {
+        try { fs.copyFileSync(sidecar, `${snapPath}${suffix}`); } catch (_) {}
+      }
+    }
+    return openAndExtractOAuthState(snapPath, sqlite);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+/**
+ * Async variant of `extractOAuthStateViaSnapshotSync`.
+ * @param {string} dbPath
+ * @param {any} sqlite
+ */
+async function extractOAuthStateViaSnapshotAsync(dbPath, sqlite) {
+  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'tm-agm-db-'));
+  try {
+    if (process.platform !== 'win32') {
+      try { await fs.promises.chmod(tmpDir, 0o700); } catch (_) {}
+    }
+    const snapPath = path.join(tmpDir, 'state.vscdb');
+    await fs.promises.copyFile(dbPath, snapPath);
+    for (const suffix of ['-wal', '-shm']) {
+      const sidecar = `${dbPath}${suffix}`;
+      try {
+        await fs.promises.access(sidecar);
+        await fs.promises.copyFile(sidecar, `${snapPath}${suffix}`);
+      } catch (_) {}
+    }
+    return openAndExtractOAuthState(snapPath, sqlite);
+  } finally {
+    try { await fs.promises.rm(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+/**
+ * Extract OAuth refresh_token, isGcpTos, and optional projectId from state.vscdb.
+ * Supports both unified state sync format and legacy jetskiStateSync format, with
+ * automatic temp-snapshot fallback if the live IDE holds locks on Windows/Linux.
+ *
+ * @param {string} dbPath
+ * @param {{ sqlite?: any, disableSnapshotFallback?: boolean }} [deps]
  * @returns {{ refreshToken: string, isGcpTos: boolean, projectId: string | null }}
  */
 function extractOAuthStateFromDb(dbPath, deps = {}) {
@@ -176,46 +392,42 @@ function extractOAuthStateFromDb(dbPath, deps = {}) {
   if (!sqlite || typeof sqlite.DatabaseSync !== 'function') {
     throw new Error('node:sqlite is unavailable in this runtime');
   }
-  const db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
   try {
-    if (typeof db.exec === 'function') {
-      db.exec('PRAGMA busy_timeout = 250;');
-      db.exec('PRAGMA query_only = ON;');
+    return openAndExtractOAuthState(dbPath, sqlite);
+  } catch (err) {
+    if (!deps.disableSnapshotFallback && isRetryableSqliteReadError(err) && fs.existsSync(dbPath)) {
+      return extractOAuthStateViaSnapshotSync(dbPath, sqlite);
     }
-    const unifiedVal = readItemValue(db, 'antigravityUnifiedStateSync.oauthToken');
-    if (unifiedVal) {
-      const { sentinelKey, payload } = protobuf.decodeUnifiedStateEntryWithTarget(
-        unifiedVal,
-        'oauthTokenInfoSentinelKey'
-      );
-      if (sentinelKey !== 'oauthTokenInfoSentinelKey') {
-        throw new Error(`Unexpected OAuth sentinel key: ${sentinelKey}`);
-      }
-      const rtBytes = protobuf.findField(payload, 3);
-      if (!rtBytes) throw new Error('Refresh Token not found in OAuthInfo (Field 3)');
-      const refreshToken = rtBytes.toString('utf8').trim();
-      if (!refreshToken) throw new Error('Refresh Token in OAuthInfo is empty');
-      const field6 = protobuf.findVarintField(payload, 6);
-      const isGcpTos = field6 !== null ? field6 !== 0n : readOnboardingIsGcpTos(db);
-      const projectId = extractEnterpriseProjectIdFromDb(db);
-      return { refreshToken, isGcpTos, projectId };
-    }
+    throw err;
+  }
+}
 
-    const legacyVal = readItemValue(db, 'jetskiStateSync.agentManagerInitState');
-    if (!legacyVal) {
-      throw new Error('Login state data not found in either format');
+/**
+ * Async variant of `extractOAuthStateFromDb` using non-blocking snapshot copy on lock contention.
+ *
+ * @param {string} dbPath
+ * @param {{ sqlite?: any, disableSnapshotFallback?: boolean }} [deps]
+ * @returns {Promise<{ refreshToken: string, isGcpTos: boolean, projectId: string | null }>}
+ */
+async function extractOAuthStateFromDbAsync(dbPath, deps = {}) {
+  const sqlite = deps.sqlite || getSqlite();
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') {
+    throw new Error('node:sqlite is unavailable in this runtime');
+  }
+  try {
+    return openAndExtractOAuthState(dbPath, sqlite);
+  } catch (err) {
+    if (!deps.disableSnapshotFallback && isRetryableSqliteReadError(err)) {
+      let exists = false;
+      try {
+        await fs.promises.access(dbPath);
+        exists = true;
+      } catch (_) {}
+      if (exists) {
+        return await extractOAuthStateViaSnapshotAsync(dbPath, sqlite);
+      }
     }
-    const blob = Buffer.from(legacyVal, 'base64');
-    const oauthData = protobuf.findField(blob, 6);
-    if (!oauthData) throw new Error('OAuth data not found (Field 6)');
-    const rtBytes = protobuf.findField(oauthData, 3);
-    if (!rtBytes) throw new Error('Refresh Token not included in data (Field 3)');
-    const refreshToken = rtBytes.toString('utf8').trim();
-    if (!refreshToken) throw new Error('Refresh Token in legacy data is empty');
-    const projectId = extractEnterpriseProjectIdFromDb(db);
-    return { refreshToken, isGcpTos: readOnboardingIsGcpTos(db), projectId };
-  } finally {
-    try { db.close(); } catch (_) {}
+    throw err;
   }
 }
 
@@ -508,11 +720,13 @@ function writeServiceMachineId(dbPath, serviceMachineId, deps = {}) {
 
 module.exports = {
   extractOAuthStateFromDb,
+  extractOAuthStateFromDbAsync,
   getAllAntigravityDbPaths,
   getAllCandidateDbPaths,
   getDbPath,
   injectTokenToDb,
   injectTokenToDbAsync,
+  isRetryableSqliteReadError,
   writeItemTableValue,
   writeServiceMachineId
 };

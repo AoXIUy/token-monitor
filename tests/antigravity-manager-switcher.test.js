@@ -887,3 +887,284 @@ test('parseRunningWslDistros and syncWslFileCredentialsAsync support UTF-16LE WS
   assert.equal(count, 2);
   assert.deepEqual(writtenDirs, [`${fakeRoot}\\root\\.gemini`, `${fakeRoot}\\home\\alice\\.gemini`]);
 });
+
+test('Antigravity-Manager v5.0.7 PR #4251 isolates Classic shared files on agy switch and syncs/reloads WSL safely', async (t) => {
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-v507-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // 1. agySwitchSyncsSharedFile decision matches integration.rs
+  assert.equal(switcher.agySwitchSyncsSharedFile('agy'), false);
+  assert.equal(switcher.agySwitchSyncsSharedFile('AGY'), false);
+  assert.equal(switcher.agySwitchSyncsSharedFile(null), true);
+  assert.equal(switcher.agySwitchSyncsSharedFile('classic'), true);
+  assert.equal(switcher.agySwitchSyncsSharedFile('ide'), true);
+
+  // 2. writeAgyCliTokenToDir / switchAccount(agy) leaves Classic/Hub shared files untouched
+  const geminiDir = path.join(tmpDir, '.gemini');
+  fs.mkdirSync(path.join(geminiDir, 'antigravity'), { recursive: true });
+  const sharedFiles = [
+    'jetski-standalone-oauth-token',
+    path.join('antigravity', 'antigravity-oauth-token'),
+    'oauth_creds.json',
+    'google_accounts.json'
+  ];
+  for (const rel of sharedFiles) {
+    fs.writeFileSync(path.join(geminiDir, rel), 'old-classic-account', 'utf8');
+  }
+
+  const store = createAntigravityManagerStore({ baseDir: path.join(tmpDir, 'store') });
+  const saved = store.upsertAccount(
+    {
+      email: 'agy-iso@example.com',
+      deviceProfile: { machineId: 'm', macMachineId: 'mm', devDeviceId: 'd', sqmId: '{S}' }
+    },
+    {
+      accessToken: 'ya29.agy_iso_acc',
+      refreshToken: '1//agy_iso_refresh',
+      expiryTimestamp: Math.floor(Date.now() / 1000) + 3600
+    }
+  );
+
+  let keyringToken = null;
+  const agySwitchRes = await switcher.switchAccount({
+    account: saved,
+    tokenData: store.getAccountToken(saved.id),
+    targetClient: 'agy',
+    store,
+    deps: {
+      platform: 'linux',
+      geminiDir,
+      oauth: { ensureFreshToken: async (tok) => tok },
+      deviceProfile: { getStoragePath: () => '' },
+      keyring: {
+        writeToSystemKeyringAsync: async (tok) => { keyringToken = tok; },
+        readFromSystemKeyringAsync: async () => ({ refreshToken: keyringToken?.refreshToken || '' })
+      },
+      fileCredentials
+    }
+  });
+  assert.equal(agySwitchRes.ok, true);
+  assert.equal(agySwitchRes.target, 'agy');
+  for (const rel of sharedFiles) {
+    assert.equal(
+      fs.readFileSync(path.join(geminiDir, rel), 'utf8'),
+      'old-classic-account',
+      `agy switch must not overwrite shared file ${rel}`
+    );
+  }
+  const agyTokenContent = fs.readFileSync(path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token'), 'utf8');
+  assert.ok(agyTokenContent.includes('1//agy_iso_refresh'));
+
+  // 3. WSL agy reload targets exact /proc/<pid>/comm = agy, never pkill -f
+  const reloadArgs = switcher.buildWslAgyReloadArgs('Ubuntu-24.04');
+  assert.deepEqual(reloadArgs.slice(0, 5), ['-d', 'Ubuntu-24.04', '--', 'sh', '-c']);
+  assert.ok(reloadArgs[5].includes('/proc/[0-9]*/comm'));
+  assert.ok(reloadArgs[5].includes('kill -TERM'));
+  assert.equal(reloadArgs[5].includes('pkill'), false);
+  assert.equal(switcher.isAgyTargetProcess('agy'), true);
+  assert.equal(switcher.isAgyTargetProcess('language_server'), false);
+  assert.equal(switcher.isAgyTargetProcess('python3'), false);
+  assert.equal(switcher.isAgyTargetProcess('agy-server'), false);
+  assert.equal(switcher.isAgyTargetProcess('sh'), false);
+
+  // 4. resolveWslReloadDistros skips entire distro if ANY home failed to sync (case-insensitive)
+  const homes = [
+    '\\\\wsl.localhost\\Ubuntu\\home\\alice',
+    '\\\\wsl.localhost\\ubuntu\\home\\bob',
+    '\\\\wsl$\\Debian\\home\\carol'
+  ];
+  assert.deepEqual(switcher.resolveWslReloadDistros(homes, [true, false, true]), ['Debian']);
+  assert.deepEqual(switcher.resolveWslReloadDistros(homes, [false, true, true]), ['Debian']);
+  assert.deepEqual(switcher.resolveWslReloadDistros(homes, [true, true, true]), ['Ubuntu', 'Debian']);
+
+  // 5. syncWslFileCredentialsAsync(targetClient: 'agy') writes agy-only file, skips state.vscdb, and skips failed distro reload
+  const agyWrittenDirs = [];
+  let sharedWriteCalled = 0;
+  let dbInjectCalled = 0;
+  const reloadCalls = [];
+  const wslExisting = new Set([
+    '\\\\wsl.localhost\\Ubuntu\\home',
+    '\\\\wsl.localhost\\Ubuntu\\home\\alice\\.gemini',
+    '\\\\wsl.localhost\\Ubuntu\\home\\bob\\.gemini',
+    '\\\\wsl.localhost\\Ubuntu\\home\\alice\\.antigravity-server\\data\\User\\globalStorage\\state.vscdb',
+    '\\\\wsl.localhost\\Debian\\home',
+    '\\\\wsl.localhost\\Debian\\home\\carol\\.gemini'
+  ]);
+  const wslAgyCount = await switcher.syncWslFileCredentialsAsync(
+    { accessToken: 'ya29.wsl', refreshToken: '1//wsl-agy', expiryTimestamp: 1800000000, email: 'wsl@example.com' },
+    {
+      platform: 'win32',
+      targetClient: 'agy',
+      execWsl: async () => Buffer.from('Ubuntu\r\nDebian\r\n', 'utf16le'),
+      execWslReload: async (distro, args) => { reloadCalls.push({ distro, args }); },
+      fs: /** @type {any} */ ({
+        existsSync: (p) => wslExisting.has(String(p)),
+        statSync: () => ({ isDirectory: () => true }),
+        readdirSync: (p) => {
+          if (String(p) === '\\\\wsl.localhost\\Ubuntu\\home') {
+            return [{ name: 'alice', isDirectory: () => true }, { name: 'bob', isDirectory: () => true }];
+          }
+          if (String(p) === '\\\\wsl.localhost\\Debian\\home') {
+            return [{ name: 'carol', isDirectory: () => true }];
+          }
+          return [];
+        }
+      }),
+      stateDb: /** @type {any} */ ({
+        injectTokenToDbAsync: async () => { dbInjectCalled += 1; }
+      }),
+      fileCredentials: /** @type {any} */ ({
+        writeAgyCliTokenToDirAsync: async (dir) => {
+          if (dir.includes('\\bob\\')) throw new Error('EACCES');
+          agyWrittenDirs.push(dir);
+        },
+        writeFileCredentialsAsync: async () => { sharedWriteCalled += 1; }
+      })
+    }
+  );
+  assert.equal(wslAgyCount, 2);
+  assert.equal(sharedWriteCalled, 0, 'agy WSL sync must not call shared writeFileCredentialsAsync');
+  assert.equal(dbInjectCalled, 0, 'agy WSL sync must skip state.vscdb injection');
+  assert.deepEqual(agyWrittenDirs, [
+    '\\\\wsl.localhost\\Ubuntu\\home\\alice\\.gemini',
+    '\\\\wsl.localhost\\Debian\\home\\carol\\.gemini'
+  ]);
+  assert.equal(reloadCalls.length, 1, 'Ubuntu had partial failure so only Debian should reload');
+  assert.equal(reloadCalls[0].distro, 'Debian');
+  assert.ok(reloadCalls[0].args[5].includes('/proc/[0-9]*/comm'));
+});
+
+test('Antigravity 2.40+ unified keyring sync, Linux AppImage env sanitization, and Windows ACP target fallback work cleanly', async () => {
+  // 1. buildUnifiedAppPayload preserves client-owned fields and base64 wrapping, and enforces Win32 2560-byte cap
+  const existingLinux = JSON.stringify({
+    token: { access_token: 'ya29.old', refresh_token: '1//old', token_type: 'Bearer', expiry: '2026-01-01T00:00:00Z' },
+    auth_method: 'consumer',
+    unified: true,
+    id_token_email: 'old@example.com',
+    writer_id: 'desktop-writer-42'
+  });
+  const updatedLinux = JSON.parse(keyring.buildUnifiedAppPayload(existingLinux, {
+    accessToken: 'ya29.new',
+    refreshToken: '1//new',
+    expiryTimestamp: 1800000000,
+    email: 'new@example.com',
+    idToken: 'jwt.new'
+  }, { platform: 'linux' }));
+  assert.equal(updatedLinux.unified, true);
+  assert.equal(updatedLinux.writer_id, 'desktop-writer-42');
+  assert.equal(updatedLinux.token.refresh_token, '1//new');
+  assert.equal(updatedLinux.id_token_email, 'new@example.com');
+  assert.equal(updatedLinux.id_token, 'jwt.new');
+
+  const updatedWin = keyring.buildUnifiedAppPayload(existingLinux, {
+    accessToken: 'ya29.win',
+    refreshToken: '1//win',
+    expiryTimestamp: 1800000000,
+    email: 'win@example.com',
+    idToken: 'x'.repeat(3000)
+  }, { platform: 'win32' });
+  assert.ok(Buffer.byteLength(updatedWin, 'utf8') <= keyring.WIN32_CRED_MAX_BLOB_BYTES);
+  const parsedWin = JSON.parse(updatedWin);
+  assert.equal(parsedWin.writer_id, 'desktop-writer-42');
+  assert.equal(parsedWin.id_token, undefined);
+
+  const b64Wrapped = `go-keyring-base64:${Buffer.from(existingLinux, 'utf8').toString('base64')}`;
+  const updatedMac = keyring.buildUnifiedAppPayload(b64Wrapped, {
+    accessToken: 'ya29.mac',
+    refreshToken: '1//mac',
+    expiryTimestamp: 1800000000,
+    email: 'mac@example.com'
+  }, { platform: 'darwin' });
+  assert.ok(updatedMac.startsWith('go-keyring-base64:'));
+  assert.equal(keyring.parseKeyringPayload(updatedMac)?.refreshToken, '1//mac');
+
+  // 2. syncUnifiedAppKeyringAsync updates existing Windows credential and skips gracefully when absent
+  const winStore = new Map([['gemini:antigravity-unified', Buffer.from(existingLinux, 'utf8')]]);
+  const syncRes = await keyring.syncUnifiedAppKeyringAsync(
+    { accessToken: 'ya29.sync', refreshToken: '1//sync', expiryTimestamp: 1800000000, email: 'sync@example.com' },
+    {
+      platform: 'win32',
+      win32Cred: {
+        read: (t) => winStore.get(t) || null,
+        write: (t, _u, buf) => { winStore.set(t, buf); }
+      }
+    }
+  );
+  assert.equal(syncRes.updated, true);
+  const readBack = keyring.parseWin32CredentialBuffer(winStore.get('gemini:antigravity-unified'));
+  assert.equal(readBack?.refreshToken, '1//sync');
+
+  // 3. Linux AppImage env sanitization removes APPDIR entries from LD_LIBRARY_PATH
+  const cleanEnv = keyring.sanitizeLinuxKeyringEnv({
+    PATH: '/usr/bin',
+    APPIMAGE: '/tmp/Token-Monitor.AppImage',
+    APPDIR: '/tmp/.mount_TM123',
+    OWD: '/home/user',
+    LD_LIBRARY_PATH: '/tmp/.mount_TM123/usr/lib:/usr/local/lib'
+  });
+  assert.equal(cleanEnv?.APPIMAGE, undefined);
+  assert.equal(cleanEnv?.APPDIR, undefined);
+  assert.equal(cleanEnv?.LD_LIBRARY_PATH, '/usr/local/lib');
+  assert.equal(keyring.sanitizeLinuxKeyringEnv({ PATH: '/usr/bin' }), undefined);
+
+  // 4. Windows ACP fallback checks gemini:antigravity-acp then antigravity-acp@gemini, preserving projectId
+  const probedTargets = [];
+  const acpWinRead = await keyring.readRawSystemKeyringDetailedAsync({
+    platform: 'win32',
+    account: keyring.ACP_ACCOUNT,
+    win32Cred: {
+      read: (target) => {
+        probedTargets.push(target);
+        if (target === 'antigravity-acp@gemini') {
+          return Buffer.from(JSON.stringify({ refresh_token: '1//win-acp-py', project_id: 'proj-acp-1' }), 'utf8');
+        }
+        return null;
+      }
+    }
+  });
+  assert.deepEqual(probedTargets, ['gemini:antigravity-acp', 'antigravity-acp@gemini']);
+  assert.equal(acpWinRead.status, 'found');
+  assert.deepEqual(keyring.parseWin32CredentialBuffer(/** @type {Buffer} */ (acpWinRead.raw)), {
+    refreshToken: '1//win-acp-py',
+    email: '',
+    projectId: 'proj-acp-1'
+  });
+
+  // 5. Linux ACP falls back from username to account attribute, and ENOENT classifies as unavailable
+  const linuxCalls = [];
+  const linuxAcp = await keyring.readRawSystemKeyringDetailedAsync({
+    platform: 'linux',
+    account: keyring.ACP_ACCOUNT,
+    execFile: (_cmd, args, _opts, cb) => {
+      linuxCalls.push(args);
+      if (args.includes('username')) {
+        const err = new Error('exit 1');
+        cb(err, '', '');
+      } else {
+        cb(null, JSON.stringify({ refresh_token: '1//linux-acp', project_id: 'proj-lnx' }), '');
+      }
+    }
+  });
+  assert.equal(linuxCalls.length, 2);
+  assert.equal(linuxAcp.status, 'found');
+  assert.equal(keyring.parseKeyringPayload(String(linuxAcp.raw))?.refreshToken, '1//linux-acp');
+
+  const linuxMissingTool = await keyring.readRawSystemKeyringDetailedAsync({
+    platform: 'linux',
+    account: keyring.UNIFIED_ACCOUNT,
+    execFile: (_cmd, _args, _opts, cb) => {
+      const err = Object.assign(new Error('spawn secret-tool ENOENT'), { code: 'ENOENT' });
+      cb(err, '', '');
+    }
+  });
+  assert.equal(linuxMissingTool.status, 'unavailable');
+  assert.equal(linuxMissingTool.code, 'ENOENT');
+
+  // 6. Unified classic restart policy matches #4283
+  assert.equal(switcher.requiresUnifiedClassicFullRestart('classic', false, '2.40.0', true, false), true);
+  assert.equal(switcher.requiresUnifiedClassicFullRestart('classic', false, '2.39.0', true, true), false);
+  assert.equal(switcher.requiresUnifiedClassicFullRestart('ide', true, '2.40.0', true, true), false);
+  assert.equal(switcher.requiresUnifiedClassicFullRestart('agy', false, '2.40.0', true, true), false);
+  assert.equal(switcher.requiresUnifiedClassicFullRestart('classic', false, null, false, true), true);
+});

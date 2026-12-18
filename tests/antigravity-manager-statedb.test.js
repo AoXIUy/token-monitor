@@ -221,3 +221,96 @@ test('stateDb injectTokenToDbAsync writes token and machine IDs in one transacti
   assert.ok(idePaths.some((p) => p.includes('AntigravityIDE')));
   assert.ok(classicPaths.some((p) => p.includes(path.join('.config', 'antigravity', 'User'))));
 });
+
+test('stateDb handles Windows APPDATA fallback, Linux XDG_CONFIG_HOME/servers, locked DB snapshot fallback, and authStateWithContext JSON', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-db-wl-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Windows without APPDATA falls back to USERPROFILE\AppData\Roaming; portable customExecutablePaths included
+  const winFallbackPaths = stateDb.getAllAntigravityDbPaths({
+    platform: 'win32',
+    env: { USERPROFILE: 'C:\\Users\\Bob' },
+    customExecutablePaths: { ide: 'E:\\Portable\\Antigravity IDE\\Antigravity IDE.exe' }
+  });
+  assert.ok(winFallbackPaths.includes('C:\\Users\\Bob\\AppData\\Roaming\\Antigravity\\User\\globalStorage\\state.vscdb'));
+  assert.ok(winFallbackPaths.includes('E:\\Portable\\Antigravity IDE\\data\\user-data\\User\\globalStorage\\state.vscdb'));
+
+  // 2. Linux honors XDG_CONFIG_HOME + ~/.config + remote server paths + running --user-data-dir
+  const linuxPaths = stateDb.getAllAntigravityDbPaths({
+    platform: 'linux',
+    home: '/home/dev',
+    env: { XDG_CONFIG_HOME: '/srv/xdg-config' },
+    classicUserDataDir: '/tmp/custom-ag-profile'
+  });
+  assert.ok(linuxPaths.includes('/tmp/custom-ag-profile/User/globalStorage/state.vscdb'));
+  assert.ok(linuxPaths.includes('/srv/xdg-config/Antigravity/User/globalStorage/state.vscdb'));
+  assert.ok(linuxPaths.includes('/home/dev/.config/Antigravity/User/globalStorage/state.vscdb'));
+  assert.ok(linuxPaths.includes('/home/dev/.antigravity-server/data/User/globalStorage/state.vscdb'));
+
+  // 3. Locked state.vscdb on live IDE falls back to temp snapshot copy (sync & async)
+  const lockedDbPath = path.join(dir, 'locked.vscdb');
+  stateDb.injectTokenToDb(lockedDbPath, {
+    accessToken: 'ya29.locked',
+    refreshToken: '1//locked-rt',
+    expiry: 1800000000,
+    email: 'locked@example.com',
+    isGcpTos: false
+  }, { createBackup: false });
+
+  let directAttempts = 0;
+  let snapshotAttempts = 0;
+  const lockingSqlite = {
+    DatabaseSync: class {
+      constructor(p, opts) {
+        if (p === lockedDbPath) {
+          directAttempts += 1;
+          throw new Error('SQLITE_BUSY: database is locked');
+        }
+        snapshotAttempts += 1;
+        return new DatabaseSync(p, opts);
+      }
+    }
+  };
+  const syncSnap = stateDb.extractOAuthStateFromDb(lockedDbPath, { sqlite: lockingSqlite });
+  assert.equal(syncSnap.refreshToken, '1//locked-rt');
+  const asyncSnap = await stateDb.extractOAuthStateFromDbAsync(lockedDbPath, { sqlite: lockingSqlite });
+  assert.equal(asyncSnap.refreshToken, '1//locked-rt');
+  assert.equal(directAttempts, 2);
+  assert.equal(snapshotAttempts, 2);
+
+  // 4. Unified entry containing ONLY raw JSON authStateWithContextSentinelKey extracts refreshToken
+  const jsonOnlyDbPath = path.join(dir, 'json-only.vscdb');
+  const db1 = new DatabaseSync(jsonOnlyDbPath);
+  db1.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
+  const rawTopic = protobuf.createUnifiedRawTopicEntry('authStateWithContextSentinelKey', JSON.stringify({
+    state: 'signedIn',
+    context: { project: 'proj-json-only' },
+    token: { accessToken: 'ya29.j', refreshToken: '1//json-only-rt', expiry: 1800000000000 }
+  }));
+  db1.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
+    'antigravityUnifiedStateSync.oauthToken',
+    rawTopic.toString('base64')
+  );
+  db1.close();
+  const jsonOnlyRes = stateDb.extractOAuthStateFromDb(jsonOnlyDbPath);
+  assert.equal(jsonOnlyRes.refreshToken, '1//json-only-rt');
+  assert.equal(jsonOnlyRes.projectId, 'proj-json-only');
+
+  // 5. Corrupt unified entry falls through to legacy jetskiStateSync.agentManagerInitState
+  const fallbackDbPath = path.join(dir, 'legacy-fallback.vscdb');
+  const db2 = new DatabaseSync(fallbackDbPath);
+  db2.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
+  db2.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
+    'antigravityUnifiedStateSync.oauthToken',
+    Buffer.from('not-valid-proto').toString('base64')
+  );
+  const legacyOAuth = protobuf.encodeStringField(3, '1//legacy-fallback-rt');
+  const legacyOuter = protobuf.encodeLenDelimField(6, legacyOAuth);
+  db2.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
+    'jetskiStateSync.agentManagerInitState',
+    legacyOuter.toString('base64')
+  );
+  db2.close();
+  const fallbackRes = stateDb.extractOAuthStateFromDb(fallbackDbPath);
+  assert.equal(fallbackRes.refreshToken, '1//legacy-fallback-rt');
+});

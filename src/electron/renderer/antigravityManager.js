@@ -2491,7 +2491,12 @@ async function runImportAction(button, invoke, successText) {
       showToast(successText(res));
       els.importDialog.close();
     } else {
-      const msg = res?.error || t('agManager.toast.actionFailed');
+      let msg = res?.error || t('agManager.toast.actionFailed');
+      if (res?.noAccountsFound) {
+        const base = t('agManager.toast.scanLocalEmpty');
+        const firstWarning = Array.isArray(res.warnings) && res.warnings[0] ? ` (${res.warnings[0]})` : '';
+        msg = `${base}${firstWarning}`;
+      }
       setImportStatus(msg, true);
       showToast(msg, true);
     }

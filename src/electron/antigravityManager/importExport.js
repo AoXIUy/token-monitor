@@ -9,6 +9,8 @@ const oauth = require('./oauth');
 const stateDb = require('./stateDb');
 const keyring = require('./keyring');
 const fileCredentials = require('./fileCredentials');
+const processManager = require('./processManager');
+const switcher = require('./switcher');
 const { normalizeSubscriptionTier } = require('../../shared/antigravityManagerProtocol');
 
 /**
@@ -326,9 +328,32 @@ function importFromManagerDataDir(dirPath, { store }) {
 }
 
 /**
+ * Best-effort email/name decode from a Google OAuth JWT `id_token` payload (used only when
+ * `fetchUserInfo` fails after a successful OAuth token refresh).
+ *
+ * @param {string | null | undefined} idToken
+ * @returns {{ email: string, name: string } | null}
+ */
+function extractIdentityFromIdToken(idToken) {
+  const parts = String(idToken || '').trim().split('.');
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    const json = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const email = String(json?.email || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) return null;
+    const given = String(json?.given_name || '').trim();
+    const family = String(json?.family_name || '').trim();
+    const name = String(json?.name || '').trim() || [given, family].filter(Boolean).join(' ');
+    return { email, name };
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
  * Exchange a single refresh token entry with Google OAuth, look up userinfo, and persist.
  * @param {{ email?: string, refreshToken: string, isGcpTos?: boolean, projectId?: string | null, preferredClientKey?: string | null }} entry
- * @param {{ store: any, oauth?: any, fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal }} deps
+ * @param {{ store: any, oauth?: any, fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, skipIfEmailIn?: Set<string> }} deps
  */
 async function importSingleRefreshToken(entry, deps) {
   const oauthApi = deps.oauth || oauth;
@@ -338,12 +363,29 @@ async function importSingleRefreshToken(entry, deps) {
     env: deps.env,
     signal: deps.signal
   });
-  const userInfo = await oauthApi.fetchUserInfo(tokenRes.accessToken, {
-    fetch: deps.fetch,
-    signal: deps.signal
-  });
+  let userInfo;
+  try {
+    userInfo = await oauthApi.fetchUserInfo(tokenRes.accessToken, {
+      fetch: deps.fetch,
+      signal: deps.signal
+    });
+  } catch (userInfoErr) {
+    const jwtIdentity = extractIdentityFromIdToken(tokenRes.idToken);
+    const hintEmail = String(entry.email || '').trim().toLowerCase();
+    if (jwtIdentity) {
+      userInfo = jwtIdentity;
+    } else if (hintEmail && hintEmail.includes('@')) {
+      userInfo = { email: hintEmail, name: '' };
+    } else {
+      throw userInfoErr;
+    }
+  }
+  const canonicalEmail = String(userInfo.email || '').trim().toLowerCase();
+  if (canonicalEmail && deps.skipIfEmailIn?.has(canonicalEmail)) {
+    return { skippedDuplicateEmail: true, email: canonicalEmail };
+  }
   const saved = deps.store.upsertAccount({
-    email: userInfo.email,
+    email: canonicalEmail,
     name: userInfo.name || '',
     disabled: false,
     disabledReason: '',
@@ -353,7 +395,7 @@ async function importSingleRefreshToken(entry, deps) {
     refreshToken: tokenRes.refreshToken || entry.refreshToken,
     expiresIn: tokenRes.expiresIn,
     expiryTimestamp: tokenRes.expiryTimestamp,
-    email: userInfo.email,
+    email: canonicalEmail,
     projectId: entry.projectId || '',
     idToken: tokenRes.idToken || '',
     isGcpTos: Boolean(entry.isGcpTos),
@@ -428,18 +470,59 @@ async function importFromStateDbFile(dbPath, deps) {
   }, deps);
 }
 
+const FALLBACK_FILE_SOURCES = new Set([
+  'oauth-creds',
+  'cli-backup-antigravity',
+  'cli-backup',
+  'acp-backup'
+]);
+
 /**
- * Scan local OS Keyring, Classic & IDE state.vscdb, and ~/.gemini credential files.
+ * @param {string} source
+ * @returns {boolean}
+ */
+function isFallbackCredentialSource(source) {
+  const clean = String(source || '').trim().toLowerCase();
+  return FALLBACK_FILE_SOURCES.has(clean) || clean.includes('backup') || clean.endsWith('oauth-creds');
+}
+
+/**
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isStaleOAuthTokenError(err) {
+  const oauthErr = String(/** @type {any} */ (err)?.oauthError || '').toLowerCase();
+  if (oauthErr === 'invalid_grant' || oauthErr === 'unauthorized_client' || oauthErr === 'invalid_client') {
+    return true;
+  }
+  const msg = String(err instanceof Error ? err.message : err || '').toLowerCase();
+  return msg.includes('invalid_grant')
+    || msg.includes('unauthorized_client')
+    || msg.includes('token has been expired or revoked');
+}
+
+/**
+ * Scan local OS Keyring (including Antigravity 2.40+ `antigravity-unified`), Classic & IDE state.vscdb
+ * (including running `--user-data-dir`, portable installs, XDG_CONFIG_HOME, Windows APPDATA fallback, and
+ * live-lock temp snapshots), `~/.gemini` credential files & backups, and running WSL distros on Windows.
+ *
  * @param {{
  *   store: any,
  *   keyring?: any,
  *   stateDb?: any,
  *   fileCredentials?: any,
+ *   processManager?: any,
+ *   switcher?: any,
  *   oauth?: any,
  *   fetch?: typeof fetch,
  *   home?: string,
+ *   geminiDir?: string,
  *   env?: NodeJS.ProcessEnv,
  *   platform?: NodeJS.Platform,
+ *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string },
+ *   includeProcessDiscovery?: boolean,
+ *   execWsl?: () => Promise<Buffer | string>,
+ *   fs?: typeof fs,
  *   signal?: AbortSignal,
  *   onProgress?: (p: { current: number, total: number, success: number, failed: number, email?: string }) => void
  * }} deps
@@ -448,22 +531,119 @@ async function scanAndImportLocalAccounts(deps) {
   const kr = deps.keyring || keyring;
   const sdb = deps.stateDb || stateDb;
   const fc = deps.fileCredentials || fileCredentials;
+  const platform = deps.platform || process.platform;
+  const fsApi = deps.fs || fs;
 
-  /** @type {Map<string, { email?: string, refreshToken: string, isGcpTos?: boolean, projectId?: string | null }>} */
+  /** @type {Map<string, { email?: string, refreshToken: string, isGcpTos?: boolean, projectId?: string | null, source: string, isFallback: boolean }>} */
   const foundByRt = new Map();
+  /** @type {string[]} */
+  const warnings = [];
 
-  const keyringAccounts = [
+  /**
+   * @param {{ email?: string, refreshToken?: string, isGcpTos?: boolean, projectId?: string | null, source: string, isFallback?: boolean }} item
+   */
+  const recordCandidate = (item) => {
+    const rt = String(item?.refreshToken || '').trim();
+    if (!rt) return;
+    const email = String(item?.email || '').trim().toLowerCase();
+    const projectId = String(item?.projectId || '').trim() || null;
+    const isFallback = Boolean(item?.isFallback);
+    const existing = foundByRt.get(rt);
+    if (existing) {
+      if (!existing.email && email) existing.email = email;
+      if (!existing.projectId && projectId) existing.projectId = projectId;
+      if (existing.isGcpTos === undefined && item.isGcpTos !== undefined) existing.isGcpTos = Boolean(item.isGcpTos);
+      if (existing.isFallback && !isFallback) {
+        existing.isFallback = false;
+        existing.source = item.source;
+      }
+      return;
+    }
+    foundByRt.set(rt, {
+      ...(email ? { email } : {}),
+      refreshToken: rt,
+      ...(item.isGcpTos !== undefined ? { isGcpTos: Boolean(item.isGcpTos) } : {}),
+      ...(projectId ? { projectId } : {}),
+      source: item.source,
+      isFallback
+    });
+  };
+
+  // 1. System Keyring / Credential Manager / Secret Service (unified 2.40+ first, then classic/CLI, then ACP)
+  const keyringAccounts = [...new Set([
+    kr.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT,
     kr.DEFAULT_ACCOUNT || keyring.DEFAULT_ACCOUNT,
     kr.ACP_ACCOUNT || keyring.ACP_ACCOUNT
-  ];
+  ].filter(Boolean))];
+
   for (const acc of keyringAccounts) {
     try {
       const krOpts = { ...deps, account: acc };
-      const res = typeof kr.readFromSystemKeyringAsync === 'function'
-        ? await kr.readFromSystemKeyringAsync(krOpts)
-        : kr.readFromSystemKeyring(krOpts);
-      if (res?.refreshToken && !foundByRt.has(res.refreshToken)) {
-        foundByRt.set(res.refreshToken, { email: res.email, refreshToken: res.refreshToken });
+      if (typeof kr.readRawSystemKeyringDetailedAsync === 'function') {
+        const detailed = await kr.readRawSystemKeyringDetailedAsync(krOpts);
+        if (detailed.status === 'unavailable') {
+          if (detailed.reason) warnings.push(detailed.reason);
+          break;
+        }
+        if (detailed.status === 'found' && detailed.raw) {
+          const parsed = Buffer.isBuffer(detailed.raw)
+            ? (typeof kr.parseWin32CredentialBuffer === 'function' ? kr.parseWin32CredentialBuffer(detailed.raw) : keyring.parseWin32CredentialBuffer(detailed.raw))
+            : (typeof kr.parseKeyringPayload === 'function' ? kr.parseKeyringPayload(detailed.raw) : keyring.parseKeyringPayload(detailed.raw));
+          if (parsed?.refreshToken) {
+            recordCandidate({
+              email: parsed.email,
+              refreshToken: parsed.refreshToken,
+              projectId: parsed.projectId || null,
+              source: `keyring:${acc}`,
+              isFallback: false
+            });
+          }
+        }
+      } else {
+        const res = typeof kr.readFromSystemKeyringAsync === 'function'
+          ? await kr.readFromSystemKeyringAsync(krOpts)
+          : kr.readFromSystemKeyring(krOpts);
+        if (res?.refreshToken) {
+          recordCandidate({
+            email: res.email,
+            refreshToken: res.refreshToken,
+            projectId: res.projectId || null,
+            source: `keyring:${acc}`,
+            isFallback: false
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 2. Classic & IDE state.vscdb (including running --user-data-dir & portable installs)
+  let classicUserDataDir = null;
+  let ideUserDataDir = null;
+  let classicExecutablePath = null;
+  let ideExecutablePath = null;
+  const shouldDiscoverProcesses = Boolean(
+    deps.processManager
+    || deps.includeProcessDiscovery === true
+    || (!deps.stateDb && !deps.keyring && !deps.fileCredentials)
+  );
+  if (shouldDiscoverProcesses) {
+    const pm = deps.processManager || processManager;
+    try {
+      const procs = typeof pm.listProcessesAsync === 'function'
+        ? await pm.listProcessesAsync(deps)
+        : (typeof pm.listProcesses === 'function' ? pm.listProcesses(deps) : []);
+      if (Array.isArray(procs) && procs.length > 0) {
+        const procDeps = { ...deps, listProcesses: () => procs };
+        if (typeof pm.getUserDataDirFromProcess === 'function') {
+          classicUserDataDir = pm.getUserDataDirFromProcess('classic', procDeps);
+          ideUserDataDir = pm.getUserDataDirFromProcess('ide', procDeps);
+        }
+        if (typeof pm.getMainRunningInstances === 'function') {
+          const classicMain = pm.getMainRunningInstances('classic', procs);
+          const ideMain = pm.getMainRunningInstances('ide', procs);
+          if (classicMain?.[0]?.exePath) classicExecutablePath = classicMain[0].exePath;
+          if (ideMain?.[0]?.exePath) ideExecutablePath = ideMain[0].exePath;
+        }
       }
     } catch (_) {}
   }
@@ -471,46 +651,199 @@ async function scanAndImportLocalAccounts(deps) {
   /** @type {string[]} */
   let dbPaths = [];
   try {
-    const candidatePaths = sdb.getAllAntigravityDbPaths(deps);
+    const dbDeps = {
+      ...deps,
+      ...(classicUserDataDir ? { classicUserDataDir } : {}),
+      ...(ideUserDataDir ? { ideUserDataDir } : {}),
+      ...(classicExecutablePath ? { classicExecutablePath } : {}),
+      ...(ideExecutablePath ? { ideExecutablePath } : {})
+    };
+    const candidatePaths = sdb.getAllAntigravityDbPaths(dbDeps);
     dbPaths = Array.isArray(candidatePaths) ? candidatePaths : [];
   } catch (_) {}
 
   for (const dbPath of dbPaths) {
+    let exists = false;
     try {
-      await fs.promises.access(dbPath);
-    } catch (_) {
-      continue;
-    }
+      if (deps.fs?.existsSync) {
+        exists = Boolean(deps.fs.existsSync(dbPath));
+      } else {
+        await fsApi.promises.access(dbPath);
+        exists = true;
+      }
+    } catch (_) {}
+    if (!exists) continue;
     try {
       const state = typeof sdb.extractOAuthStateFromDbAsync === 'function'
         ? await sdb.extractOAuthStateFromDbAsync(dbPath, deps)
         : sdb.extractOAuthStateFromDb(dbPath, deps);
-      if (state?.refreshToken && !foundByRt.has(state.refreshToken)) {
-        foundByRt.set(state.refreshToken, {
+      if (state?.refreshToken) {
+        recordCandidate({
           refreshToken: state.refreshToken,
           isGcpTos: state.isGcpTos,
-          projectId: state.projectId
+          projectId: state.projectId,
+          source: 'state-db',
+          isFallback: false
         });
       }
-    } catch (_) {}
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/node:sqlite is unavailable/i.test(msg)) {
+        warnings.push('SQLite reader unavailable; skipped state.vscdb scan');
+        break;
+      }
+    }
   }
 
+  // 3. Local ~/.gemini credential files (CLI, Hub, IDE, Standalone, ACP, Antigravity oauth_creds, backups)
   try {
     const fileEntries = typeof fc.readLocalCredentialFilesAsync === 'function'
       ? await fc.readLocalCredentialFilesAsync(deps)
       : fc.readLocalCredentialFiles(deps);
     for (const fileEntry of Array.isArray(fileEntries) ? fileEntries : []) {
-      if (fileEntry?.refreshToken && !foundByRt.has(fileEntry.refreshToken)) {
-        foundByRt.set(fileEntry.refreshToken, {
+      if (fileEntry?.refreshToken) {
+        recordCandidate({
           email: fileEntry.email,
           refreshToken: fileEntry.refreshToken,
-          projectId: fileEntry.projectId || null
+          projectId: fileEntry.projectId || null,
+          source: String(fileEntry.source || 'file'),
+          isFallback: isFallbackCredentialSource(fileEntry.source)
         });
       }
     }
   } catch (_) {}
 
-  return await batchImportRefreshTokens(Array.from(foundByRt.values()), deps);
+  // 4. On Windows, also scan already-running WSL distros' `.gemini` credential files & server DBs (non-blocking, bounded 2s)
+  const shouldScanWsl = platform === 'win32' && (
+    typeof deps.execWsl === 'function'
+    || (!deps.fileCredentials && !deps.stateDb && !deps.keyring)
+  );
+  if (shouldScanWsl) {
+    const swApi = deps.switcher || switcher;
+    try {
+      const wslHomes = typeof swApi.discoverRunningWslHomesAsync === 'function'
+        ? await swApi.discoverRunningWslHomesAsync(deps)
+        : [];
+      for (const wslHome of Array.isArray(wslHomes) ? wslHomes : []) {
+        if (wslHome?.hasGeminiDir && wslHome.geminiDir) {
+          try {
+            const wslEntries = typeof fc.readLocalCredentialFilesAsync === 'function'
+              ? await fc.readLocalCredentialFilesAsync({ ...deps, geminiDir: wslHome.geminiDir, platform: 'win32' })
+              : fc.readLocalCredentialFiles({ ...deps, geminiDir: wslHome.geminiDir, platform: 'win32' });
+            for (const entry of Array.isArray(wslEntries) ? wslEntries : []) {
+              if (entry?.refreshToken) {
+                recordCandidate({
+                  email: entry.email,
+                  refreshToken: entry.refreshToken,
+                  projectId: entry.projectId || null,
+                  source: `wsl:${entry.source || 'file'}`,
+                  isFallback: isFallbackCredentialSource(entry.source)
+                });
+              }
+            }
+          } catch (_) {}
+        }
+        if (wslHome?.homeDir) {
+          const wslDbs = [
+            path.win32.join(wslHome.homeDir, '.antigravity-server', 'data', 'User', 'globalStorage', 'state.vscdb'),
+            path.win32.join(wslHome.homeDir, '.vscode-server', 'data', 'User', 'globalStorage', 'state.vscdb'),
+            path.win32.join(wslHome.homeDir, '.config', 'Antigravity', 'User', 'globalStorage', 'state.vscdb'),
+            path.win32.join(wslHome.homeDir, '.config', 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb')
+          ];
+          for (const dbPath of wslDbs) {
+            try {
+              const exists = deps.fs?.existsSync
+                ? Boolean(deps.fs.existsSync(dbPath))
+                : await fsApi.promises.access(dbPath).then(() => true, () => false);
+              if (!exists) continue;
+              const state = typeof sdb.extractOAuthStateFromDbAsync === 'function'
+                ? await sdb.extractOAuthStateFromDbAsync(dbPath, deps)
+                : sdb.extractOAuthStateFromDb(dbPath, deps);
+              if (state?.refreshToken) {
+                recordCandidate({
+                  refreshToken: state.refreshToken,
+                  isGcpTos: state.isGcpTos,
+                  projectId: state.projectId,
+                  source: 'wsl:state-db',
+                  isFallback: false
+                });
+              }
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 5. Import in authority order: primary live sources first, then fallback/backup sources.
+  //    Within the same known email, skip stale lower-priority tokens once a fresher token succeeds
+  //    so stale backups never overwrite live tokens or pollute failure counts.
+  const allCandidates = Array.from(foundByRt.values());
+  const primaryCandidates = allCandidates.filter((c) => !c.isFallback);
+  const fallbackCandidates = allCandidates.filter((c) => c.isFallback);
+  const orderedCandidates = [...primaryCandidates, ...fallbackCandidates];
+
+  if (orderedCandidates.length === 0) {
+    return { total: 0, success: 0, failed: 0, errors: [], accountIds: [], warnings };
+  }
+
+  let current = 0;
+  let success = 0;
+  let failed = 0;
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {string[]} */
+  const accountIds = [];
+  /** @type {Set<string>} */
+  const importedEmails = new Set();
+  let attemptedCount = 0;
+
+  for (const item of orderedCandidates) {
+    if (deps.signal?.aborted) break;
+    const hintEmail = String(item.email || '').trim().toLowerCase();
+    if (hintEmail && importedEmails.has(hintEmail)) {
+      current += 1;
+      deps.onProgress?.({ current, total: orderedCandidates.length, success, failed, email: hintEmail });
+      continue;
+    }
+    attemptedCount += 1;
+    let resolvedEmail = hintEmail;
+    try {
+      const saved = await importSingleRefreshToken(item, {
+        ...deps,
+        skipIfEmailIn: importedEmails
+      });
+      if (saved?.skippedDuplicateEmail) {
+        resolvedEmail = saved.email || resolvedEmail;
+        current += 1;
+        deps.onProgress?.({ current, total: orderedCandidates.length, success, failed, email: resolvedEmail });
+        continue;
+      }
+      resolvedEmail = String(saved?.email || resolvedEmail).trim().toLowerCase();
+      if (resolvedEmail) importedEmails.add(resolvedEmail);
+      if (saved?.id) accountIds.push(saved.id);
+      success += 1;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (item.isFallback && success > 0 && isStaleOAuthTokenError(error)) {
+        warnings.push(`Skipped stale ${item.source} token: ${msg}`);
+      } else {
+        failed += 1;
+        errors.push(`${resolvedEmail || item.source || 'unknown'}: ${msg}`);
+      }
+    }
+    current += 1;
+    deps.onProgress?.({ current, total: orderedCandidates.length, success, failed, email: resolvedEmail });
+  }
+
+  return {
+    total: success + failed || attemptedCount,
+    success,
+    failed,
+    errors,
+    accountIds,
+    warnings
+  };
 }
 
 /**

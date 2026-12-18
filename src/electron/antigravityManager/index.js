@@ -43,6 +43,7 @@ const {
  *   onAutoSwitchCompleted?: (result: any) => void,
  *   nowMs?: () => number,
  *   switcherDeps?: Record<string, any>,
+ *   scanDeps?: Record<string, any>,
  *   warmupDeps?: Record<string, any>,
  *   taskResumeDeps?: Record<string, any>,
  *   onStateChanged?: (state: any) => void,
@@ -1544,9 +1545,13 @@ function createAntigravityManagerService(options) {
   }
 
   async function scanLocalAccounts() {
+    const cfg = store.getConfig();
     const result = await importExport.scanAndImportLocalAccounts({
       store,
       fetch: options.fetch,
+      processManager,
+      customExecutablePaths: cfg.customExecutablePaths,
+      ...(options.scanDeps || {}),
       onProgress: (/** @type {any} */ p) => {
         try { options.onImportProgress?.(p); } catch (_) {}
       }
@@ -1555,6 +1560,24 @@ function createAntigravityManagerService(options) {
     notifyStateChanged(true);
     if (result.accountIds.length > 0) {
       await refreshAccounts(result.accountIds);
+    }
+    if (result.total === 0) {
+      const hint = Array.isArray(result.warnings) && result.warnings.length > 0
+        ? ` (${result.warnings[0]})`
+        : '';
+      return {
+        ok: false,
+        noAccountsFound: true,
+        error: `No local Antigravity accounts found across Classic, IDE, AGY CLI, Keyring, or ACP${hint}`,
+        ...result
+      };
+    }
+    if (result.success === 0 && result.failed > 0) {
+      return {
+        ok: false,
+        error: result.errors?.[0] || 'Failed to import discovered local accounts',
+        ...result
+      };
     }
     return { ok: true, ...result };
   }
@@ -1846,13 +1869,20 @@ function createAntigravityManagerService(options) {
     const fcApi = options.switcherDeps?.fileCredentials || (canInspectRealHost ? fileCredentials : null);
 
     if (krApi) {
-      try {
-        const kr = typeof krApi.readFromSystemKeyringAsync === 'function'
-          ? await krApi.readFromSystemKeyringAsync(options.switcherDeps || {})
-          : (typeof krApi.readFromSystemKeyring === 'function' ? krApi.readFromSystemKeyring(options.switcherDeps || {}) : null);
-        if (kr?.email) emails.add(String(kr.email).trim().toLowerCase());
-        if (kr?.refreshToken) refreshTokens.add(String(kr.refreshToken).trim());
-      } catch (_) {}
+      const hintAccounts = [...new Set([
+        krApi.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT,
+        krApi.DEFAULT_ACCOUNT || keyring.DEFAULT_ACCOUNT
+      ].filter(Boolean))];
+      for (const acc of hintAccounts) {
+        try {
+          const krOpts = { ...(options.switcherDeps || {}), account: acc };
+          const kr = typeof krApi.readFromSystemKeyringAsync === 'function'
+            ? await krApi.readFromSystemKeyringAsync(krOpts)
+            : (typeof krApi.readFromSystemKeyring === 'function' ? krApi.readFromSystemKeyring(krOpts) : null);
+          if (kr?.email) emails.add(String(kr.email).trim().toLowerCase());
+          if (kr?.refreshToken) refreshTokens.add(String(kr.refreshToken).trim());
+        } catch (_) {}
+      }
     }
     if (fcApi) {
       try {

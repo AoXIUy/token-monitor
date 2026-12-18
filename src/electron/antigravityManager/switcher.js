@@ -3,6 +3,7 @@
 
 const { execFile } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const oauth = require('./oauth');
 const stateDb = require('./stateDb');
@@ -11,6 +12,110 @@ const fileCredentials = require('./fileCredentials');
 const deviceProfile = require('./deviceProfile');
 const processManager = require('./processManager');
 const autoSwitch = require('./autoSwitch');
+
+/**
+ * Matches Antigravity-Manager v5.0.7 PR #4251 (Fixes #4240):
+ * only `agy` switches skip syncing Classic/Hub shared credential files.
+ *
+ * @param {string | null | undefined} targetIde
+ * @returns {boolean}
+ */
+function agySwitchSyncsSharedFile(targetIde) {
+  return String(targetIde || '').trim().toLowerCase() !== 'agy';
+}
+
+/**
+ * Matches Antigravity-Manager #4283: Classic Antigravity >= 2.40.0 with unified session markers
+ * requires a full restart instead of hot-restarting only language_server.
+ *
+ * @param {string | null | undefined} effectiveTarget
+ * @param {boolean} isIde
+ * @param {string | null | undefined} version
+ * @param {boolean} markerExists
+ * @param {boolean} scopeExists
+ * @returns {boolean}
+ */
+function requiresUnifiedClassicFullRestart(effectiveTarget, isIde, version, markerExists, scopeExists) {
+  const norm = String(effectiveTarget || '').trim().toLowerCase();
+  if (
+    isIde
+    || norm === 'ide'
+    || norm === 'agy'
+    || norm === 'acp'
+    || norm === 'plugin'
+    || norm === 'ide-plugin'
+    || (!markerExists && !scopeExists)
+  ) {
+    return false;
+  }
+  if (!version) return true;
+  return processManager.compareSemver(version, '2.40.0') >= 0;
+}
+
+/**
+ * Detect Antigravity 2.40+ unified session markers (`~/.gemini/antigravity-unified-session`
+ * and `<dataDir>/Antigravity/credential-user-scope`).
+ *
+ * @param {Record<string, any>} [deps]
+ * @returns {Promise<{ markerExists: boolean, scopeExists: boolean }>}
+ */
+async function detectUnifiedClassicSessionMarkersAsync(deps = {}) {
+  if (typeof deps.unifiedSessionMarker === 'boolean' || typeof deps.credentialUserScopeExists === 'boolean') {
+    return {
+      markerExists: Boolean(deps.unifiedSessionMarker),
+      scopeExists: Boolean(deps.credentialUserScopeExists)
+    };
+  }
+  // Avoid reading real host markers during unit tests with mocked processManager/fs unless home/env is provided.
+  if ((deps.processManager || deps.fs) && !deps.home && !deps.env && !deps.geminiDir) {
+    return { markerExists: false, scopeExists: false };
+  }
+  const platform = deps.platform || process.platform;
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const fc = deps.fileCredentials || fileCredentials;
+  let markerExists = false;
+  try {
+    markerExists = typeof fc.hasUnifiedSessionMarkerAsync === 'function'
+      ? await fc.hasUnifiedSessionMarkerAsync(deps)
+      : (typeof fc.hasUnifiedSessionMarker === 'function' ? fc.hasUnifiedSessionMarker(deps) : false);
+  } catch (_) {}
+
+  let scopeExists = false;
+  try {
+    const env = deps.env || process.env;
+    const home = deps.home || (platform === 'win32'
+      ? String(env.USERPROFILE || env.UserProfile || env.HOME || '').trim() || os.homedir()
+      : String(env.HOME || '').trim() || os.homedir());
+    /** @type {string[]} */
+    const scopePaths = [];
+    if (platform === 'darwin' && home) {
+      scopePaths.push(pathApi.join(home, 'Library', 'Application Support', 'Antigravity', 'credential-user-scope'));
+    } else if (platform === 'win32') {
+      const appData = String(env.APPDATA || env.AppData || '').trim() || (home ? pathApi.join(home, 'AppData', 'Roaming') : '');
+      if (appData) scopePaths.push(pathApi.join(appData, 'Antigravity', 'credential-user-scope'));
+    } else if (home) {
+      const xdg = String(env.XDG_CONFIG_HOME || '').trim();
+      if (xdg && pathApi.isAbsolute(xdg)) {
+        scopePaths.push(pathApi.join(xdg, 'Antigravity', 'credential-user-scope'));
+      }
+      scopePaths.push(pathApi.join(home, '.config', 'Antigravity', 'credential-user-scope'));
+    }
+    const fsApi = deps.fs || fs;
+    for (const p of scopePaths) {
+      try {
+        if (deps.fs?.existsSync) {
+          if (deps.fs.existsSync(p)) { scopeExists = true; break; }
+        } else {
+          await fsApi.promises.access(p);
+          scopeExists = true;
+          break;
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+
+  return { markerExists, scopeExists };
+}
 
 /**
  * Target environment resolver matching Antigravity-Manager integration.rs.
@@ -90,13 +195,18 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
     } catch (_) {}
 
     try {
-      (deps.keyring || keyring).writeToSystemKeyring({
+      const krApi = deps.keyring || keyring;
+      const krPayload = {
         accessToken: tokenData.accessToken,
         refreshToken: tokenData.refreshToken,
         expiryTimestamp: tokenData.expiryTimestamp,
         email: account.email,
         idToken: tokenData.idToken
-      }, deps);
+      };
+      if (typeof krApi.syncUnifiedAppKeyring === 'function') {
+        try { krApi.syncUnifiedAppKeyring(krPayload, deps); } catch (_) {}
+      }
+      krApi.writeToSystemKeyring(krPayload, deps);
     } catch (_) {}
 
     try {
@@ -119,13 +229,18 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
     : !(deps.fs ? deps.fs.existsSync(dbPath) : require('node:fs').existsSync(dbPath));
 
   if (useKeyring) {
-    (deps.keyring || keyring).writeToSystemKeyring({
+    const krApi = deps.keyring || keyring;
+    const krPayload = {
       accessToken: tokenData.accessToken,
       refreshToken: tokenData.refreshToken,
       expiryTimestamp: tokenData.expiryTimestamp,
       email: account.email,
       idToken: tokenData.idToken
-    }, deps);
+    };
+    if (typeof krApi.syncUnifiedAppKeyring === 'function') {
+      try { krApi.syncUnifiedAppKeyring(krPayload, deps); } catch (_) {}
+    }
+    krApi.writeToSystemKeyring(krPayload, deps);
     if (deps.fs ? deps.fs.existsSync(dbPath) : require('node:fs').existsSync(dbPath)) {
       try {
         (deps.stateDb || stateDb).injectTokenToDb(dbPath, {
@@ -152,13 +267,18 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
       oauthClientKey: tokenData.oauthClientKey
     }, deps);
     try {
-      (deps.keyring || keyring).writeToSystemKeyring({
+      const krApi = deps.keyring || keyring;
+      const krPayload = {
         accessToken: tokenData.accessToken,
         refreshToken: tokenData.refreshToken,
         expiryTimestamp: tokenData.expiryTimestamp,
         email: account.email,
         idToken: tokenData.idToken
-      }, deps);
+      };
+      if (typeof krApi.syncUnifiedAppKeyring === 'function') {
+        try { krApi.syncUnifiedAppKeyring(krPayload, deps); } catch (_) {}
+      }
+      krApi.writeToSystemKeyring(krPayload, deps);
     } catch (_) {}
   }
 
@@ -235,6 +355,11 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
       email: account.email,
       idToken: tokenData.idToken
     };
+    if (typeof kr.syncUnifiedAppKeyringAsync === 'function') {
+      try { await kr.syncUnifiedAppKeyringAsync(payload, deps); } catch (_) {}
+    } else if (typeof kr.syncUnifiedAppKeyring === 'function') {
+      try { kr.syncUnifiedAppKeyring(payload, deps); } catch (_) {}
+    }
     if (typeof kr.writeToSystemKeyringAsync === 'function') {
       await kr.writeToSystemKeyringAsync(payload, deps);
     } else {
@@ -432,7 +557,10 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
 
   const normalizedTarget = String(targetClient || 'auto').trim().toLowerCase();
 
-  // 3a. AGY CLI target
+  // 3a. AGY CLI target (Antigravity-Manager v5.0.7 PR #4251, Fixes #4240)
+  // Isolated write: updates system keyring + ~/.gemini/antigravity-cli/antigravity-oauth-token ONLY,
+  // never overwriting Classic/Hub shared files (jetski-standalone-oauth-token, antigravity/antigravity-oauth-token,
+  // oauth_creds.json, google_accounts.json).
   if (normalizedTarget === 'agy') {
     await ensureDeviceProfile('classic', deps);
     const credPayload = {
@@ -442,13 +570,32 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
       email: activeAccount.email,
       idToken: freshToken.idToken
     };
+    const writeAgyOnlyFile = async () => {
+      if (typeof fc.writeAgyCliCredentialsAsync === 'function') {
+        await fc.writeAgyCliCredentialsAsync(credPayload, deps);
+      } else if (typeof fc.writeAgyCliCredentials === 'function') {
+        fc.writeAgyCliCredentials(credPayload, deps);
+      } else if (typeof fc.writeFileCredentialsAsync === 'function') {
+        await fc.writeFileCredentialsAsync(credPayload, { ...deps, syncAgyCli: true });
+      } else {
+        fc.writeFileCredentials(credPayload, { ...deps, syncAgyCli: true });
+      }
+    };
+    const writeKeyringForAgy = async () => {
+      if (typeof kr.syncUnifiedAppKeyringAsync === 'function') {
+        try { await kr.syncUnifiedAppKeyringAsync(credPayload, deps); } catch (_) {}
+      } else if (typeof kr.syncUnifiedAppKeyring === 'function') {
+        try { kr.syncUnifiedAppKeyring(credPayload, deps); } catch (_) {}
+      }
+      if (typeof kr.writeToSystemKeyringAsync === 'function') {
+        await kr.writeToSystemKeyringAsync(credPayload, deps);
+      } else {
+        kr.writeToSystemKeyring(credPayload, deps);
+      }
+    };
     await Promise.all([
-      typeof kr.writeToSystemKeyringAsync === 'function'
-        ? kr.writeToSystemKeyringAsync(credPayload, deps)
-        : Promise.resolve().then(() => kr.writeToSystemKeyring(credPayload, deps)),
-      typeof fc.writeFileCredentialsAsync === 'function'
-        ? fc.writeFileCredentialsAsync(credPayload, { ...deps, syncAgyCli: true })
-        : Promise.resolve().then(() => fc.writeFileCredentials(credPayload, { ...deps, syncAgyCli: true }))
+      writeKeyringForAgy(),
+      writeAgyOnlyFile()
     ]);
 
     const stored = typeof kr.readFromSystemKeyringAsync === 'function'
@@ -458,7 +605,7 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
       throw new Error('Could not verify AGY CLI keyring credential write');
     }
     store.setActiveAccount('agy', activeAccount.id);
-    await syncWslFileCredentialsAsync(credPayload, { ...deps, syncAgyCli: true }).catch(() => 0);
+    await syncWslFileCredentialsAsync(credPayload, { ...deps, targetClient: 'agy', syncAgyCli: true }).catch(() => 0);
     return { ok: true, target: 'agy', mode: 'cli', accountId: activeAccount.id };
   }
 
@@ -579,8 +726,27 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
   const stdinBridgeLs = typeof pm.hasStdinBridgeLanguageServer === 'function'
     ? Boolean(pm.hasStdinBridgeLanguageServer(effectiveTarget, snapshotDeps))
     : false;
+  let unifiedClassicSession = false;
+  if (running && !isIde && !forceRestart && !deps.forceRestart && !stdinBridgeLs) {
+    const markers = await detectUnifiedClassicSessionMarkersAsync(credDeps);
+    if (markers.markerExists || markers.scopeExists) {
+      let detectedVer = null;
+      try {
+        detectedVer = typeof pm.detectAntigravityVersionAsync === 'function'
+          ? await pm.detectAntigravityVersionAsync(activeExePath)
+          : (typeof pm.detectAntigravityVersion === 'function' ? pm.detectAntigravityVersion(activeExePath) : null);
+      } catch (_) {}
+      unifiedClassicSession = requiresUnifiedClassicFullRestart(
+        effectiveTarget,
+        isIde,
+        detectedVer,
+        markers.markerExists,
+        markers.scopeExists
+      );
+    }
+  }
 
-  if (running && !forceRestart && !deps.forceRestart && !stdinBridgeLs) {
+  if (running && !forceRestart && !deps.forceRestart && !stdinBridgeLs && !unifiedClassicSession) {
     try {
       // Pre-write credentials once before killing language_server so supervisor respawns with new account
       await applyAccountCredentialsAsync(activeAccount, freshToken, { isIde, effectiveTarget, activeExePath, deps: credDeps });
@@ -632,8 +798,11 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
     refreshToken: freshToken.refreshToken,
     expiryTimestamp: freshToken.expiryTimestamp,
     email: activeAccount.email,
-    idToken: freshToken.idToken
-  }, { ...deps, syncAgyCli: Boolean(deps.syncAgyCli) }).catch(() => 0);
+    idToken: freshToken.idToken,
+    isGcpTos: freshToken.isGcpTos,
+    projectId: freshToken.projectId,
+    oauthClientKey: freshToken.oauthClientKey
+  }, { ...deps, targetClient: activeSlot, syncAgyCli: Boolean(deps.syncAgyCli) }).catch(() => 0);
   return {
     ok: true,
     target: activeSlot,
@@ -666,30 +835,112 @@ function parseRunningWslDistros(stdout) {
 }
 
 /**
- * Sync fallback credentials to already-existing `.gemini` directories inside running WSL distros
- * (both `/root/.gemini` and `/home/<user>/.gemini`, Fixes #4032 & #4122).
- * Stops at the first reachable UNC prefix (`\\wsl.localhost\<distro>` or `\\wsl$\<distro>`).
+ * Extract the WSL distribution name from a Windows UNC path (`\\wsl.localhost\<distro>\...`
+ * or `\\wsl$\<distro>\...`, including `\\?\UNC\...` verbatim prefixes).
+ * Matches Antigravity-Manager `wsl_sync.rs::extract_wsl_distro`.
+ *
+ * @param {string | null | undefined} rawPath
+ * @returns {string | null}
+ */
+function extractWslDistro(rawPath) {
+  const normalized = String(rawPath || '').replace(/\//g, '\\');
+  const unc = normalized.startsWith('\\\\?\\UNC\\')
+    ? `\\\\${normalized.slice('\\\\?\\UNC\\'.length)}`
+    : normalized;
+  for (const host of ['\\\\wsl.localhost\\', '\\\\wsl$\\']) {
+    if (unc.toLowerCase().startsWith(host.toLowerCase())) {
+      const rest = unc.slice(host.length);
+      const distro = rest.split('\\')[0] || '';
+      if (distro) return distro;
+    }
+  }
+  return null;
+}
+
+/**
+ * Determine whether a Linux `/proc/<pid>/comm` process name is the `agy` CLI binary.
+ * Matches Antigravity-Manager v5.0.7 PR #4251 (`wsl_sync.rs::is_agy_target_process`).
+ *
+ * @param {string} processName
+ * @returns {boolean}
+ */
+function isAgyTargetProcess(processName) {
+  return processName === 'agy';
+}
+
+/**
+ * Build `wsl.exe` args to reload ONLY `agy` processes inside a WSL distro using exact `/proc/<pid>/comm`
+ * matching instead of `pkill -f` full command-line matching (v5.0.7 PR #4251, Fixes #4240).
+ *
+ * @param {string} distro
+ * @returns {string[]}
+ */
+function buildWslAgyReloadArgs(distro) {
+  const script = 'for p in /proc/[0-9]*/comm; do [ "$(cat "$p" 2>/dev/null)" = agy ] || continue; pid=${p%/comm}; kill -TERM "${pid##*/}" 2>/dev/null || true; done; true';
+  return ['-d', distro, '--', 'sh', '-c', script];
+}
+
+/**
+ * Build `wsl.exe` args to reload Antigravity language_server processes inside a WSL distro.
+ *
+ * @param {string} distro
+ * @returns {string[]}
+ */
+function buildWslLanguageServerReloadArgs(distro) {
+  return [
+    '-d',
+    distro,
+    '--',
+    'sh',
+    '-c',
+    "pkill -TERM -f '([Aa]ntigravity|\\.[a]ntigravity-server|\\.[v]scode-server.*([Aa]ntigravity|[Gg]emini)).*(language_server|[/ ]agy($|[[:space:]]))' 2>/dev/null || true"
+  ];
+}
+
+/**
+ * Aggregate per-home WSL write outcomes by distribution (case-insensitive) and return ONLY
+ * distributions where EVERY targeted home synced successfully (v5.0.7 PR #4251, Fixes #4240).
+ *
+ * @param {string[]} homes
+ * @param {boolean[]} writeResults
+ * @returns {string[]}
+ */
+function resolveWslReloadDistros(homes, writeResults) {
+  /** @type {Map<string, boolean>} */
+  const distroWritten = new Map();
+  /** @type {Array<[string, string]>} */
+  const distroDisplay = [];
+  const len = Math.min(Array.isArray(homes) ? homes.length : 0, Array.isArray(writeResults) ? writeResults.length : 0);
+  for (let i = 0; i < len; i += 1) {
+    const distro = extractWslDistro(homes[i]);
+    if (!distro) continue;
+    const key = distro.toLowerCase();
+    const prev = distroWritten.has(key) ? distroWritten.get(key) === true : true;
+    distroWritten.set(key, prev && Boolean(writeResults[i]));
+    if (!distroDisplay.some(([k]) => k === key)) {
+      distroDisplay.push([key, distro]);
+    }
+  }
+  return distroDisplay
+    .filter(([key]) => distroWritten.get(key) === true)
+    .map(([, distro]) => distro);
+}
+
+/**
+ * Discover user home directories inside currently running WSL distributions on Windows
+ * (never wakes stopped distros; bounded by 2s `wsl.exe` timeout).
  *
  * @param {{
- *   accessToken: string,
- *   refreshToken: string,
- *   expiryTimestamp: number,
- *   email?: string,
- *   idToken?: string | null
- * }} tokenData
- * @param {{
  *   platform?: NodeJS.Platform,
- *   syncAgyCli?: boolean,
- *   fileCredentials?: typeof fileCredentials,
  *   fs?: typeof fs,
  *   execWsl?: () => Promise<Buffer | string>
  * }} [deps]
+ * @returns {Promise<Array<{ distro: string, homeDir: string, geminiDir: string, hasGeminiDir: boolean }>>}
  */
-async function syncWslFileCredentialsAsync(tokenData, deps = {}) {
+async function discoverRunningWslHomesAsync(deps = {}) {
   const platform = deps.platform || process.platform;
-  if (platform !== 'win32') return 0;
+  if (platform !== 'win32') return [];
   const fsApi = deps.fs || fs;
-  const fc = deps.fileCredentials || fileCredentials;
 
   /** @type {string[]} */
   let distros;
@@ -704,20 +955,21 @@ async function syncWslFileCredentialsAsync(tokenData, deps = {}) {
         });
     distros = parseRunningWslDistros(rawOut);
   } catch (_) {
-    return 0;
+    return [];
   }
 
-  let syncedCount = 0;
+  /** @type {Array<{ distro: string, homeDir: string, geminiDir: string, hasGeminiDir: boolean }>} */
+  const discovered = [];
   for (const distro of distros) {
     const roots = [`\\\\wsl.localhost\\${distro}`, `\\\\wsl$\\${distro}`];
-    /** @type {string[]} */
-    const targetGeminiDirs = [];
     for (const root of roots) {
       let rootHit = false;
-      const rootGemini = path.win32.join(root, 'root', '.gemini');
+
+      const rootHome = path.win32.join(root, 'root');
+      const rootGemini = path.win32.join(rootHome, '.gemini');
       try {
         if (fsApi.existsSync(rootGemini) && fsApi.statSync(rootGemini).isDirectory()) {
-          targetGeminiDirs.push(rootGemini);
+          discovered.push({ distro, homeDir: rootHome, geminiDir: rootGemini, hasGeminiDir: true });
           rootHit = true;
         }
       } catch (_) {}
@@ -728,30 +980,153 @@ async function syncWslFileCredentialsAsync(tokenData, deps = {}) {
           rootHit = true;
           for (const entry of fsApi.readdirSync(homeBase, { withFileTypes: true })) {
             if (!entry?.isDirectory?.()) continue;
-            const userGemini = path.win32.join(homeBase, entry.name, '.gemini');
+            if (!entry.name || entry.name.startsWith('.') || entry.name === 'lost+found') continue;
+            const userHome = path.win32.join(homeBase, entry.name);
+            const userGemini = path.win32.join(userHome, '.gemini');
+            let hasGeminiDir = false;
             try {
-              if (fsApi.existsSync(userGemini) && fsApi.statSync(userGemini).isDirectory()) {
-                targetGeminiDirs.push(userGemini);
-              }
+              hasGeminiDir = Boolean(fsApi.existsSync(userGemini) && fsApi.statSync(userGemini).isDirectory());
             } catch (_) {}
+            discovered.push({ distro, homeDir: userHome, geminiDir: userGemini, hasGeminiDir });
           }
         }
       } catch (_) {}
 
       if (rootHit) break;
     }
+  }
+  return discovered;
+}
 
-    for (const geminiDir of targetGeminiDirs) {
-      try {
-        if (typeof fc.writeFileCredentialsAsync === 'function') {
-          await fc.writeFileCredentialsAsync(tokenData, { ...deps, geminiDir, syncAgyCli: Boolean(deps.syncAgyCli) });
+/**
+ * Sync fallback credentials to already-existing `.gemini` directories inside running WSL distros
+ * (both `/root/.gemini` and `/home/<user>/.gemini`, Fixes #4032, #4122, #4240).
+ *
+ * When `targetClient === 'agy'` (v5.0.7 PR #4251):
+ * - Writes ONLY `<wslHome>/.gemini/antigravity-cli/antigravity-oauth-token` (isolating Classic/Hub shared files);
+ * - Skips WSL `state.vscdb` injection;
+ * - Sends reload signal ONLY to `agy` processes (by `/proc/<pid>/comm`) in distros where EVERY home write succeeded.
+ *
+ * @param {{
+ *   accessToken: string,
+ *   refreshToken: string,
+ *   expiryTimestamp: number,
+ *   email?: string,
+ *   idToken?: string | null,
+ *   isGcpTos?: boolean,
+ *   projectId?: string | null,
+ *   oauthClientKey?: string | null
+ * }} tokenData
+ * @param {{
+ *   platform?: NodeJS.Platform,
+ *   targetClient?: string | null,
+ *   targetIde?: string | null,
+ *   syncAgyCli?: boolean,
+ *   skipWslDbSync?: boolean,
+ *   sqlite?: any,
+ *   createBackup?: boolean,
+ *   fileCredentials?: typeof fileCredentials,
+ *   stateDb?: typeof stateDb,
+ *   fs?: typeof fs,
+ *   execWsl?: () => Promise<Buffer | string>,
+ *   execWslReload?: (distro: string, args: string[]) => Promise<unknown> | unknown
+ * }} [deps]
+ */
+async function syncWslFileCredentialsAsync(tokenData, deps = {}) {
+  const platform = deps.platform || process.platform;
+  if (platform !== 'win32') return 0;
+  const fsApi = deps.fs || fs;
+  const fc = deps.fileCredentials || fileCredentials;
+  const agyOnly = !agySwitchSyncsSharedFile(deps.targetClient ?? deps.targetIde);
+
+  const homes = await discoverRunningWslHomesAsync(deps);
+  const targets = homes.filter((h) => h.hasGeminiDir);
+  if (targets.length === 0) return 0;
+
+  let syncedCount = 0;
+  /** @type {string[]} */
+  const attemptedHomes = [];
+  /** @type {boolean[]} */
+  const writeResults = [];
+
+  for (const target of targets) {
+    attemptedHomes.push(target.homeDir);
+    let wroteOk = false;
+    try {
+      if (agyOnly) {
+        if (typeof fc.writeAgyCliTokenToDirAsync === 'function') {
+          await fc.writeAgyCliTokenToDirAsync(target.geminiDir, tokenData);
+        } else if (typeof fc.writeAgyCliCredentialsAsync === 'function') {
+          await fc.writeAgyCliCredentialsAsync(tokenData, { ...deps, geminiDir: target.geminiDir });
+        } else if (typeof fc.writeAgyCliCredentials === 'function') {
+          fc.writeAgyCliCredentials(tokenData, { ...deps, geminiDir: target.geminiDir });
+        } else if (typeof fc.writeFileCredentialsAsync === 'function') {
+          await fc.writeFileCredentialsAsync(tokenData, { ...deps, geminiDir: target.geminiDir, syncAgyCli: true });
         } else {
-          fc.writeFileCredentials(tokenData, { ...deps, geminiDir, syncAgyCli: Boolean(deps.syncAgyCli) });
+          fc.writeFileCredentials(tokenData, { ...deps, geminiDir: target.geminiDir, syncAgyCli: true });
         }
-        syncedCount += 1;
+      } else if (typeof fc.writeFileCredentialsAsync === 'function') {
+        await fc.writeFileCredentialsAsync(tokenData, { ...deps, geminiDir: target.geminiDir, syncAgyCli: Boolean(deps.syncAgyCli) });
+      } else {
+        fc.writeFileCredentials(tokenData, { ...deps, geminiDir: target.geminiDir, syncAgyCli: Boolean(deps.syncAgyCli) });
+      }
+      wroteOk = true;
+      syncedCount += 1;
+    } catch (_) {}
+    writeResults.push(wroteOk);
+
+    // Non-agy switches also inject into existing WSL IDE state.vscdb files (skipped on agyOnly per v5.0.7 PR #4251)
+    if (!agyOnly && !deps.skipWslDbSync && (!deps.execWsl || deps.stateDb)) {
+      const sdb = deps.stateDb || stateDb;
+      const wslCandidateDbs = [
+        path.win32.join(target.homeDir, '.vscode-server', 'data', 'User', 'globalStorage', 'state.vscdb'),
+        path.win32.join(target.homeDir, '.antigravity-server', 'data', 'User', 'globalStorage', 'state.vscdb'),
+        path.win32.join(target.homeDir, '.config', 'Antigravity', 'User', 'globalStorage', 'state.vscdb'),
+        path.win32.join(target.homeDir, '.config', 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb')
+      ];
+      for (const dbPath of wslCandidateDbs) {
+        try {
+          if (!fsApi.existsSync(dbPath)) continue;
+          const payload = {
+            accessToken: tokenData.accessToken,
+            refreshToken: tokenData.refreshToken,
+            expiry: tokenData.expiryTimestamp,
+            email: tokenData.email || '',
+            isGcpTos: tokenData.isGcpTos,
+            projectId: tokenData.projectId,
+            idToken: tokenData.idToken,
+            oauthClientKey: tokenData.oauthClientKey
+          };
+          if (typeof sdb.injectTokenToDbAsync === 'function') {
+            await sdb.injectTokenToDbAsync(dbPath, payload, deps);
+          } else if (typeof sdb.injectTokenToDb === 'function') {
+            sdb.injectTokenToDb(dbPath, payload, deps);
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  // Reload ONLY distros where every targeted home synced successfully (v5.0.7 PR #4251)
+  const reloadDistros = resolveWslReloadDistros(attemptedHomes, writeResults);
+  const canRunRealReload = typeof deps.execWslReload !== 'function' && typeof deps.execWsl !== 'function';
+  if (reloadDistros.length > 0 && (typeof deps.execWslReload === 'function' || canRunRealReload)) {
+    for (const distro of reloadDistros) {
+      const args = agyOnly
+        ? buildWslAgyReloadArgs(distro)
+        : buildWslLanguageServerReloadArgs(distro);
+      try {
+        if (typeof deps.execWslReload === 'function') {
+          await deps.execWslReload(distro, args);
+        } else {
+          await new Promise((resolve) => {
+            execFile('wsl.exe', args, { timeout: 3000, windowsHide: true }, () => resolve(undefined));
+          });
+        }
       } catch (_) {}
     }
   }
+
   return syncedCount;
 }
 
@@ -768,11 +1143,20 @@ function pickBestAccount(accounts, options) {
 }
 
 module.exports = {
+  agySwitchSyncsSharedFile,
   applyAccountCredentials,
   applyAccountCredentialsAsync,
+  buildWslAgyReloadArgs,
+  buildWslLanguageServerReloadArgs,
+  detectUnifiedClassicSessionMarkersAsync,
+  discoverRunningWslHomesAsync,
+  extractWslDistro,
+  isAgyTargetProcess,
   parseRunningWslDistros,
   pickBestAccount,
+  requiresUnifiedClassicFullRestart,
   resolveEffectiveTarget,
+  resolveWslReloadDistros,
   switchAccount,
   syncWslFileCredentialsAsync
 };

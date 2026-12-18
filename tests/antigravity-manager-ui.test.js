@@ -1028,11 +1028,14 @@ test('antigravityManager v5.0.6 UI exposes ban-probe controls, manual OAuth subm
     'agManager.oauthManualCodePlaceholder',
     'agManager.oauthSubmitCode',
     'agManager.oauthEmptyCode',
-    'agManager.toast.oauthUrlCopied'
+    'agManager.toast.oauthUrlCopied',
+    'agManager.toast.scanLocalEmpty'
   ];
   for (const locale of Object.keys(MESSAGES)) {
     for (const key of requiredKeys) {
       assert.ok(String(MESSAGES[locale][key] || '').trim().length > 0, `Missing ${locale}.${key}`);
     }
   }
+  assert.match(js, /res\?\.noAccountsFound/);
+  assert.match(js, /agManager\.toast\.scanLocalEmpty/);
 });

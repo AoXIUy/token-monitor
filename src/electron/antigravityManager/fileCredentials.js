@@ -17,14 +17,123 @@ const DEFAULT_SCOPES = Object.freeze([
   AICODE_SCOPE
 ]);
 
+const KEYRING_B64_PREFIX = 'go-keyring-base64:';
+
+/**
+ * Expand a leading `~` segment against `home`.
+ * @param {string} rawPath
+ * @param {string} home
+ * @param {typeof path.posix | typeof path.win32} pathApi
+ * @returns {string}
+ */
+function expandLeadingTilde(rawPath, home, pathApi) {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed || !home) return trimmed;
+  if (trimmed === '~') return home;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return pathApi.join(home, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 /**
  * @param {NodeJS.ProcessEnv} [env]
  * @param {string} [home]
+ * @param {NodeJS.Platform} [platform]
  */
-function resolveGeminiDir(env = process.env, home = os.homedir()) {
+function resolveHomeForPlatform(env = process.env, home = '', platform = process.platform) {
+  const explicit = String(home || '').trim();
+  if (explicit) return explicit;
+  if (platform === 'win32') {
+    const winEnvHome = String(env?.USERPROFILE || env?.UserProfile || env?.HOME || '').trim();
+    if (winEnvHome) return winEnvHome;
+  } else {
+    const posixHome = String(env?.HOME || '').trim();
+    if (posixHome) return posixHome;
+  }
+  return os.homedir();
+}
+
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [home]
+ * @param {NodeJS.Platform} [platform]
+ */
+function resolveGeminiDir(env = process.env, home = '', platform = process.platform) {
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const effectiveHome = resolveHomeForPlatform(env, home, platform);
   const override = String(env?.GEMINI_HOME || '').trim();
-  if (override) return path.resolve(override);
-  return path.join(home, '.gemini');
+  if (override) {
+    const expanded = expandLeadingTilde(override, effectiveHome, pathApi);
+    return pathApi.isAbsolute(expanded) ? pathApi.normalize(expanded) : pathApi.resolve(expanded);
+  }
+  return pathApi.join(effectiveHome, '.gemini');
+}
+
+/**
+ * Resolve all candidate `.gemini` directories for local scanning (`GEMINI_HOME` + default `~/.gemini`).
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
+ * @returns {string[]}
+ */
+function resolveCandidateGeminiDirs(options = {}) {
+  const platform = options.platform || process.platform;
+  if (options.geminiDir) return [options.geminiDir];
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const env = options.env || process.env;
+  const effectiveHome = resolveHomeForPlatform(env, options.home || '', platform);
+  const primary = resolveGeminiDir(env, effectiveHome, platform);
+  const defaultDir = effectiveHome ? pathApi.join(effectiveHome, '.gemini') : '';
+  const raw = [primary, defaultDir].filter(Boolean);
+  if (platform !== 'win32') return [...new Set(raw)];
+  /** @type {string[]} */
+  const deduped = [];
+  const seen = new Set();
+  for (const dir of raw) {
+    const key = dir.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      deduped.push(dir);
+    }
+  }
+  return deduped;
+}
+
+/**
+ * Check whether Antigravity 2.40+ unified-session marker `~/.gemini/antigravity-unified-session` exists.
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform, fs?: Pick<typeof fs, 'existsSync'> }} [options]
+ * @returns {boolean}
+ */
+function hasUnifiedSessionMarker(options = {}) {
+  const platform = options.platform || process.platform;
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const existsSync = options.fs?.existsSync || fs.existsSync;
+  for (const dir of resolveCandidateGeminiDirs(options)) {
+    try {
+      if (existsSync(pathApi.join(dir, 'antigravity-unified-session'))) return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
+/**
+ * Async variant of `hasUnifiedSessionMarker`.
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform, fs?: any }} [options]
+ * @returns {Promise<boolean>}
+ */
+async function hasUnifiedSessionMarkerAsync(options = {}) {
+  if (options.fs?.existsSync && !options.fs?.promises?.access) {
+    return hasUnifiedSessionMarker(options);
+  }
+  const platform = options.platform || process.platform;
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const accessFn = options.fs?.promises?.access || fs.promises.access;
+  for (const dir of resolveCandidateGeminiDirs(options)) {
+    try {
+      await accessFn(pathApi.join(dir, 'antigravity-unified-session'));
+      return true;
+    } catch (_) {}
+  }
+  return false;
 }
 
 /**
@@ -94,6 +203,47 @@ function buildAgyTokenObject(tokenData) {
 }
 
 /**
+ * Write ONLY the Antigravity CLI (agy) isolated credential file (`<geminiDir>/antigravity-cli/antigravity-oauth-token`).
+ * Matches Antigravity-Manager v5.0.7 PR #4251 (Fixes #4240): switching agy CLI must never overwrite
+ * Classic/Hub shared credential files (`jetski-standalone-oauth-token`, `antigravity/antigravity-oauth-token`,
+ * `oauth_creds.json`, `google_accounts.json`).
+ *
+ * @param {string} geminiDir
+ * @param {{
+ *   accessToken: string,
+ *   refreshToken: string,
+ *   expiryTimestamp: number,
+ *   email?: string,
+ *   idToken?: string | null
+ * }} tokenData
+ * @returns {string}
+ */
+function writeAgyCliTokenToDir(geminiDir, tokenData) {
+  const agyToken = buildAgyTokenObject(tokenData);
+  const agyTokenPath = path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+  writePrivateJsonFile(agyTokenPath, agyToken);
+  return agyTokenPath;
+}
+
+/**
+ * Host convenience wrapper for `writeAgyCliTokenToDir`.
+ *
+ * @param {{
+ *   accessToken: string,
+ *   refreshToken: string,
+ *   expiryTimestamp: number,
+ *   email?: string,
+ *   idToken?: string | null
+ * }} tokenData
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
+ * @returns {string}
+ */
+function writeAgyCliCredentials(tokenData, options = {}) {
+  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home, options.platform);
+  return writeAgyCliTokenToDir(geminiDir, tokenData);
+}
+
+/**
  * Write fallback file credentials matching integration.rs `write_to_file_credentials_to_dir`.
  * Only writes ~/.gemini/antigravity-cli/antigravity-oauth-token when `syncAgyCli` is true.
  *
@@ -104,10 +254,10 @@ function buildAgyTokenObject(tokenData) {
  *   email?: string,
  *   idToken?: string | null
  * }} tokenData
- * @param {{ syncAgyCli?: boolean, geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @param {{ syncAgyCli?: boolean, geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
  */
 function writeFileCredentials(tokenData, options = {}) {
-  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home);
+  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home, options.platform);
   const agyToken = buildAgyTokenObject(tokenData);
 
   // 1. Standalone / IDE fallback
@@ -124,7 +274,7 @@ function writeFileCredentials(tokenData, options = {}) {
 
   // 2. CLI-specific file (only when switching AGY CLI)
   if (options.syncAgyCli) {
-    writePrivateJsonFile(path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token'), agyToken);
+    writeAgyCliTokenToDir(geminiDir, tokenData);
   }
 
   // 3. Gemini CLI compatible files
@@ -176,10 +326,10 @@ function writeFileCredentials(tokenData, options = {}) {
  *   projectId?: string | null,
  *   idToken?: string | null
  * }} tokenData
- * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
  */
 function writeAcpCredentials(tokenData, options = {}) {
-  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home);
+  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home, options.platform);
   const acpDir = path.join(geminiDir, 'antigravity-acp');
   const acpFile = path.join(acpDir, 'acp_token.json');
 
@@ -208,67 +358,133 @@ function writeAcpCredentials(tokenData, options = {}) {
 }
 
 /**
+ * Return false only when an `oauth_creds.json` file explicitly declares non-empty OAuth scopes
+ * that exclude Antigravity's `aicode` scope (e.g. Gemini CLI's own OAuth client token, which
+ * would fail refresh under Antigravity's OAuth client with `unauthorized_client`).
+ *
+ * @param {any} parsed
+ * @returns {boolean}
+ */
+function isCompatibleOAuthCredsFile(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  if (parsed.auth_method === 'consumer' || parsed.token?.refresh_token) return true;
+  if (typeof parsed.scope === 'string' && parsed.scope.trim()) {
+    return /aicode/i.test(parsed.scope);
+  }
+  if (Array.isArray(parsed.scopes) && parsed.scopes.length > 0) {
+    return parsed.scopes.some((/** @type {unknown} */ s) => /aicode/i.test(String(s || '')));
+  }
+  return true;
+}
+
+/**
+ * Parse a local credential file (plain JSON, UTF-8 BOM, or `go-keyring-base64:...`).
+ * @param {string} raw
+ * @returns {{ parsed: any, refreshToken: string, email: string, projectId: string } | null}
+ */
+function parseCredentialFileContent(raw) {
+  let text = String(raw || '').replace(/^\uFEFF/, '').trim();
+  if (!text) return null;
+  if (text.startsWith(KEYRING_B64_PREFIX)) {
+    text = Buffer.from(text.slice(KEYRING_B64_PREFIX.length).trim(), 'base64').toString('utf8').replace(/^\uFEFF/, '').trim();
+  }
+  if (!text) return null;
+  const parsed = parseJsonWithBom(text);
+  const rt = String(
+    parsed?.token?.refresh_token
+    || parsed?.token?.refreshToken
+    || parsed?.refresh_token
+    || parsed?.refreshToken
+    || ''
+  ).trim();
+  if (!rt) return null;
+  return {
+    parsed,
+    refreshToken: rt,
+    email: String(parsed?.id_token_email || parsed?.email || '').trim().toLowerCase(),
+    projectId: String(parsed?.project_id || parsed?.projectId || '').trim()
+  };
+}
+
+/**
+ * Build candidate local credential files for one `.gemini` directory in priority order
+ * (live files first, backup files last).
+ *
+ * @param {string} geminiDir
+ * @param {NodeJS.Platform} [platform]
+ * @returns {Array<{ source: string, file: string, requireAicodeScope?: boolean }>}
+ */
+function buildLocalCredentialFileCandidates(geminiDir, platform = process.platform) {
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  return [
+    { source: 'cli-file', file: pathApi.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token') },
+    { source: 'hub-app-file', file: pathApi.join(geminiDir, 'antigravity', 'antigravity-oauth-token') },
+    { source: 'ide-app-file', file: pathApi.join(geminiDir, 'antigravity-ide', 'antigravity-oauth-token') },
+    { source: 'standalone-file', file: pathApi.join(geminiDir, 'jetski-standalone-oauth-token') },
+    { source: 'acp-file', file: pathApi.join(geminiDir, 'antigravity-acp', 'acp_token.json') },
+    { source: 'oauth-creds', file: pathApi.join(geminiDir, 'oauth_creds.json'), requireAicodeScope: true },
+    { source: 'cli-backup-antigravity', file: pathApi.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token.antigravity.bak') },
+    { source: 'cli-backup', file: pathApi.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token.bak') },
+    { source: 'acp-backup', file: pathApi.join(geminiDir, 'antigravity-acp', 'acp_token.json.bak') }
+  ];
+}
+
+/**
  * Read local credential files (for scanning local logged-in accounts).
- * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
  * @returns {Array<{ source: string, refreshToken: string, email: string, projectId: string }>}
  */
 function readLocalCredentialFiles(options = {}) {
-  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home);
-  const candidates = [
-    { source: 'standalone-file', file: path.join(geminiDir, 'jetski-standalone-oauth-token') },
-    { source: 'hub-app-file', file: path.join(geminiDir, 'antigravity', 'antigravity-oauth-token') },
-    { source: 'cli-file', file: path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token') },
-    { source: 'acp-file', file: path.join(geminiDir, 'antigravity-acp', 'acp_token.json') },
-    { source: 'oauth-creds', file: path.join(geminiDir, 'oauth_creds.json') }
-  ];
+  const platform = options.platform || process.platform;
+  const geminiDirs = resolveCandidateGeminiDirs(options);
   /** @type {Array<{ source: string, refreshToken: string, email: string, projectId: string }>} */
   const found = [];
-  for (const item of candidates) {
-    try {
-      if (!fs.existsSync(item.file)) continue;
-      const parsed = parseJsonWithBom(fs.readFileSync(item.file, 'utf8'));
-      const rt = String(parsed?.token?.refresh_token || parsed?.refresh_token || '').trim();
-      if (!rt) continue;
-      found.push({
-        source: item.source,
-        refreshToken: rt,
-        email: String(parsed?.id_token_email || parsed?.email || '').trim().toLowerCase(),
-        projectId: String(parsed?.project_id || '').trim()
-      });
-    } catch (_) {}
+  for (const geminiDir of geminiDirs) {
+    const candidates = buildLocalCredentialFileCandidates(geminiDir, platform);
+    for (const item of candidates) {
+      try {
+        if (!fs.existsSync(item.file)) continue;
+        const parsedEntry = parseCredentialFileContent(fs.readFileSync(item.file, 'utf8'));
+        if (!parsedEntry) continue;
+        if (item.requireAicodeScope && !isCompatibleOAuthCredsFile(parsedEntry.parsed)) continue;
+        found.push({
+          source: item.source,
+          refreshToken: parsedEntry.refreshToken,
+          email: parsedEntry.email,
+          projectId: parsedEntry.projectId
+        });
+      } catch (_) {}
+    }
   }
   return found;
 }
 
 /**
  * Non-blocking variant of `readLocalCredentialFiles` using fs.promises.
- * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
  * @returns {Promise<Array<{ source: string, refreshToken: string, email: string, projectId: string }>>}
  */
 async function readLocalCredentialFilesAsync(options = {}) {
-  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home);
-  const candidates = [
-    { source: 'standalone-file', file: path.join(geminiDir, 'jetski-standalone-oauth-token') },
-    { source: 'hub-app-file', file: path.join(geminiDir, 'antigravity', 'antigravity-oauth-token') },
-    { source: 'cli-file', file: path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token') },
-    { source: 'acp-file', file: path.join(geminiDir, 'antigravity-acp', 'acp_token.json') },
-    { source: 'oauth-creds', file: path.join(geminiDir, 'oauth_creds.json') }
-  ];
+  const platform = options.platform || process.platform;
+  const geminiDirs = resolveCandidateGeminiDirs(options);
   /** @type {Array<{ source: string, refreshToken: string, email: string, projectId: string }>} */
   const found = [];
-  for (const item of candidates) {
-    try {
-      const raw = await fs.promises.readFile(item.file, 'utf8');
-      const parsed = parseJsonWithBom(raw);
-      const rt = String(parsed?.token?.refresh_token || parsed?.refresh_token || '').trim();
-      if (!rt) continue;
-      found.push({
-        source: item.source,
-        refreshToken: rt,
-        email: String(parsed?.id_token_email || parsed?.email || '').trim().toLowerCase(),
-        projectId: String(parsed?.project_id || '').trim()
-      });
-    } catch (_) {}
+  for (const geminiDir of geminiDirs) {
+    const candidates = buildLocalCredentialFileCandidates(geminiDir, platform);
+    for (const item of candidates) {
+      try {
+        const raw = await fs.promises.readFile(item.file, 'utf8');
+        const parsedEntry = parseCredentialFileContent(raw);
+        if (!parsedEntry) continue;
+        if (item.requireAicodeScope && !isCompatibleOAuthCredsFile(parsedEntry.parsed)) continue;
+        found.push({
+          source: item.source,
+          refreshToken: parsedEntry.refreshToken,
+          email: parsedEntry.email,
+          projectId: parsedEntry.projectId
+        });
+      } catch (_) {}
+    }
   }
   return found;
 }
@@ -297,6 +513,44 @@ async function writePrivateJsonFileAsync(filePath, value) {
 }
 
 /**
+ * Async variant of `writeAgyCliTokenToDir` (v5.0.7 PR #4251, Fixes #4240).
+ *
+ * @param {string} geminiDir
+ * @param {{
+ *   accessToken: string,
+ *   refreshToken: string,
+ *   expiryTimestamp: number,
+ *   email?: string,
+ *   idToken?: string | null
+ * }} tokenData
+ * @returns {Promise<string>}
+ */
+async function writeAgyCliTokenToDirAsync(geminiDir, tokenData) {
+  const agyToken = buildAgyTokenObject(tokenData);
+  const agyTokenPath = path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+  await writePrivateJsonFileAsync(agyTokenPath, agyToken);
+  return agyTokenPath;
+}
+
+/**
+ * Async host wrapper for `writeAgyCliTokenToDirAsync`.
+ *
+ * @param {{
+ *   accessToken: string,
+ *   refreshToken: string,
+ *   expiryTimestamp: number,
+ *   email?: string,
+ *   idToken?: string | null
+ * }} tokenData
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
+ * @returns {Promise<string>}
+ */
+async function writeAgyCliCredentialsAsync(tokenData, options = {}) {
+  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home, options.platform);
+  return await writeAgyCliTokenToDirAsync(geminiDir, tokenData);
+}
+
+/**
  * Async variant of `writeFileCredentials` using non-blocking fs.promises.
  *
  * @param {{
@@ -306,10 +560,10 @@ async function writePrivateJsonFileAsync(filePath, value) {
  *   email?: string,
  *   idToken?: string | null
  * }} tokenData
- * @param {{ syncAgyCli?: boolean, geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @param {{ syncAgyCli?: boolean, geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
  */
 async function writeFileCredentialsAsync(tokenData, options = {}) {
-  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home);
+  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home, options.platform);
   const agyToken = buildAgyTokenObject(tokenData);
   const expiryMs = safeExpiryMs(tokenData.expiryTimestamp);
 
@@ -325,7 +579,7 @@ async function writeFileCredentialsAsync(tokenData, options = {}) {
     })
   ];
   if (options.syncAgyCli) {
-    writes.push(writePrivateJsonFileAsync(path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token'), agyToken));
+    writes.push(writeAgyCliTokenToDirAsync(geminiDir, tokenData).then(() => {}));
   }
   const hubAppDir = path.join(geminiDir, 'antigravity');
   writes.push((async () => {
@@ -375,10 +629,10 @@ async function writeFileCredentialsAsync(tokenData, options = {}) {
  *   projectId?: string | null,
  *   idToken?: string | null
  * }} tokenData
- * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
  */
 async function writeAcpCredentialsAsync(tokenData, options = {}) {
-  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home);
+  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home, options.platform);
   const acpDir = path.join(geminiDir, 'antigravity-acp');
   const acpFile = path.join(acpDir, 'acp_token.json');
 
@@ -410,11 +664,21 @@ module.exports = {
   AICODE_SCOPE,
   DEFAULT_SCOPES,
   buildAgyTokenObject,
+  buildLocalCredentialFileCandidates,
+  hasUnifiedSessionMarker,
+  hasUnifiedSessionMarkerAsync,
+  isCompatibleOAuthCredsFile,
+  parseCredentialFileContent,
   readLocalCredentialFiles,
   readLocalCredentialFilesAsync,
+  resolveCandidateGeminiDirs,
   resolveGeminiDir,
   writeAcpCredentials,
   writeAcpCredentialsAsync,
+  writeAgyCliCredentials,
+  writeAgyCliCredentialsAsync,
+  writeAgyCliTokenToDir,
+  writeAgyCliTokenToDirAsync,
   writeFileCredentials,
   writeFileCredentialsAsync
 };
