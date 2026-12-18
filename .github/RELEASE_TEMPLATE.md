@@ -5,15 +5,15 @@
 <!-- app-update-notes:en:start -->
 ### Fixed
 
-- **Unified keyring OAuth fallback:** Registers Antigravity's second official Google desktop OAuth client (`antigravity_gcp`) as a built-in fallback while keeping environment overrides higher priority, fixing `401 Unauthorized` refresh failures when scanning or importing Antigravity 2.40+ `antigravity-unified` keyring accounts.
-- **Import failure diagnostics:** Preserves OAuth error codes such as `unauthorized_client` in token refresh failure messages and displays the first failure reason directly in partial-failure import toasts.
+- **Unified consumer account tier & daily quota:** Sends `X-Aicode-Account-Track: consumer` when retrying Daily Cloud Code endpoints (`loadCodeAssist`, `fetchAvailableModels`, `retrieveUserQuotaSummary`, and ban probes) for Antigravity 2.40+ unified/GCP accounts (`aicode-consumers`), fixing misreported `FREE` tiers and inaccurate `100%` prod Gemini quotas while returning accurate consumer models and live Daily pool usage.
+- **AICode license & quota fallback:** Falls back to `aicode.googleapis.com` (`fetchLicenses` / `fetchQuotaStatus`) only when Daily Cloud Code cannot supply an authoritative subscription tier or windowed quota groups, while keeping standard `antigravity_enterprise` accounts unaffected and avoiding extra calls on `401 Unauthorized`.
 <!-- app-update-notes:en:end -->
 ## Download
 
-- **Windows Installer** — [Token-Monitor-Setup-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-Setup-0.119.2.exe) (recommended)
-- **Windows Portable** — [Token-Monitor-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2.exe) (no install required)
-- **Linux amd64** — [Token-Monitor-0.119.2-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.2-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-x86_64.AppImage)
+- **Windows Installer** — [Token-Monitor-Setup-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-Setup-0.119.3.exe) (recommended)
+- **Windows Portable** — [Token-Monitor-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3.exe) (no install required)
+- **Linux amd64** — [Token-Monitor-0.119.3-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.3-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-x86_64.AppImage)
 
 <details>
 <summary><strong>First launch and other notes</strong></summary>
@@ -22,7 +22,7 @@
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.119.2-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.119.2-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.119.3-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.119.3-x86_64.AppImage` then run it.
 
 ### Other notes
 
@@ -43,16 +43,16 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 <!-- app-update-notes:zh:start -->
 ### 修复
 
-- **统一密钥环 OAuth 客户端回退：** 内置注册 Antigravity 的第二套官方 Google 桌面端 OAuth 客户端（`antigravity_gcp`）作为默认回退（显式环境变量仍优先覆盖），修复扫描与导入 Antigravity 2.40+ `antigravity-unified` 系统密钥环账号时因客户端不匹配导致 `401 Unauthorized` 失败的问题。
-- **导入失败诊断提示：** 在 OAuth 刷新失败消息中保留具体错误码（如 `unauthorized_client`），并在部分导入失败的弹窗提示中直接附带第一条失败原因。
+- **统一登录账号订阅等级与 Daily 实时额度：** 针对 Antigravity 2.40+ 统一/GCP 登录账号（`aicode-consumers`），在 Daily Cloud Code 接口（`loadCodeAssist`、`fetchAvailableModels`、`retrieveUserQuotaSummary` 及封禁探测）中携带 `X-Aicode-Account-Track: consumer` 请求头重试，修复 Ultra 等付费账号误显示为 `FREE` 以及 Gemini 额度误读 Prod 池恒为 `100%` 的问题，并准确返回实际可用的消费端模型列表与实时额度池。
+- **AICode 许可与配额兜底策略：** 仅在 Daily Cloud Code 无法返回权威订阅等级或含时间窗口的配额分组时回退调用 `aicode.googleapis.com`（`fetchLicenses` / `fetchQuotaStatus`），保持标准 `antigravity_enterprise` 账号行为不变，并在 `401 Unauthorized` 时直接返回不触发多余请求。
 <!-- app-update-notes:zh:end -->
 
 ## 下载
 
-- **Windows 安装版** — [Token-Monitor-Setup-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-Setup-0.119.2.exe)（推荐）
-- **Windows 便携版** — [Token-Monitor-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2.exe)（免安装）
-- **Linux amd64** — [Token-Monitor-0.119.2-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.2-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-x86_64.AppImage)
+- **Windows 安装版** — [Token-Monitor-Setup-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-Setup-0.119.3.exe)（推荐）
+- **Windows 便携版** — [Token-Monitor-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3.exe)（免安装）
+- **Linux amd64** — [Token-Monitor-0.119.3-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.3-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-x86_64.AppImage)
 
 <details>
 <summary><strong>首次启动与其他说明</strong></summary>
@@ -61,7 +61,7 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.119.2-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.119.2-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.119.3-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.119.3-x86_64.AppImage` then run it.
 
 ### 其他说明
 
@@ -76,7 +76,7 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ---
 
 <details>
-<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.119.1...v0.119.2">v0.119.1...v0.119.2</a></summary>
+<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.119.2...v0.119.3">v0.119.2...v0.119.3</a></summary>
 
 <!-- github-generated-release-notes -->
 
@@ -95,16 +95,16 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 <!-- app-update-notes:zh-TW:start -->
 ### 修復
 
-- **統一金鑰圈 OAuth 用戶端回退：** 內建註冊 Antigravity 的第二套官方 Google 桌面端 OAuth 用戶端（`antigravity_gcp`）作為預設回退（明確的環境變數仍優先覆蓋），修復掃描與匯入 Antigravity 2.40+ `antigravity-unified` 系統金鑰圈帳號時因用戶端不符導致 `401 Unauthorized` 失敗的問題。
-- **匯入失敗診斷提示：** 在 OAuth 重新整理失敗訊息中保留具體錯誤碼（例如 `unauthorized_client`），並在部分匯入失敗的提示訊息中直接附帶第一筆失敗原因。
+- **統一登入帳號訂閱等級與 Daily 即時額度：** 針對 Antigravity 2.40+ 統一/GCP 登入帳號（`aicode-consumers`），在 Daily Cloud Code 介面（`loadCodeAssist`、`fetchAvailableModels`、`retrieveUserQuotaSummary` 與封鎖探測）中攜帶 `X-Aicode-Account-Track: consumer` 標頭重試，修復 Ultra 等付費帳號誤顯示為 `FREE` 以及 Gemini 額度誤讀 Prod 池恆為 `100%` 的問題，並準確回傳實際可用的消費端模型清單與即時額度池。
+- **AICode 授權與配額備援策略：** 僅在 Daily Cloud Code 無法回傳權威訂閱等級或含時間視窗的配額分組時回退呼叫 `aicode.googleapis.com`（`fetchLicenses` / `fetchQuotaStatus`），維持標準 `antigravity_enterprise` 帳號行為不變，並在 `401 Unauthorized` 時直接返回而不觸發多餘請求。
 <!-- app-update-notes:zh-TW:end -->
 
 ## 下載
 
-- **Windows 安裝版** — [Token-Monitor-Setup-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-Setup-0.119.2.exe)（推薦）
-- **Windows 便攜版** — [Token-Monitor-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2.exe)（免安裝）
-- **Linux amd64** — [Token-Monitor-0.119.2-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.2-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-x86_64.AppImage)
+- **Windows 安裝版** — [Token-Monitor-Setup-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-Setup-0.119.3.exe)（推薦）
+- **Windows 便攜版** — [Token-Monitor-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3.exe)（免安裝）
+- **Linux amd64** — [Token-Monitor-0.119.3-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.3-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-x86_64.AppImage)
 
 </details>
 
@@ -118,16 +118,16 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 <!-- app-update-notes:ko:start -->
 ### 수정
 
-- **통합 키링 OAuth 클라이언트 폴백:** Antigravity의 두 번째 공식 Google 데스크톱 OAuth 클라이언트(`antigravity_gcp`)를 내장 기본 폴백으로 등록하면서 환경 변수 재정의 우선순위를 유지해, Antigravity 2.40+ `antigravity-unified` 시스템 키링 계정을 스캔하거나 가져올 때 발생하던 `401 Unauthorized` 갱신 실패를 수정했습니다.
-- **가져오기 실패 진단 안내:** 토큰 갱신 실패 메시지에 `unauthorized_client` 같은 OAuth 오류 코드를 유지하고, 일부 가져오기 실패 토스트에 첫 번째 실패 사유를 함께 표시합니다.
+- **통합 소비자 계정 등급 및 Daily 실시간 할당량:** Antigravity 2.40+ 통합/GCP 계정(`aicode-consumers`)에 대해 Daily Cloud Code 엔드포인트(`loadCodeAssist`, `fetchAvailableModels`, `retrieveUserQuotaSummary`, 차단 프로브)를 재시도할 때 `X-Aicode-Account-Track: consumer` 헤더를 전달해, 유료 Ultra 계정이 `FREE`로 잘못 표시되거나 Gemini 할당량이 Prod 풀의 `100%`로 잘못 표시되던 문제를 수정하고 정확한 소비자 모델 목록과 실시간 Daily 풀 사용량을 반환합니다.
+- **AICode 라이선스 및 할당량 폴백:** Daily Cloud Code가 신뢰할 수 있는 구독 등급이나 시간 창 기반 할당량 그룹을 제공하지 못할 때만 `aicode.googleapis.com`(`fetchLicenses` / `fetchQuotaStatus`)으로 폴백하며, 일반 `antigravity_enterprise` 계정 동작은 유지하고 `401 Unauthorized` 응답 시 불필요한 추가 요청을 방지합니다.
 <!-- app-update-notes:ko:end -->
 
 ## 다운로드
 
-- **Windows 설치 버전** — [Token-Monitor-Setup-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-Setup-0.119.2.exe) (권장)
-- **Windows 포터블 버전** — [Token-Monitor-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2.exe) (설치 필요 없음)
-- **Linux amd64** — [Token-Monitor-0.119.2-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.2-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-x86_64.AppImage)
+- **Windows 설치 버전** — [Token-Monitor-Setup-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-Setup-0.119.3.exe) (권장)
+- **Windows 포터블 버전** — [Token-Monitor-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3.exe) (설치 필요 없음)
+- **Linux amd64** — [Token-Monitor-0.119.3-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.3-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-x86_64.AppImage)
 
 </details>
 
@@ -141,16 +141,16 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 <!-- app-update-notes:ja:start -->
 ### 修正
 
-- **統合キーリングの OAuth クライアントフォールバック:** Antigravity の 2 つ目の公式 Google デスクトップ OAuth クライアント（`antigravity_gcp`）を環境変数による上書き優先を保ったまま組み込みフォールバックとして登録し、Antigravity 2.40+ の `antigravity-unified` キーリングアカウントをスキャン・インポートする際に発生していた `401 Unauthorized` 更新エラーを修正しました。
-- **インポート失敗時の診断表示:** トークン更新の失敗メッセージに `unauthorized_client` などの OAuth エラーコードを保持し、一部失敗時のトースト通知に最初の失敗理由を併記するようにしました。
+- **統合コンシューマーアカウントのプラン判定と Daily クォータ:** Antigravity 2.40+ の統合/GCP アカウント（`aicode-consumers`）向けに Daily Cloud Code エンドポイント（`loadCodeAssist`、`fetchAvailableModels`、`retrieveUserQuotaSummary`、BAN プローブ）を再試行する際 `X-Aicode-Account-Track: consumer` ヘッダーを送信するようにし、Ultra プランが `FREE` と誤判定されたり Gemini クォータが Prod プールの `100%` と誤表示されたりする問題を修正し、正確なコンシューマー向けモデル一覧とリアルタイム Daily プール残量を返すようにしました。
+- **AICode ライセンス・クォータのフォールバック:** Daily Cloud Code から正規のサブスクリプションプランや時間枠付きクォータグループを取得できない場合のみ `aicode.googleapis.com`（`fetchLicenses` / `fetchQuotaStatus`）へフォールバックし、標準の `antigravity_enterprise` アカウントへの影響や `401 Unauthorized` 時の不要な追加リクエストを防ぎます。
 <!-- app-update-notes:ja:end -->
 
 ## ダウンロード
 
-- **Windows インストーラー** — [Token-Monitor-Setup-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-Setup-0.119.2.exe)（推奨）
-- **Windows ポータブル版** — [Token-Monitor-0.119.2.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2.exe)（インストール不要）
-- **Linux amd64** — [Token-Monitor-0.119.2-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.2-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.2/Token-Monitor-0.119.2-x86_64.AppImage)
+- **Windows インストーラー** — [Token-Monitor-Setup-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-Setup-0.119.3.exe)（推奨）
+- **Windows ポータブル版** — [Token-Monitor-0.119.3.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3.exe)（インストール不要）
+- **Linux amd64** — [Token-Monitor-0.119.3-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.3-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.3/Token-Monitor-0.119.3-x86_64.AppImage)
 
 </details>
 
