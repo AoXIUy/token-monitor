@@ -26,6 +26,11 @@ const QUOTA_SUMMARY_ENDPOINTS = Object.freeze([
   'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary'
 ]);
 
+const AICODE_FETCH_LICENSES_URL = 'https://aicode.googleapis.com/v1alpha:fetchLicenses';
+const AICODE_FETCH_QUOTA_STATUS_URL = 'https://aicode.googleapis.com/v1alpha:fetchQuotaStatus';
+const AICODE_ACCOUNT_TRACK_HEADER = 'X-Aicode-Account-Track';
+const AICODE_CONSUMER_TRACK = 'consumer';
+
 const BAN_PROBE_ENDPOINTS = Object.freeze([
   'https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent',
   'https://cloudcode-pa.googleapis.com/v1internal:generateContent'
@@ -987,6 +992,7 @@ function buildBanProbeEnvelope({ modelName, projectId = '', sessionId }) {
  *   accessToken: string,
  *   projectId?: string | null,
  *   accountId?: string | null,
+ *   accountTrack?: string | null,
  *   modelName?: string | null,
  *   catalog?: BackgroundModelCatalog | { resolveBackgroundModel?: () => string | null } | null,
  *   fetch?: typeof fetch,
@@ -999,9 +1005,12 @@ async function probeAccountBan(params) {
   const fetchFn = params.fetch || fetch;
   const ua = params.userAgent || defaultEgressUserAgent();
   const probeModel = String(params.modelName || '').trim() || resolveBanProbeModel(params.catalog || null);
+  const cleanProject = String(params.projectId || '').trim();
+  const accountTrack = String(params.accountTrack || '').trim()
+    || (cleanProject === 'aicode-consumers' ? AICODE_CONSUMER_TRACK : '');
   const payload = buildBanProbeEnvelope({
     modelName: probeModel,
-    projectId: params.projectId || ''
+    projectId: cleanProject
   });
 
   for (const url of BAN_PROBE_ENDPOINTS) {
@@ -1012,7 +1021,8 @@ async function probeAccountBan(params) {
           authorization: `Bearer ${String(params.accessToken || '').trim()}`,
           'content-type': 'application/json',
           'user-agent': ua,
-          connection: 'close'
+          connection: 'close',
+          ...(accountTrack ? { [AICODE_ACCOUNT_TRACK_HEADER]: accountTrack } : {})
         },
         body: JSON.stringify(payload),
         signal: params.signal
@@ -1129,13 +1139,213 @@ function isAbortError(error, signal) {
 }
 
 /**
+ * @param {string} tier
+ * @returns {number}
+ */
+function subscriptionTierRank(tier) {
+  switch (String(tier || '').toUpperCase()) {
+    case 'ULTRA': return 5;
+    case 'PRO': return 4;
+    case 'ENTERPRISE': return 3;
+    case 'PLUS': return 2;
+    case 'FREE': return 1;
+    default: return 0;
+  }
+}
+
+/**
+ * Query Antigravity 2.40+ `aicode.googleapis.com/v1alpha:fetchLicenses` to recover
+ * individual Google AI subscription tier (`g1-ultra-lite-tier`, `g1-ultra-tier`,
+ * `g1-pro-tier`, `g1-plus-tier`) when Cloud Code `loadCodeAssist` rejects Google TOS
+ * for the unified/GCP OAuth client (`GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`) or omits `paidTier`.
+ *
  * @param {string} accessToken
- * @param {{ fetch?: typeof fetch, healthTracker?: EndpointHealthTracker, signal?: AbortSignal, userAgent?: string }} deps
+ * @param {{ fetch?: typeof fetch, signal?: AbortSignal, userAgent?: string }} deps
+ * @returns {Promise<{ rawTier: string, subscriptionTier: 'FREE' | 'PLUS' | 'PRO' | 'ULTRA' | 'ENTERPRISE' | 'UNKNOWN' } | null>}
+ */
+async function fetchAICodeLicenseTier(accessToken, deps = {}) {
+  const fetchFn = deps.fetch || fetch;
+  const ua = deps.userAgent || defaultEgressUserAgent();
+  try {
+    const response = await fetchFn(AICODE_FETCH_LICENSES_URL, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'user-agent': ua
+      },
+      signal: deps.signal
+    });
+    if (!response.ok) return null;
+    const data = await response.json().catch(() => null);
+    const licenses = Array.isArray(data?.licenses) ? data.licenses : [];
+    /** @type {{ rawTier: string, subscriptionTier: 'FREE' | 'PLUS' | 'PRO' | 'ULTRA' | 'ENTERPRISE' | 'UNKNOWN', rank: number } | null} */
+    let best = null;
+    for (const lic of licenses) {
+      const userTier = String(lic?.userTier || '').trim();
+      const displayName = String(lic?.tierDisplayName || '').trim();
+      const rawTier = userTier || displayName;
+      if (!rawTier) continue;
+      const tier = normalizeSubscriptionTier(userTier || displayName, displayName || userTier);
+      if (tier === 'UNKNOWN') continue;
+      const rank = subscriptionTierRank(tier);
+      if (!best || rank > best.rank) {
+        best = { rawTier, subscriptionTier: tier, rank };
+      }
+    }
+    return best ? { rawTier: best.rawTier, subscriptionTier: best.subscriptionTier } : null;
+  } catch (error) {
+    if (isAbortError(error, deps.signal)) throw error;
+    return null;
+  }
+}
+
+/**
+ * Normalize raw quota summary groups from either Cloud Code `retrieveUserQuotaSummary`
+ * or Antigravity 2.40+ `aicode.googleapis.com/v1alpha:fetchQuotaStatus`.
+ *
+ * @param {any[]} rawGroups
+ */
+function normalizeQuotaSummaryGroups(rawGroups) {
+  return rawGroups.map((/** @type {any} */ g) => ({
+    displayName: String(g?.displayName || ''),
+    description: g?.description ? String(g.description) : '',
+    buckets: (Array.isArray(g?.buckets) ? g.buckets : []).flatMap((/** @type {any} */ b) => {
+      const resetTime = String(b?.resetTime || '').trim();
+      const disabled = b?.disabled === true;
+      const windowLabel = String(b?.window || b?.refreshWindowLabel || '').trim();
+      const rawFraction = b?.remainingFraction
+        ?? b?.remaining?.remainingFraction
+        ?? (b?.remaining?.case === 'remainingFraction' ? b.remaining.value : undefined);
+      let rf = parseRemainingFraction(rawFraction);
+      if (disabled) {
+        return [{
+          bucketId: String(b?.bucketId || ''),
+          window: windowLabel,
+          remainingFraction: rf,
+          disabled: true,
+          resetTime,
+          displayName: b?.displayName ? String(b.displayName) : '',
+          description: b?.description ? String(b.description) : ''
+        }];
+      }
+      if (rf === null && (rawFraction === undefined || rawFraction === null) && resetTime) {
+        // Proto3 JSON omits 0 remainingFraction on depleted buckets when resetTime is present.
+        rf = 0;
+      }
+      if (rf === null) return [];
+      return [{
+        bucketId: String(b?.bucketId || ''),
+        window: windowLabel,
+        remainingFraction: rf,
+        disabled: false,
+        resetTime,
+        displayName: b?.displayName ? String(b.displayName) : '',
+        description: b?.description ? String(b.description) : ''
+      }];
+    })
+  }));
+}
+
+/**
+ * Detect whether normalized quota groups contain real 5h / weekly quota pool windows
+ * (as opposed to degraded placeholder `All Models` per-model rows with empty windows
+ * returned by Cloud Code for unified/GCP-client consumer tokens).
+ *
+ * @param {any[]} groups
+ * @returns {boolean}
+ */
+function hasWindowedQuotaGroups(groups) {
+  if (!Array.isArray(groups) || groups.length === 0) return false;
+  for (const g of groups) {
+    for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
+      const w = String(b?.window || '').toLowerCase();
+      const bid = String(b?.bucketId || '').toLowerCase();
+      const dname = String(b?.displayName || '').toLowerCase();
+      if (
+        w.includes('5h') || w.includes('hour') || w.includes('week') || w.includes('7d')
+        || bid.includes('5h') || bid.includes('week') || bid.includes('7d')
+        || dname.includes('five hour') || dname.includes('weekly')
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Query Antigravity 2.40+ `aicode.googleapis.com/v1alpha:fetchQuotaStatus` for live
+ * `quotaSummary.groups` (Gemini Models + Claude and GPT models, 5h & weekly pools).
+ *
+ * @param {string} accessToken
+ * @param {{ fetch?: typeof fetch, signal?: AbortSignal, userAgent?: string }} deps
+ * @returns {Promise<any[] | null>}
+ */
+async function fetchAICodeQuotaSummary(accessToken, deps = {}) {
+  const fetchFn = deps.fetch || fetch;
+  const ua = deps.userAgent || defaultEgressUserAgent();
+  try {
+    const response = await fetchFn(AICODE_FETCH_QUOTA_STATUS_URL, {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'user-agent': ua
+      },
+      signal: deps.signal
+    });
+    if (!response.ok) return null;
+    const data = await response.json().catch(() => null);
+    const summary = data?.quotaSummary || data?.response || data?.summary || data;
+    if (!Array.isArray(summary?.groups) || summary.groups.length === 0) return null;
+    return normalizeQuotaSummaryGroups(summary.groups);
+  } catch (error) {
+    if (isAbortError(error, deps.signal)) throw error;
+    return null;
+  }
+}
+
+/**
+ * Parse a Cloud Code `loadCodeAssist` JSON payload.
+ * @param {any} data
+ */
+function parseLoadCodeAssistPayload(data) {
+  const projectId = typeof data?.cloudaicompanionProject === 'string'
+    ? data.cloudaicompanionProject.trim()
+    : (typeof data?.cloudaicompanionProject?.id === 'string' ? data.cloudaicompanionProject.id.trim() : '');
+  const allowedDefault = Array.isArray(data?.allowedTiers)
+    ? data.allowedTiers.find((/** @type {any} */ t) => t?.id === 'free-tier' || t?.isDefault === true)
+    : null;
+  const hasAuthoritativeTier = Boolean(
+    data?.paidTier?.id || data?.paidTier?.name
+    || data?.currentTier?.id || data?.currentTier?.name
+  );
+  const googleTosRejectedByClient = Array.isArray(data?.ineligibleTiers) && data.ineligibleTiers.some(
+    (/** @type {any} */ t) => String(t?.reasonCode || '').toUpperCase() === 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT'
+  );
+  const rawTier = String(
+    data?.paidTier?.id || data?.paidTier?.name
+    || data?.currentTier?.id || data?.currentTier?.name
+    || allowedDefault?.id || allowedDefault?.name
+    || 'free-tier'
+  ).trim();
+  return {
+    projectId,
+    rawTier,
+    subscriptionTier: normalizeSubscriptionTier(rawTier),
+    hasAuthoritativeTier,
+    googleTosRejectedByClient
+  };
+}
+
+/**
+ * @param {string} accessToken
+ * @param {{ fetch?: typeof fetch, healthTracker?: EndpointHealthTracker, signal?: AbortSignal, userAgent?: string, accountTrack?: string }} deps
  */
 async function fetchProjectAndTier(accessToken, deps) {
   const fetchFn = deps.fetch || fetch;
   const tracker = deps.healthTracker || new EndpointHealthTracker();
   const ua = deps.userAgent || defaultEgressUserAgent();
+  const initialTrack = String(deps.accountTrack || '').trim();
   const endpoints = tracker.getOrderedEndpoints(CLOUD_CODE_LOAD_PROJECT_ENDPOINTS);
 
   for (const url of endpoints) {
@@ -1145,7 +1355,8 @@ async function fetchProjectAndTier(accessToken, deps) {
         headers: {
           authorization: `Bearer ${accessToken}`,
           'content-type': 'application/json',
-          'user-agent': ua
+          'user-agent': ua,
+          ...(initialTrack ? { [AICODE_ACCOUNT_TRACK_HEADER]: initialTrack } : {})
         },
         body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }),
         signal: deps.signal
@@ -1153,23 +1364,58 @@ async function fetchProjectAndTier(accessToken, deps) {
       if (response.ok) {
         tracker.markSuccess(url);
         const data = await response.json().catch(() => ({}));
-        const projectId = typeof data?.cloudaicompanionProject === 'string'
-          ? data.cloudaicompanionProject.trim()
-          : (typeof data?.cloudaicompanionProject?.id === 'string' ? data.cloudaicompanionProject.id.trim() : '');
-        const allowedDefault = Array.isArray(data?.allowedTiers)
-          ? data.allowedTiers.find((/** @type {any} */ t) => t?.id === 'free-tier' || t?.isDefault === true)
-          : null;
-        const rawTier = String(
-          data?.paidTier?.id || data?.paidTier?.name
-          || data?.currentTier?.id || data?.currentTier?.name
-          || allowedDefault?.id || allowedDefault?.name
-          || 'free-tier'
-        ).trim();
+        let parsed = parseLoadCodeAssistPayload(data);
+        let accountTrack = initialTrack || (parsed.projectId === 'aicode-consumers' ? AICODE_CONSUMER_TRACK : '');
+
+        if ((!parsed.hasAuthoritativeTier || parsed.googleTosRejectedByClient) && !initialTrack) {
+          // Antigravity 2.40+ unified Google login tokens (`884354919052-...`) default to the
+          // enterprise/GCP track on Cloud Code unless `X-Aicode-Account-Track: consumer` is sent.
+          try {
+            const consumerRes = await fetchFn(url, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${accessToken}`,
+                'content-type': 'application/json',
+                'user-agent': ua,
+                [AICODE_ACCOUNT_TRACK_HEADER]: AICODE_CONSUMER_TRACK
+              },
+              body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }),
+              signal: deps.signal
+            });
+            if (consumerRes.ok) {
+              const consumerData = await consumerRes.json().catch(() => ({}));
+              const consumerParsed = parseLoadCodeAssistPayload(consumerData);
+              if (consumerParsed.hasAuthoritativeTier || consumerParsed.projectId === 'aicode-consumers') {
+                parsed = consumerParsed;
+                accountTrack = AICODE_CONSUMER_TRACK;
+              }
+            }
+          } catch (consumerErr) {
+            if (isAbortError(consumerErr, deps.signal)) throw consumerErr;
+          }
+        }
+
+        let { rawTier, subscriptionTier } = parsed;
+        if (!parsed.hasAuthoritativeTier || parsed.googleTosRejectedByClient) {
+          const aiCodeTier = await fetchAICodeLicenseTier(accessToken, {
+            fetch: fetchFn,
+            signal: deps.signal,
+            userAgent: ua
+          });
+          if (aiCodeTier && aiCodeTier.subscriptionTier !== 'UNKNOWN') {
+            rawTier = aiCodeTier.rawTier;
+            subscriptionTier = aiCodeTier.subscriptionTier;
+          }
+        }
         return {
-          projectId,
+          projectId: parsed.projectId,
           rawTier,
-          subscriptionTier: normalizeSubscriptionTier(rawTier)
+          subscriptionTier,
+          accountTrack
         };
+      }
+      if (response.status === 401) {
+        return { projectId: '', rawTier: '', subscriptionTier: '', accountTrack: '' };
       }
       if (shouldTryNextEndpointForUrl(response.status, url)) {
         tracker.markFailure(url);
@@ -1181,21 +1427,38 @@ async function fetchProjectAndTier(accessToken, deps) {
       tracker.markFailure(url);
     }
   }
-  return { projectId: '', rawTier: '', subscriptionTier: '' };
+  const fallbackTier = await fetchAICodeLicenseTier(accessToken, {
+    fetch: fetchFn,
+    signal: deps.signal,
+    userAgent: ua
+  });
+  if (fallbackTier) {
+    return {
+      projectId: '',
+      rawTier: fallbackTier.rawTier,
+      subscriptionTier: fallbackTier.subscriptionTier,
+      accountTrack: ''
+    };
+  }
+  return { projectId: '', rawTier: '', subscriptionTier: '', accountTrack: '' };
 }
 
 /**
  * @param {string} accessToken
  * @param {string} projectId
- * @param {{ fetch?: typeof fetch, healthTracker?: EndpointHealthTracker, signal?: AbortSignal, userAgent?: string }} deps
+ * @param {{ fetch?: typeof fetch, healthTracker?: EndpointHealthTracker, signal?: AbortSignal, userAgent?: string, accountTrack?: string }} deps
  * @returns {Promise<{ kind: 'groups', groups: any[] } | { kind: 'blocked', classified: any, rawBody: string } | { kind: 'unavailable', groups: null }>}
  */
 async function fetchQuotaSummaryOutcome(accessToken, projectId, deps = {}) {
   const fetchFn = deps.fetch || fetch;
   const tracker = deps.healthTracker || new EndpointHealthTracker();
   const ua = deps.userAgent || defaultEgressUserAgent();
+  const accountTrack = String(deps.accountTrack || '').trim()
+    || (String(projectId || '').trim() === 'aicode-consumers' ? AICODE_CONSUMER_TRACK : '');
   const endpoints = tracker.getOrderedEndpoints(QUOTA_SUMMARY_ENDPOINTS);
   const body = JSON.stringify(projectId ? { project: projectId } : {});
+  /** @type {any[] | null} */
+  let degradedGroups = null;
 
   for (const url of endpoints) {
     try {
@@ -1204,12 +1467,16 @@ async function fetchQuotaSummaryOutcome(accessToken, projectId, deps = {}) {
         headers: {
           authorization: `Bearer ${accessToken}`,
           'content-type': 'application/json',
-          'user-agent': ua
+          'user-agent': ua,
+          ...(accountTrack ? { [AICODE_ACCOUNT_TRACK_HEADER]: accountTrack } : {})
         },
         body,
         signal: deps.signal
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          return { kind: 'unavailable', groups: null };
+        }
         if (response.status === 403) {
           const text = await response.text().catch(() => '');
           const classified = classify403Response(403, text);
@@ -1227,49 +1494,60 @@ async function fetchQuotaSummaryOutcome(accessToken, projectId, deps = {}) {
       tracker.markSuccess(url);
       const data = await response.json().catch(() => null);
       const summary = data?.response || data?.summary || data;
-      if (!Array.isArray(summary?.groups)) return { kind: 'unavailable', groups: null };
-      const groups = summary.groups.map((/** @type {any} */ g) => ({
-        displayName: String(g?.displayName || ''),
-        description: g?.description ? String(g.description) : '',
-        buckets: (Array.isArray(g?.buckets) ? g.buckets : []).flatMap((/** @type {any} */ b) => {
-          const resetTime = String(b?.resetTime || '').trim();
-          const disabled = b?.disabled === true;
-          const rawFraction = b?.remainingFraction
-            ?? b?.remaining?.remainingFraction
-            ?? (b?.remaining?.case === 'remainingFraction' ? b.remaining.value : undefined);
-          let rf = parseRemainingFraction(rawFraction);
-          if (disabled) {
-            return [{
-              bucketId: String(b?.bucketId || ''),
-              window: String(b?.window || ''),
-              remainingFraction: rf,
-              disabled: true,
-              resetTime,
-              displayName: b?.displayName ? String(b.displayName) : '',
-              description: b?.description ? String(b.description) : ''
-            }];
+      if (!Array.isArray(summary?.groups)) break;
+      const groups = normalizeQuotaSummaryGroups(summary.groups);
+      if (hasWindowedQuotaGroups(groups)) {
+        return { kind: 'groups', groups };
+      }
+      degradedGroups = groups;
+
+      // If Cloud Code returned degraded placeholder `All Models` buckets without 5h/weekly
+      // windows (typical for unified consumer tokens missing `X-Aicode-Account-Track: consumer`),
+      // retry the same Daily endpoint on the consumer track before falling back to prod aicode.
+      if (!accountTrack) {
+        try {
+          const consumerRes = await fetchFn(url, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${accessToken}`,
+              'content-type': 'application/json',
+              'user-agent': ua,
+              [AICODE_ACCOUNT_TRACK_HEADER]: AICODE_CONSUMER_TRACK
+            },
+            body,
+            signal: deps.signal
+          });
+          if (consumerRes.ok) {
+            const consumerData = await consumerRes.json().catch(() => null);
+            const consumerSummary = consumerData?.response || consumerData?.summary || consumerData;
+            if (Array.isArray(consumerSummary?.groups)) {
+              const consumerGroups = normalizeQuotaSummaryGroups(consumerSummary.groups);
+              if (hasWindowedQuotaGroups(consumerGroups)) {
+                return { kind: 'groups', groups: consumerGroups };
+              }
+            }
           }
-          if (rf === null && (rawFraction === undefined || rawFraction === null) && resetTime) {
-            // Proto3 JSON omits 0 remainingFraction on depleted buckets when resetTime is present.
-            rf = 0;
-          }
-          if (rf === null) return [];
-          return [{
-            bucketId: String(b?.bucketId || ''),
-            window: String(b?.window || ''),
-            remainingFraction: rf,
-            disabled: false,
-            resetTime,
-            displayName: b?.displayName ? String(b.displayName) : '',
-            description: b?.description ? String(b.description) : ''
-          }];
-        })
-      }));
-      return { kind: 'groups', groups };
+        } catch (consumerErr) {
+          if (isAbortError(consumerErr, deps.signal)) throw consumerErr;
+        }
+      }
+      break;
     } catch (error) {
       if (isAbortError(error, deps.signal)) throw error;
       tracker.markFailure(url);
     }
+  }
+
+  const aiCodeGroups = await fetchAICodeQuotaSummary(accessToken, {
+    fetch: fetchFn,
+    signal: deps.signal,
+    userAgent: ua
+  });
+  if (aiCodeGroups && aiCodeGroups.length > 0 && (hasWindowedQuotaGroups(aiCodeGroups) || !degradedGroups || degradedGroups.length === 0)) {
+    return { kind: 'groups', groups: aiCodeGroups };
+  }
+  if (degradedGroups) {
+    return { kind: 'groups', groups: degradedGroups };
   }
   return { kind: 'unavailable', groups: null };
 }
@@ -1332,14 +1610,17 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
     deps.onTokenRefreshed?.(activeToken);
   }
 
-  // 2. loadCodeAssist (authoritative tier + project_id)
+  // 2. loadCodeAssist (authoritative tier + project_id + unified consumer accountTrack)
+  const initialTrack = String(activeToken.projectId || '').trim() === 'aicode-consumers' ? AICODE_CONSUMER_TRACK : '';
   const loadRes = await fetchProjectAndTier(String(activeToken.accessToken || ''), {
     fetch: fetchFn,
     healthTracker: tracker,
     signal: deps.signal,
-    userAgent: ua
+    userAgent: ua,
+    accountTrack: initialTrack
   });
   const projectId = loadRes.projectId || activeToken.projectId || '';
+  const accountTrack = loadRes.accountTrack || (projectId === 'aicode-consumers' ? AICODE_CONSUMER_TRACK : '');
   if (projectId && projectId !== activeToken.projectId) {
     activeToken = { ...activeToken, projectId };
     deps.onTokenRefreshed?.(activeToken);
@@ -1363,7 +1644,8 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
         headers: {
           authorization: `Bearer ${activeToken.accessToken}`,
           'content-type': 'application/json',
-          'user-agent': ua
+          'user-agent': ua,
+          ...(accountTrack ? { [AICODE_ACCOUNT_TRACK_HEADER]: accountTrack } : {})
         },
         body: reqBody,
         signal: deps.signal
@@ -1432,7 +1714,8 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
         fetch: fetchFn,
         healthTracker: tracker,
         signal: deps.signal,
-        userAgent: ua
+        userAgent: ua,
+        accountTrack
       });
       if (summaryOutcome.kind === 'blocked') {
         const quota = {
@@ -1788,6 +2071,10 @@ function selectModelsForManualWarmup(freshQuota, options = {}) {
 }
 
 module.exports = {
+  AICODE_ACCOUNT_TRACK_HEADER,
+  AICODE_CONSUMER_TRACK,
+  AICODE_FETCH_LICENSES_URL,
+  AICODE_FETCH_QUOTA_STATUS_URL,
   BAN_PROBE_BANNED_COOLDOWN_SECONDS,
   BAN_PROBE_ENDPOINTS,
   BAN_PROBE_MODEL,
@@ -1809,11 +2096,14 @@ module.exports = {
   deriveBackgroundModelCandidates,
   extractGemini4Codename,
   extractUrlFromText,
+  fetchAICodeLicenseTier,
+  fetchAICodeQuotaSummary,
   fetchAccountQuota,
   fetchProjectAndTier,
   fetchQuotaSummary,
   fetchQuotaSummaryOutcome,
   groupNeedsWarmup,
+  hasWindowedQuotaGroups,
   isAccountEligibleForWarmup,
   isAccountIneligibleBody,
   isLocationUnsupportedError,

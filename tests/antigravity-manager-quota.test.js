@@ -638,3 +638,200 @@ test('fetchAccountQuota applies 3P isolation when models contain no Claude model
   assert.equal(locRes.classification.kind, 'locationUnsupported');
   assert.equal(locRes.quota.isForbidden, false);
 });
+
+test('fetchAccountQuota retries daily Cloud Code with X-Aicode-Account-Track: consumer for unified consumer Ultra accounts and falls back to aicode.googleapis.com', async () => {
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
+
+  // 1. Primary path: loadCodeAssist returns GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT without header ->
+  //    retries daily Cloud Code with X-Aicode-Account-Track: consumer, yielding real daily Gemini + Claude quota
+  /** @type {Array<{ url: string, track: string }>} */
+  const trackCalls = [];
+  const consumerRes = await quota.fetchAccountQuota(
+    { id: 'acc-unified-consumer', email: 'ultra@example.com' },
+    { accessToken: 'ya29.unified', refreshToken: '1//rt', expiryTimestamp: futureExp, oauthClientKey: 'antigravity_gcp' },
+    {
+      fetch: async (url, init) => {
+        const u = String(url);
+        const track = String(init?.headers?.['X-Aicode-Account-Track'] || '');
+        trackCalls.push({ url: u, track });
+        if (u.includes('loadCodeAssist')) {
+          if (track === 'consumer') {
+            return new Response(JSON.stringify({
+              paidTier: { id: 'g1-ultra-lite-tier' },
+              currentTier: { id: 'free-tier' },
+              cloudaicompanionProject: 'aicode-consumers'
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({
+            allowedTiers: [{ id: 'standard-tier', name: 'Antigravity', isDefault: true, usesGcpTos: true }],
+            ineligibleTiers: [{ reasonCode: 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT', tierId: 'free-tier' }]
+          }), { status: 200 });
+        }
+        if (u.includes('fetchAvailableModels')) {
+          assert.equal(track, 'consumer');
+          return new Response(JSON.stringify({
+            models: {
+              'gemini-4-neon-high': { displayName: 'Gemini 4 Neon (High)', quotaInfo: { remainingFraction: 1 } },
+              'claude-opus-5-5': { displayName: 'Claude Opus 5.5', quotaInfo: { remainingFraction: 1 } }
+            }
+          }), { status: 200 });
+        }
+        if (u.includes('retrieveUserQuotaSummary')) {
+          assert.equal(track, 'consumer');
+          return new Response(JSON.stringify({
+            groups: [
+              {
+                displayName: 'Gemini Models',
+                buckets: [
+                  { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.61, resetTime: '2026-12-24T01:47:37Z' },
+                  { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.91, resetTime: '2026-12-18T11:47:43Z' }
+                ]
+              },
+              {
+                displayName: 'Claude and GPT models',
+                buckets: [
+                  { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.5, resetTime: '2026-12-24T15:01:35Z' },
+                  { bucketId: '3p-5h', window: '5h', remainingFraction: 1 }
+                ]
+              }
+            ]
+          }), { status: 200 });
+        }
+        return new Response('unexpected', { status: 404 });
+      }
+    }
+  );
+  assert.equal(consumerRes.ok, true);
+  assert.equal(consumerRes.subscriptionTier, 'ULTRA');
+  assert.equal(consumerRes.quota.rawTier, 'g1-ultra-lite-tier');
+  assert.equal(consumerRes.token.projectId, 'aicode-consumers');
+  assert.equal(consumerRes.quota.groups[0].buckets[0].remainingFraction, 0.61);
+  assert.equal(consumerRes.quota.groups[0].buckets[1].remainingFraction, 0.91);
+  assert.equal(consumerRes.quota.groups[1].buckets[0].remainingFraction, 0.5);
+  assert.equal(consumerRes.quota.models.find((m) => m.name === 'gemini-4-neon-high')?.percentage, 61);
+  assert.equal(consumerRes.quota.models.find((m) => m.name === 'claude-opus-5-5')?.percentage, 50);
+  assert.equal(trackCalls.some((c) => c.url.includes('aicode.googleapis.com')), false);
+
+  // Ban probe also sends X-Aicode-Account-Track: consumer when projectId === aicode-consumers
+  let banProbeTrack = '';
+  const banRes = await quota.probeAccountBan({
+    accessToken: 'ya29.unified',
+    projectId: 'aicode-consumers',
+    fetch: async (_url, init) => {
+      banProbeTrack = String(init?.headers?.['X-Aicode-Account-Track'] || '');
+      return new Response(JSON.stringify({ response: { candidates: [{ index: 0 }] } }), { status: 200 });
+    }
+  });
+  assert.equal(banRes.kind, 'notBanned');
+  assert.equal(banProbeTrack, 'consumer');
+
+  // 2. Fallback path: when consumer track retry on Cloud Code still returns degraded/ineligible responses,
+  //    falls back to aicode.googleapis.com fetchLicenses & fetchQuotaStatus
+  /** @type {string[]} */
+  const seenUrls = [];
+  const res = await quota.fetchAccountQuota(
+    { id: 'acc-unified-ultra', email: 'ultra@example.com' },
+    { accessToken: 'ya29.unified', refreshToken: '1//rt', expiryTimestamp: futureExp, oauthClientKey: 'antigravity_gcp' },
+    {
+      fetch: async (url) => {
+        const u = String(url);
+        seenUrls.push(u);
+        if (u.includes('loadCodeAssist')) {
+          return new Response(JSON.stringify({
+            allowedTiers: [{ id: 'standard-tier', name: 'Antigravity', isDefault: true, usesGcpTos: true }],
+            ineligibleTiers: [{
+              reasonCode: 'GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT',
+              tierId: 'free-tier',
+              tierName: 'Antigravity'
+            }]
+          }), { status: 200 });
+        }
+        if (u === quota.AICODE_FETCH_LICENSES_URL) {
+          return new Response(JSON.stringify({
+            licenses: [{ userTier: 'g1-ultra-lite-tier', tierDisplayName: 'Google AI Ultra' }]
+          }), { status: 200 });
+        }
+        if (u.includes('fetchAvailableModels')) {
+          return new Response(JSON.stringify({
+            models: {
+              'gemini-4-neon-high': { displayName: 'Gemini 4 Neon (High)', quotaInfo: { remainingFraction: 1 } },
+              'claude-opus-5-5': { displayName: 'Claude Opus 5.5', quotaInfo: { remainingFraction: 1 } }
+            }
+          }), { status: 200 });
+        }
+        if (u.includes('retrieveUserQuotaSummary')) {
+          return new Response(JSON.stringify({
+            groups: [{
+              displayName: 'All Models',
+              buckets: [
+                { bucketId: 'gemini-4-neon-high', remainingFraction: 1, displayName: 'Gemini 4 Neon (High)' },
+                { bucketId: 'claude-opus-5-5', remainingFraction: 1, displayName: 'Claude Opus 5.5' }
+              ]
+            }]
+          }), { status: 200 });
+        }
+        if (u === quota.AICODE_FETCH_QUOTA_STATUS_URL) {
+          return new Response(JSON.stringify({
+            quotaSummary: {
+              groups: [
+                {
+                  displayName: 'Gemini Models',
+                  buckets: [
+                    { bucketId: 'gemini-weekly', refreshWindowLabel: 'weekly', remainingFraction: 1, resetTime: '2026-12-25T07:35:45Z' },
+                    { bucketId: 'gemini-5h', refreshWindowLabel: '5h', remainingFraction: 1, resetTime: '2026-12-18T12:35:45Z' }
+                  ]
+                },
+                {
+                  displayName: 'Claude and GPT models',
+                  buckets: [
+                    { bucketId: '3p-weekly', refreshWindowLabel: 'weekly', remainingFraction: 0.5, resetTime: '2026-12-24T15:01:35Z' },
+                    { bucketId: '3p-5h', refreshWindowLabel: '5h', remainingFraction: 1 }
+                  ]
+                }
+              ]
+            }
+          }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      }
+    }
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.subscriptionTier, 'ULTRA');
+  assert.equal(res.quota.subscriptionTier, 'ULTRA');
+  assert.equal(res.quota.rawTier, 'g1-ultra-lite-tier');
+  assert.deepEqual(res.quota.groups.map((g) => g.displayName), ['Gemini Models', 'Claude and GPT models']);
+  assert.equal(res.quota.groups[1].buckets[0].window, 'weekly');
+  assert.equal(res.quota.groups[1].buckets[0].remainingFraction, 0.5);
+  const claudeModel = res.quota.models.find((m) => m.name === 'claude-opus-5-5');
+  assert.equal(claudeModel?.percentage, 50);
+  assert.equal(claudeModel?.resetTime, '2026-12-24T15:01:35Z');
+  assert.ok(seenUrls.includes(quota.AICODE_FETCH_LICENSES_URL));
+  assert.ok(seenUrls.includes(quota.AICODE_FETCH_QUOTA_STATUS_URL));
+
+  // 3. Standard account with authoritative paidTier + windowed summary sends no X-Aicode-Account-Track or aicode calls
+  /** @type {Array<{ url: string, track: string }>} */
+  const standardCalls = [];
+  const stdRes = await quota.fetchAccountQuota(
+    { id: 'acc-std-pro', email: 'pro@example.com' },
+    { accessToken: 'ya29.std', refreshToken: '1//rt', expiryTimestamp: futureExp, oauthClientKey: 'antigravity_enterprise' },
+    {
+      fetch: async (url, init) => {
+        const u = String(url);
+        standardCalls.push({ url: u, track: String(init?.headers?.['X-Aicode-Account-Track'] || '') });
+        if (u.includes('loadCodeAssist')) {
+          return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+        }
+        if (u.includes('fetchAvailableModels')) {
+          return new Response(JSON.stringify({ models: { 'gemini-4-neon-high': { displayName: 'Gemini 4 Neon' } } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.8 }] }]
+        }), { status: 200 });
+      }
+    }
+  );
+  assert.equal(stdRes.subscriptionTier, 'PRO');
+  assert.equal(standardCalls.some((c) => c.url.includes('aicode.googleapis.com') || c.track !== ''), false);
+});
