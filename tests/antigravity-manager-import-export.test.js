@@ -571,3 +571,77 @@ test('scanAndImportLocalAccounts supports 2.40+ unified keyring, Linux secret-to
   assert.equal(res3.success, 1);
   assert.ok(store3.findAccountByEmail('wsl-user@example.com'));
 });
+
+test('scanAndImportLocalAccounts imports both standard hub-app-file and unified keyring (GCP client) accounts with default built-in OAuth', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-ie-unified-oauth-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createAntigravityManagerStore({ baseDir: path.join(dir, 'mgr'), logger: { warn: () => {}, error: () => {} } });
+
+  const res = await importExport.scanAndImportLocalAccounts({
+    store,
+    env: {},
+    keyring: {
+      UNIFIED_ACCOUNT: 'antigravity-unified',
+      DEFAULT_ACCOUNT: 'antigravity',
+      ACP_ACCOUNT: 'antigravity-acp',
+      readRawSystemKeyringDetailedAsync: async ({ account }) => (
+        account === 'antigravity-unified'
+          ? {
+            status: 'found',
+            raw: JSON.stringify({
+              token: { access_token: 'ya29.old', refresh_token: '1//unified-gcp-rt', token_type: 'Bearer' },
+              auth_method: 'consumer',
+              unified: true,
+              id_token_email: 'unified@example.com'
+            })
+          }
+          : { status: 'not_found', raw: null }
+      )
+    },
+    stateDb: { getAllAntigravityDbPaths: () => [] },
+    fileCredentials: {
+      readLocalCredentialFilesAsync: async () => [
+        { source: 'hub-app-file', refreshToken: '1//standard-hub-rt', email: 'hub@example.com', projectId: '' }
+      ]
+    },
+    processManager: { listProcessesAsync: async () => [] },
+    fetch: async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('oauth2.googleapis.com/token')) {
+        const params = new URLSearchParams(String(init?.body || ''));
+        const rt = params.get('refresh_token');
+        const cid = params.get('client_id') || '';
+        if (rt === '1//unified-gcp-rt') {
+          if (cid.startsWith('884354919052-')) {
+            return new Response(JSON.stringify({ access_token: 'ya29.unified', expires_in: 3600 }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ error: 'unauthorized_client', error_description: 'Unauthorized' }), { status: 401 });
+        }
+        if (rt === '1//standard-hub-rt' && cid.startsWith('1071006060591-')) {
+          return new Response(JSON.stringify({ access_token: 'ya29.hub', expires_in: 3600 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: 'unauthorized_client' }), { status: 401 });
+      }
+      if (urlStr.includes('/userinfo')) {
+        const auth = String(init?.headers?.authorization || '');
+        if (auth === 'Bearer ya29.unified') {
+          return new Response(JSON.stringify({ email: 'unified@example.com', name: 'Unified User' }), { status: 200 });
+        }
+        if (auth === 'Bearer ya29.hub') {
+          return new Response(JSON.stringify({ email: 'hub@example.com', name: 'Hub User' }), { status: 200 });
+        }
+      }
+      return new Response('not found', { status: 404 });
+    }
+  });
+
+  assert.equal(res.total, 2);
+  assert.equal(res.success, 2);
+  assert.equal(res.failed, 0);
+  const unifiedAcc = store.findAccountByEmail('unified@example.com');
+  const hubAcc = store.findAccountByEmail('hub@example.com');
+  assert.ok(unifiedAcc);
+  assert.ok(hubAcc);
+  assert.equal(store.getAccountToken(unifiedAcc.id)?.oauthClientKey, 'antigravity_gcp');
+  assert.equal(store.getAccountToken(hubAcc.id)?.oauthClientKey, 'antigravity_enterprise');
+});

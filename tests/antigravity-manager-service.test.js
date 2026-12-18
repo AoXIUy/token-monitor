@@ -1068,3 +1068,59 @@ test('service scanLocalAccounts reports empty discovery and total OAuth failure 
   assert.equal(failRes.failed, 1);
   assert.match(failRes.error, /invalid_grant/);
 });
+
+test('oauth buildOAuthClients includes built-in GCP/unified fallback client and preserves oauthError code in messages', async () => {
+  const builtinClients = oauth.buildOAuthClients({});
+  assert.deepEqual(
+    builtinClients.map((c) => c.key),
+    [oauth.BUILTIN_ENTERPRISE_CLIENT_KEY, oauth.BUILTIN_GCP_CLIENT_KEY]
+  );
+  assert.equal(builtinClients[1].isBuiltin, true);
+  assert.match(builtinClients[1].clientId, /^884354919052-.*\.apps\.googleusercontent\.com$/);
+
+  const overridden = oauth.buildOAuthClients({
+    ANTIGRAVITY_GCP_OAUTH_CLIENT_ID: 'custom-gcp-id',
+    ANTIGRAVITY_GCP_OAUTH_CLIENT_SECRET: 'custom-gcp-secret'
+  });
+  const overriddenGcp = overridden.find((c) => c.key === oauth.BUILTIN_GCP_CLIENT_KEY);
+  assert.equal(overriddenGcp?.clientId, 'custom-gcp-id');
+  assert.equal(overriddenGcp?.isBuiltin, false);
+
+  // Automatically falls back from standard client to built-in GCP/unified client on 401 unauthorized_client
+  /** @type {string[]} */
+  const triedClientIds = [];
+  const refreshed = await oauth.refreshAccessToken('1//unified-rt', null, {
+    env: {},
+    fetch: async (_url, init) => {
+      const params = new URLSearchParams(String(init?.body || ''));
+      const cid = params.get('client_id') || '';
+      triedClientIds.push(cid);
+      if (cid === builtinClients[0].clientId) {
+        return new Response(
+          JSON.stringify({ error: 'unauthorized_client', error_description: 'Unauthorized' }),
+          { status: 401 }
+        );
+      }
+      assert.equal(cid, builtinClients[1].clientId);
+      return new Response(
+        JSON.stringify({ access_token: 'ya29.unified-ok', expires_in: 3600 }),
+        { status: 200 }
+      );
+    }
+  });
+  assert.equal(triedClientIds.length, 2);
+  assert.equal(refreshed.accessToken, 'ya29.unified-ok');
+  assert.equal(refreshed.oauthClientKey, oauth.BUILTIN_GCP_CLIENT_KEY);
+
+  // When all clients fail with generic description "Unauthorized", preserve "(unauthorized_client)" in error message
+  await assert.rejects(
+    () => oauth.refreshAccessToken('1//other-client-rt', null, {
+      env: {},
+      fetch: async () => new Response(
+        JSON.stringify({ error: 'unauthorized_client', error_description: 'Unauthorized' }),
+        { status: 401 }
+      )
+    }),
+    /Unauthorized \(unauthorized_client\)/
+  );
+});

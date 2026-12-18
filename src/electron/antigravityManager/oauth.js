@@ -15,6 +15,14 @@ const BUILTIN_PERSONAL_CLIENT_KEY = 'antigravity_personal';
 const BUILTIN_ENTERPRISE_CLIENT_KEY = 'antigravity_enterprise';
 const BUILTIN_GCP_CLIENT_KEY = 'antigravity_gcp';
 
+// Antigravity ships a second official Google desktop OAuth client in its Go
+// binaries (used by Antigravity 2.40+ unified keyring / GCP / Enterprise flows;
+// also built into Antigravity-Manager oauth.rs). Desktop OAuth clients cannot
+// keep their secret confidential, so keep it as a built-in fallback while
+// letting explicit environment variables take precedence.
+const BUILTIN_GCP_CLIENT_ID = '884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com';
+const BUILTIN_GCP_CLIENT_SECRET = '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';
+
 const SCOPES = Object.freeze([
   'https://www.googleapis.com/auth/cloud-platform',
   'https://www.googleapis.com/auth/userinfo.email',
@@ -58,13 +66,15 @@ function buildOAuthClients(env = process.env) {
 
   const envGcpId = String(env?.ANTIGRAVITY_GCP_OAUTH_CLIENT_ID || '').trim();
   const envGcpSecret = String(env?.ANTIGRAVITY_GCP_OAUTH_CLIENT_SECRET || '').trim();
-  if (envGcpId && envGcpSecret) {
+  const gcpId = (envGcpId && envGcpSecret) ? envGcpId : BUILTIN_GCP_CLIENT_ID;
+  const gcpSecret = (envGcpId && envGcpSecret) ? envGcpSecret : BUILTIN_GCP_CLIENT_SECRET;
+  if (gcpId && gcpSecret) {
     clients.push({
       key: BUILTIN_GCP_CLIENT_KEY,
       label: 'Google Cloud / Vertex AI (Enterprise)',
-      clientId: envGcpId,
-      clientSecret: envGcpSecret,
-      isBuiltin: false
+      clientId: gcpId,
+      clientSecret: gcpSecret,
+      isBuiltin: !(envGcpId && envGcpSecret)
     });
   }
 
@@ -147,7 +157,10 @@ async function parseOAuthResponse(response, action) {
   try { body = text ? JSON.parse(text) : null; } catch (_) {}
   if (response.ok) return body || {};
   const errCode = String(body?.error || '').trim();
-  const detail = String(body?.error_description || body?.error?.message || errCode || text || `HTTP ${response.status}`).trim();
+  const desc = String(body?.error_description || body?.error?.message || '').trim();
+  const detail = desc
+    ? (errCode && !desc.toLowerCase().includes(errCode.toLowerCase()) ? `${desc} (${errCode})` : desc)
+    : String(errCode || text || `HTTP ${response.status}`).trim();
   const error = new Error(`${action}: ${detail}`);
   /** @type {any} */ (error).httpStatus = response.status;
   /** @type {any} */ (error).oauthError = errCode;

@@ -2488,7 +2488,11 @@ async function runImportAction(button, invoke, successText) {
     const res = await invoke();
     if (res?.canceled) return;
     if (res?.ok) {
-      showToast(successText(res));
+      const baseText = successText(res);
+      const firstErr = Number(res.failed || 0) > 0 && Array.isArray(res.errors) && res.errors[0]
+        ? ` — ${res.errors[0]}`
+        : '';
+      showToast(`${baseText}${firstErr}`);
       els.importDialog.close();
     } else {
       let msg = res?.error || t('agManager.toast.actionFailed');
