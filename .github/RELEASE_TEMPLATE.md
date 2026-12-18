@@ -3,49 +3,24 @@
 ## What's changed
 
 <!-- app-update-notes:en:start -->
-### Added
-
-- **Redesigned Subscriptions** in the Widget and Dashboard. Manage and edit subscriptions by service, track plan changes and top-ups, customize service icons and colors, and name individual accounts.
-- Open related sessions from **Dashboard** tool and model breakdowns, sort by cost, and explore workspace usage by tool, model, or device.
-- Show **Claude Cowork** session titles and selected project folders in Sessions and Projects.
-- Show **Edge Dock** on every connected display on macOS and Windows, with a saved position for each display.
-- Open local **Antigravity** conversations from Sessions to see prompts, replies, and per-response token usage when available.
-- Automatically collect **Antigravity ACP** usage from Orca profiles.
-- Read **OpenCode Go** quota from the local OpenCode Console sign-in when no Go API key is detected.
-- Use **Turkish lira (TRY)** for the display currency and for subscription prices.
-
-### Changed
-
-- With **Hub sync**, update the Hub or Cloudflare Worker and the apps that edit subscriptions before saving subscription changes. With **iCloud sync**, update the Macs that edit subscriptions.
-- The app uses **Claude** as the display name for Claude Code and Claude Desktop usage.
-
 ### Improved
 
-- **Dashboard Trends** keeps the chart and daily ledger layout when there is no usage.
-- The **Cloudflare Worker** reuses unchanged usage pages and uses fewer writes against its daily allowance during incremental uploads.
-- The local **Hub** updates only changed records with SQLite WAL and migrates existing history automatically. **iCloud sync** groups frequent updates and reuses unchanged pages.
-- Smaller desktop downloads and installs.
+- **AGY CLI switching isolation:** Synced Antigravity-Manager v5.0.7 switching behavior so targeting AGY CLI writes only isolated AGY CLI credential files (`~/.gemini/antigravity/antigravity-oauth-token`) without overwriting Classic or IDE shared files or WSL `state.vscdb`, and skips WSL reloads when a distro fails credential sync.
+- **Antigravity 2.40+ unified credential support:** Added read/write support for the `antigravity-unified` system keyring entry and raw JSON `authStateWithContextSentinelKey` records so newer Antigravity IDE and Classic builds stay in sync during account scanning and switching.
 
 ### Fixed
 
-- **OpenCode 2.x** uses the current Go API key after you sign in again.
-- **Codex** sign-in completes as soon as the account is saved, and Session Detail skips repeated usage records.
-- **Live Velocity** keeps an available secondary rate visible while sessions wait for output. The Widget also stays idle during the startup scan.
-- **Dashboard** session details wrap long titles and show all subagents. Usage breakdowns preserve unclassified tokens from older history.
-- **Edge Dock** returns to its saved display and opens cards without flashing the previous reading. On Windows, card switches are smoother and moving or resizing the dock no longer causes the reported crash.
-- **Grok Build** reads quota from the unified CLI when the older request fails. **Qoder** keeps personal credits visible when there is no organization.
-- The local **Antigravity** account stays selectable in Subscriptions after restarting Token Monitor, even while Antigravity is closed.
-- The **Windows 10** Widget's Acrylic style no longer leaves dark corners.
-- An offline device's last **quota** reading stays visible and is marked Stale when another device is signed out of the provider or has it disabled.
-- **Oh My Pi** sessions show live token rates when request timing is available.
-- The macOS desktop widget refreshes automatically when usage updates.
+- **Linux local account scan:** Strips AppImage `LD_LIBRARY_PATH` and `APPDIR` when calling `secret-tool`, supports the Linux `account` attribute for ACP entries, expands `~/` in `GEMINI_HOME`, scans `XDG_CONFIG_HOME` and remote server profiles (`~/.antigravity-server`, `~/.vscode-server`), and short-circuits repeated keyring calls when D-Bus Secret Service is unavailable.
+- **Windows local account scan:** Falls back to `USERPROFILE\AppData\Roaming` when `%APPDATA%` is unset, discovers running process `--user-data-dir`, custom portable paths, and running WSL distro credentials, copies locked `state.vscdb` (`-wal`/`-shm`) to a temporary snapshot before reading, and recognizes `antigravity-acp@gemini` Windows Credential Manager entries.
+- **Token deduplication and fallback:** Prioritizes live credential sources over `.bak` backups so stale backups cannot overwrite fresher tokens or inflate failure counts, ignores incompatible Gemini CLI `oauth_creds.json` files, and falls back to JWT `id_token` or local email hints when user-info lookup fails.
+- **Empty scan feedback:** Displays a clear localized notice and diagnostic warning when a local IDE/CLI scan finds no accounts or when all discovered credentials fail validation, instead of reporting a silent success.
 <!-- app-update-notes:en:end -->
 ## Download
 
-- **Windows Installer** — [Token-Monitor-Setup-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-Setup-0.119.0.exe) (recommended)
-- **Windows Portable** — [Token-Monitor-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0.exe) (no install required)
-- **Linux amd64** — [Token-Monitor-0.119.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-x86_64.AppImage)
+- **Windows Installer** — [Token-Monitor-Setup-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-Setup-0.119.1.exe) (recommended)
+- **Windows Portable** — [Token-Monitor-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1.exe) (no install required)
+- **Linux amd64** — [Token-Monitor-0.119.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-x86_64.AppImage)
 
 <details>
 <summary><strong>First launch and other notes</strong></summary>
@@ -54,7 +29,7 @@
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.119.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.119.0-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.119.1-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.119.1-x86_64.AppImage` then run it.
 
 ### Other notes
 
@@ -73,50 +48,25 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 ## 更新内容
 
 <!-- app-update-notes:zh:start -->
-### 新增
-
-- 主窗口和仪表板采用**全新设计的订阅界面**，可按服务管理和编辑订阅、记录方案变更和充值、自定义服务图标和颜色，并为各个账户命名。
-- 从**仪表板**的工具和模型用量明细打开相关会话，按费用排序，并按工具、模型或设备查看工作区用量。
-- 在会话和项目中显示 **Claude Cowork** 的会话标题和所选项目文件夹。
-- 在 macOS 和 Windows 上可让**侧边栏**显示在所有已连接的屏幕上，并记住每块屏幕上的位置。
-- 从会话列表打开本地 **Antigravity** 对话，查看提示词、回复，以及可取得的逐条回复 Token 用量。
-- 自动采集 Orca 配置中的 **Antigravity ACP** 用量。
-- 未检测到 Go API 密钥时，通过本机已登录的 OpenCode Console 账户读取 **OpenCode Go** 额度。
-- 显示货币和订阅价格支持**土耳其里拉（TRY）**。
-
-### 变更
-
-- 使用 **Hub 同步**时，请更新 Hub 或 Cloudflare Worker，以及用于编辑订阅的客户端，再保存订阅变更。使用 **iCloud 同步**时，请更新用于编辑订阅的 Mac。
-- 应用统一以 **Claude** 显示 Claude Code 和 Claude Desktop 的用量。
-
 ### 改进
 
-- 没有用量时，**仪表板趋势**仍保留图表和每日明细的布局。
-- **Cloudflare Worker** 会复用未变更的用量页面，减少增量上传占用的每日写入额度。
-- 本地 **Hub** 通过 SQLite WAL 只写入变更的记录，并自动迁移现有历史。**iCloud 同步**会合并频繁更新，并复用未变更的页面。
-- 减小桌面版的下载和安装体积。
+- **AGY CLI 隔离切换：** 同步 Antigravity-Manager v5.0.7 切换策略，针对 AGY CLI 切换账号时仅写入隔离的 AGY CLI 凭据文件（`~/.gemini/antigravity/antigravity-oauth-token`），不覆盖 Classic / IDE 共享凭据与 WSL `state.vscdb`，并在某 WSL 发行版凭据同步失败时跳过该发行版重载。
+- **Antigravity 2.40+ 统一凭据兼容：** 新增 `antigravity-unified` 系统密钥环条目的读写兼容及原始 JSON `authStateWithContextSentinelKey` 解析，确保新版 Antigravity IDE 与 Classic 在本地扫描和切换账号时保持同步。
 
 ### 修复
 
-- 重新登录后，**OpenCode 2.x** 会使用当前的 Go API 密钥。
-- **Codex** 账户保存后会立即完成登录，会话详情也会跳过重复的用量记录。
-- 会话等待输出时，**实时速率**会继续显示可用的次要速率读数。启动扫描期间，主窗口不会把历史用量计入实时速率。
-- 仪表板的会话详情会换行显示长标题，并列出所有子代理。用量明细会保留旧历史中未分类的 Token。
-- 侧边栏会回到上次使用的屏幕，打开卡片时不再闪现上一个读数。Windows 上切换卡片更流畅，并修复了移动或调整侧边栏大小时的崩溃。
-- **Grok Build** 的旧接口请求失败时会从新版 CLI 读取额度。**Qoder** 没有组织时仍会显示个人额度。
-- 即使 Antigravity 未运行，重启 Token Monitor 后仍可在订阅中选择本地 **Antigravity** 账户。
-- 修复 **Windows 10** 主窗口使用亚克力材质时的黑角。
-- 其他设备未登录或禁用同一服务时，离线设备上次读取的**额度**仍会显示，并标为“数据过期”。
-- **Oh My Pi** 会话有请求耗时记录时，会显示实时 Token 速率。
-- 用量更新后，macOS 桌面小组件会自动刷新。
+- **Linux 本地账号扫描：** 调用 `secret-tool` 前清理 AppImage 注入的 `LD_LIBRARY_PATH` / `APPDIR`，支持 Linux ACP 的 `account` 密钥环属性，展开 `GEMINI_HOME` 中的 `~/`，补充扫描 `XDG_CONFIG_HOME` 及远程服务配置目录（`~/.antigravity-server`、`~/.vscode-server`），并在 D-Bus Secret Service 不可用时短路重复探测。
+- **Windows 本地账号扫描：** 在 `%APPDATA%` 缺失时回退至 `USERPROFILE\AppData\Roaming`，自动发现运行中进程的 `--user-data-dir`、便携版自定义路径及运行中 WSL 发行版凭据，读取被 IDE 锁定的 `state.vscdb`（含 `-wal`/`-shm`）时自动使用临时快照副本，并兼容识别 `antigravity-acp@gemini` 凭据条目。
+- **凭据去重与回退：** 优先采用活跃凭据来源而非 `.bak` 备份文件，避免旧备份覆盖较新令牌或污染失败计数；跳过不兼容的 Gemini CLI `oauth_creds.json`，并在用户信息接口失败时回退使用 JWT `id_token` 或本地邮箱提示。
+- **空扫描结果反馈：** 本地 IDE / CLI 扫描未发现任何账号或发现的凭据全部校验失败时，显示明确的多语言提示与诊断警告，不再静默提示成功。
 <!-- app-update-notes:zh:end -->
 
 ## 下载
 
-- **Windows 安装版** — [Token-Monitor-Setup-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-Setup-0.119.0.exe)（推荐）
-- **Windows 便携版** — [Token-Monitor-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0.exe)（免安装）
-- **Linux amd64** — [Token-Monitor-0.119.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-x86_64.AppImage)
+- **Windows 安装版** — [Token-Monitor-Setup-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-Setup-0.119.1.exe)（推荐）
+- **Windows 便携版** — [Token-Monitor-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1.exe)（免安装）
+- **Linux amd64** — [Token-Monitor-0.119.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-x86_64.AppImage)
 
 <details>
 <summary><strong>首次启动与其他说明</strong></summary>
@@ -125,7 +75,7 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.119.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.119.0-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.119.1-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.119.1-x86_64.AppImage` then run it.
 
 ### 其他说明
 
@@ -140,7 +90,7 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ---
 
 <details>
-<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.118.2...v0.119.0">v0.118.2...v0.119.0</a></summary>
+<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.119.0...v0.119.1">v0.119.0...v0.119.1</a></summary>
 
 <!-- github-generated-release-notes -->
 
@@ -157,50 +107,25 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ## 更新內容
 
 <!-- app-update-notes:zh-TW:start -->
-### 新增
-
-- 主視窗與儀表板採用**全新設計的訂閱介面**，可按服務管理與編輯訂閱、記錄方案變更與儲值、自訂服務圖示與顏色，並為各個帳號命名。
-- 從**儀表板**的工具與模型用量明細開啟相關會話，依費用排序，並依工具、模型或裝置查看工作區用量。
-- 在會話和專案中顯示 **Claude Cowork** 的會話標題與所選專案資料夾。
-- 在 macOS 與 Windows 上可讓**側邊欄**顯示在所有已連接的螢幕上，並記住每個螢幕上的位置。
-- 從會話清單開啟本機 **Antigravity** 對話，查看提示詞、回覆，以及可取得的逐則回覆 Token 用量。
-- 自動收集 Orca 設定檔中的 **Antigravity ACP** 用量。
-- 未偵測到 Go API 金鑰時，可透過本機已登入的 OpenCode Console 帳號讀取 **OpenCode Go** 額度。
-- 顯示貨幣與訂閱價格支援**土耳其里拉（TRY）**。
-
-### 變更
-
-- 使用 **Hub 同步**時，請更新 Hub 或 Cloudflare Worker，以及用來編輯訂閱的應用程式，再儲存訂閱變更。使用 **iCloud 同步**時，請更新用來編輯訂閱的 Mac。
-- 應用程式統一以 **Claude** 顯示 Claude Code 和 Claude Desktop 的用量。
-
 ### 改進
 
-- 沒有用量時，**儀表板趨勢**仍保留圖表及每日明細的版面。
-- **Cloudflare Worker** 會重用未變更的用量頁面，減少增量上傳占用的每日寫入額度。
-- 本機 **Hub** 透過 SQLite WAL 只寫入變更的紀錄，並自動遷移現有歷史。**iCloud 同步**會合併頻繁更新，並重用未變更的頁面。
-- 縮小桌面版的下載與安裝大小。
+- **AGY CLI 隔離切換：** 同步 Antigravity-Manager v5.0.7 切換策略，針對 AGY CLI 切換帳號時僅寫入隔離的 AGY CLI 憑證檔案（`~/.gemini/antigravity/antigravity-oauth-token`），不覆蓋 Classic / IDE 共用憑證與 WSL `state.vscdb`，並在某 WSL 發行版憑證同步失敗時略過該發行版重載。
+- **Antigravity 2.40+ 統一憑證相容：** 新增 `antigravity-unified` 系統金鑰圈項目的讀寫相容及原始 JSON `authStateWithContextSentinelKey` 解析，確保新版 Antigravity IDE 與 Classic 在本機掃描和切換帳號時保持同步。
 
 ### 修復
 
-- 重新登入後，**OpenCode 2.x** 會使用目前的 Go API 金鑰。
-- **Codex** 帳號儲存後會立即完成登入，會話詳情也會略過重複的用量紀錄。
-- 會話等待輸出時，**即時速度**會繼續顯示可用的次要速率讀數。啟動掃描期間，主視窗不會將歷史用量計入即時速度。
-- 儀表板的會話詳情會換行顯示長標題，並列出所有子代理。用量明細會保留舊歷史中未分類的 Token。
-- 側邊欄會回到上次使用的螢幕，開啟卡片時不再閃現上一個讀數。Windows 上切換卡片更流暢，也修正了移動或調整側邊欄大小時的當機。
-- **Grok Build** 的舊介面請求失敗時會從新版 CLI 讀取額度。**Qoder** 沒有組織時仍會顯示個人額度。
-- 即使 Antigravity 未執行，重新啟動 Token Monitor 後仍可在訂閱中選擇本機 **Antigravity** 帳號。
-- 修正 **Windows 10** 主視窗使用壓克力材質時的黑角。
-- 其他裝置未登入或停用同一服務時，離線裝置上次讀取的**額度**仍會顯示，並標為「資料過期」。
-- **Oh My Pi** 會話有請求耗時紀錄時，會顯示即時 Token 速率。
-- 用量更新後，macOS 桌面小工具會自動重新整理。
+- **Linux 本機帳號掃描：** 呼叫 `secret-tool` 前清理 AppImage 注入的 `LD_LIBRARY_PATH` / `APPDIR`，支援 Linux ACP 的 `account` 金鑰圈屬性，展開 `GEMINI_HOME` 中的 `~/`，補充掃描 `XDG_CONFIG_HOME` 及遠端服務設定目錄（`~/.antigravity-server`、`~/.vscode-server`），並在 D-Bus Secret Service 不可用時短路重複探測。
+- **Windows 本機帳號掃描：** 在 `%APPDATA%` 缺失時回退至 `USERPROFILE\AppData\Roaming`，自動發現執行中處理程序的 `--user-data-dir`、可攜版自訂路徑及執行中 WSL 發行版憑證，讀取被 IDE 鎖定的 `state.vscdb`（含 `-wal`/`-shm`）時自動使用暫存快照副本，並相容識別 `antigravity-acp@gemini` 憑證項目。
+- **憑證去重與回退：** 優先採用活躍憑證來源而非 `.bak` 備份檔案，避免舊備份覆蓋較新權杖或污染失敗計數；略過不相容的 Gemini CLI `oauth_creds.json`，並在使用者資訊介面失敗時回退使用 JWT `id_token` 或本機電子郵件提示。
+- **空掃描結果回饋：** 本機 IDE / CLI 掃描未發現任何帳號或發現的憑證全部驗證失敗時，顯示明確的多語言提示與診斷警告，不再靜默提示成功。
 <!-- app-update-notes:zh-TW:end -->
 
 ## 下載
 
-- **Windows 安裝版** — [Token-Monitor-Setup-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-Setup-0.119.0.exe)（推薦）
-- **Windows 便攜版** — [Token-Monitor-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0.exe)（免安裝）
-- **Linux amd64** — [Token-Monitor-0.119.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-x86_64.AppImage)
+- **Windows 安裝版** — [Token-Monitor-Setup-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-Setup-0.119.1.exe)（推薦）
+- **Windows 便攜版** — [Token-Monitor-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1.exe)（免安裝）
+- **Linux amd64** — [Token-Monitor-0.119.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-x86_64.AppImage)
 
 </details>
 
@@ -212,50 +137,25 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ## 업데이트 내용
 
 <!-- app-update-notes:ko:start -->
-### 추가
-
-- 위젯과 대시보드의 **구독 화면을 새롭게 디자인했습니다**. 서비스별로 구독을 관리하고 편집하며, 요금제 변경과 충전 내역을 기록하고 서비스 아이콘, 색상, 계정 이름을 설정할 수 있습니다.
-- 대시보드의 도구·모델별 사용량에서 관련 세션을 열고, 비용순으로 정렬하거나 도구, 모델, 기기별로 작업 공간 사용량을 살펴볼 수 있습니다.
-- 세션과 프로젝트에 **Claude Cowork**의 세션 제목과 선택한 프로젝트 폴더를 표시합니다.
-- macOS와 Windows에서 연결된 모든 화면에 **가장자리 도크**를 표시하고 화면마다 위치를 따로 기억할 수 있습니다.
-- 세션 목록에서 로컬 **Antigravity** 대화를 열어 프롬프트와 응답, 확인 가능한 응답별 토큰 사용량을 볼 수 있습니다.
-- Orca 프로필의 **Antigravity ACP** 사용량을 자동으로 수집합니다.
-- Go API 키가 감지되지 않으면 이 기기에 로그인된 OpenCode Console 계정에서 **OpenCode Go** 한도를 불러옵니다.
-- 표시 통화와 구독 결제 통화에 **튀르키예 리라(TRY)**를 사용할 수 있습니다.
-
-### 변경
-
-- 구독 변경 사항을 저장하려면 **Hub 동기화**에 사용하는 Hub 또는 Cloudflare Worker와 구독을 편집하는 앱을 업데이트하세요. **iCloud 동기화**를 사용하는 경우 구독을 편집하는 Mac의 앱을 업데이트하세요.
-- 앱에서 Claude Code와 Claude Desktop의 사용량을 모두 **Claude**라는 이름으로 표시합니다.
-
 ### 개선
 
-- 사용량이 없어도 **대시보드의 추이** 화면은 차트와 일별 내역의 레이아웃을 유지합니다.
-- Cloudflare Worker는 바뀌지 않은 사용량 페이지를 재사용해 증분 업로드의 일일 쓰기 한도 사용량을 줄입니다.
-- 로컬 **Hub**는 SQLite WAL로 변경된 레코드만 쓰고 기존 기록을 자동으로 이전합니다. **iCloud 동기화**는 잦은 업데이트를 모아서 처리하고 바뀌지 않은 페이지를 재사용합니다.
-- 데스크톱 앱의 다운로드 및 설치 크기를 줄였습니다.
+- **AGY CLI 격리 전환:** Antigravity-Manager v5.0.7 전환 동작을 동기화해 AGY CLI 대상 전환 시 Classic/IDE 공용 파일이나 WSL `state.vscdb`를 덮어쓰지 않고 격리된 AGY CLI 자격 증명 파일(`~/.gemini/antigravity/antigravity-oauth-token`)만 기록하며, 자격 증명 동기화에 실패한 WSL 배포판은 다시 불러오지 않습니다.
+- **Antigravity 2.40+ 통합 자격 증명 지원:** `antigravity-unified` 시스템 키링 항목의 읽기/쓰기 호환과 원시 JSON `authStateWithContextSentinelKey` 파싱을 추가해 최신 Antigravity IDE와 Classic에서 계정 스캔 및 전환 시 동기화를 유지합니다.
 
 ### 수정
 
-- 다시 로그인하면 **OpenCode 2.x**에서 현재 Go API 키를 사용합니다.
-- **Codex** 계정을 저장하면 즉시 로그인이 완료되며, 세션 상세에서 중복 사용량 기록을 건너뜁니다.
-- 세션이 출력을 기다리는 동안에도 **실시간 속도**에 사용 가능한 보조 속도를 표시합니다. 위젯은 시작 시 스캔한 이전 사용량을 실시간 속도에 포함하지 않습니다.
-- 대시보드의 세션 상세에서 긴 제목이 줄바꿈되고 모든 하위 에이전트가 표시됩니다. 사용량 내역은 이전 기록의 미분류 토큰을 유지합니다.
-- 가장자리 도크가 저장된 화면으로 돌아가고 카드를 열 때 이전 수치가 깜박이지 않습니다. Windows에서는 카드 전환이 더 매끄럽고 도크를 이동하거나 크기를 바꿀 때 발생하던 충돌을 수정했습니다.
-- Grok Build는 이전 요청이 실패하면 통합 CLI에서 한도를 불러옵니다. **Qoder**는 조직이 없어도 개인 크레딧을 표시합니다.
-- Antigravity가 닫혀 있어도 Token Monitor를 다시 시작한 뒤 구독에서 로컬 **Antigravity** 계정을 선택할 수 있습니다.
-- **Windows 10** 위젯에 아크릴 효과를 적용할 때 나타나던 어두운 모서리를 수정했습니다.
-- 다른 기기에서 같은 서비스에 로그인하지 않았거나 서비스를 꺼도, 오프라인 기기의 마지막 **한도** 값은 ‘오래된 데이터’로 표시됩니다.
-- 요청 소요 시간이 기록된 **Oh My Pi** 세션에 실시간 토큰 속도를 표시합니다.
-- 사용량이 업데이트되면 macOS 데스크톱 위젯이 자동으로 새로 고쳐집니다.
+- **Linux 로컬 계정 스캔:** `secret-tool` 호출 전 AppImage의 `LD_LIBRARY_PATH`와 `APPDIR`를 정리하고, Linux ACP의 `account` 키링 속성을 지원하며, `GEMINI_HOME`의 `~/` 확장과 `XDG_CONFIG_HOME` 및 원격 서버 프로필(`~/.antigravity-server`, `~/.vscode-server`) 스캔을 추가하고 D-Bus Secret Service를 사용할 수 없을 때 반복 조회를 단락 처리합니다.
+- **Windows 로컬 계정 스캔:** `%APPDATA%`가 비어 있을 때 `USERPROFILE\AppData\Roaming`으로 대체하고, 실행 중인 프로세스의 `--user-data-dir`, 사용자 지정 포터블 경로 및 실행 중인 WSL 배포판 자격 증명을 탐색하며, 잠긴 `state.vscdb`(`-wal`/`-shm` 포함)를 임시 스냅샷으로 복사해 읽고 `antigravity-acp@gemini` 자격 증명 항목을 인식합니다.
+- **토큰 중복 제거 및 대체 처리:** 오래된 `.bak` 백업이 최신 토큰을 덮어쓰거나 실패 횟수를 부풀리지 않도록 활성 자격 증명 소스를 우선 적용하고, 호환되지 않는 Gemini CLI `oauth_creds.json`을 건너뛰며, 사용자 정보 조회 실패 시 JWT `id_token` 또는 로컬 이메일 힌트로 대체합니다.
+- **빈 스캔 결과 안내:** 로컬 IDE/CLI 스캔에서 계정을 찾지 못했거나 검색된 모든 자격 증명이 검증에 실패했을 때 조용히 성공으로 처리하지 않고 명확한 다국어 안내와 진단 경고를 표시합니다.
 <!-- app-update-notes:ko:end -->
 
 ## 다운로드
 
-- **Windows 설치 버전** — [Token-Monitor-Setup-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-Setup-0.119.0.exe) (권장)
-- **Windows 포터블 버전** — [Token-Monitor-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0.exe) (설치 필요 없음)
-- **Linux amd64** — [Token-Monitor-0.119.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-x86_64.AppImage)
+- **Windows 설치 버전** — [Token-Monitor-Setup-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-Setup-0.119.1.exe) (권장)
+- **Windows 포터블 버전** — [Token-Monitor-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1.exe) (설치 필요 없음)
+- **Linux amd64** — [Token-Monitor-0.119.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-x86_64.AppImage)
 
 </details>
 
@@ -267,50 +167,25 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ## 更新内容
 
 <!-- app-update-notes:ja:start -->
-### 追加
-
-- ウィジェットとダッシュボードの**サブスクリプション画面を一新しました**。サービスごとにサブスクリプションを管理・編集し、プランの変更やチャージを記録できます。サービスのアイコンや色、アカウント名も設定できます。
-- ダッシュボードのツール・モデル別の内訳から関連セッションを開き、費用順に並べ替えたり、ツール、モデル、端末ごとにワークスペースの使用量を確認したりできます。
-- セッションとプロジェクトに **Claude Cowork** のセッション名と選択したプロジェクトフォルダを表示します。
-- macOS と Windows で、接続中のすべてのディスプレイに **エッジドック** を表示し、ディスプレイごとに位置を保存できます。
-- セッション一覧からローカルの **Antigravity** の会話を開き、プロンプト、応答、取得できる応答ごとのトークン使用量を確認できます。
-- Orca のプロファイルから **Antigravity ACP** の使用量を自動で収集します。
-- Go API キーが検出されない場合、この端末でログイン済みの OpenCode Console アカウントから **OpenCode Go** の利用枠を取得します。
-- 表示通貨とサブスクリプションの料金に**トルコリラ（TRY）**を指定できます。
-
-### 変更
-
-- **Hub 同期** でサブスクリプションの変更を保存するには、Hub または Cloudflare Worker と、編集に使うアプリを更新してください。**iCloud 同期**では、編集に使う Mac のアプリを更新してください。
-- アプリでは Claude Code と Claude Desktop の使用量を、いずれも **Claude** の名前で表示します。
-
 ### 改善
 
-- 使用量がない場合も、**ダッシュボードのトレンド**ではグラフと日別明細のレイアウトを維持します。
-- **Cloudflare Worker** は変更のない使用量ページを再利用し、差分アップロードの日次上限にカウントされる書き込みを減らします。
-- ローカル **Hub** は SQLite WAL により変更されたレコードだけを書き込み、既存の履歴を自動移行します。**iCloud 同期**は頻繁な更新をまとめ、変更のないページを再利用します。
-- デスクトップ版のダウンロードとインストールのサイズを縮小しました。
+- **AGY CLI の分離切り替え:** Antigravity-Manager v5.0.7 の切り替え動作を同期し、AGY CLI 向けのアカウント切り替え時は Classic / IDE の共有ファイルや WSL の `state.vscdb` を上書きせず、分離された AGY CLI 認証ファイル（`~/.gemini/antigravity/antigravity-oauth-token`）のみを書き込みます。認証情報の同期に失敗した WSL ディストリビューションでは再読み込みをスキップします。
+- **Antigravity 2.40+ 統合認証情報への対応:** `antigravity-unified` システムキーリング項目の読み書きと生 JSON の `authStateWithContextSentinelKey` 解析を追加し、新しい Antigravity IDE と Classic でもスキャンやアカウント切り替えの同期を維持します。
 
 ### 修正
 
-- 再ログイン後、**OpenCode 2.x** で現在の Go API キーが使われます。
-- **Codex** のアカウントを保存するとログインがすぐに完了し、セッション詳細では重複する使用量の記録を読み飛ばします。
-- セッションが出力を待っている間も、取得できる場合は**ライブ速度**に補助レートを表示します。起動時のスキャンで読み取った過去の使用量は、ライブ速度に加算されません。
-- ダッシュボードのセッション詳細で長いタイトルを折り返し、すべてのサブエージェントを表示します。使用量の内訳では、過去の履歴にある未分類のトークンを保持します。
-- **エッジドック** が保存済みのディスプレイに戻り、カードを開いたときに前の数値が一瞬表示される問題を修正しました。Windows ではカード切り替えを滑らかにし、ドックの移動やサイズ変更時にクラッシュする問題を修正しました。
-- **Grok Build** は従来のリクエストが失敗したときに統合 CLI から利用枠を読み取ります。**Qoder** は組織に所属していない場合も個人クレジットを表示します。
-- Antigravity を閉じていても、Token Monitor の再起動後にサブスクリプションでローカルの **Antigravity** アカウントを選べます。
-- **Windows 10** のウィジェットでアクリルを使用した際に角が暗くなる問題を修正しました。
-- 別の端末で同じサービスにログインしていないか無効にしている場合も、オフライン端末の最後の**利用枠**に「データが古い」と表示します。
-- リクエストの所要時間が記録された **Oh My Pi** セッションに、リアルタイムのトークン速度を表示します。
-- 使用量が更新されると、macOS のデスクトップウィジェットも自動で更新されます。
+- **Linux のローカルアカウントスキャン:** `secret-tool` 実行前に AppImage の `LD_LIBRARY_PATH` と `APPDIR` を除去し、Linux ACP の `account` 属性に対応しました。`GEMINI_HOME` の `~/` 展開や `XDG_CONFIG_HOME`・リモートサーバープロファイル（`~/.antigravity-server`、`~/.vscode-server`）のスキャンも追加し、D-Bus Secret Service が利用できない場合は重複チェックを短絡します。
+- **Windows のローカルアカウントスキャン:** `%APPDATA%` 未設定時に `USERPROFILE\AppData\Roaming` へフォールバックし、実行中プロセスの `--user-data-dir`、カスタムのポータブルパス、実行中の WSL ディストリビューションの認証情報を検出します。ロックされた `state.vscdb`（`-wal`/`-shm` を含む）は一時スナップショットへコピーして読み取り、`antigravity-acp@gemini` 資格情報エントリも認識します。
+- **トークンの重複排除とフォールバック:** 古い `.bak` バックアップが新しいトークンを上書きしたり失敗件数を増やしたりしないようアクティブな認証情報ソースを優先し、非互換の Gemini CLI `oauth_creds.json` を除外しました。ユーザー情報取得に失敗した場合は JWT `id_token` またはローカルのメールヒントへフォールバックします。
+- **空のスキャン結果の通知:** ローカル IDE / CLI スキャンでアカウントが見つからない場合や検出された認証情報がすべて検証に失敗した場合に、無言で成功扱いせず分かりやすい多言語メッセージと診断警告を表示します。
 <!-- app-update-notes:ja:end -->
 
 ## ダウンロード
 
-- **Windows インストーラー** — [Token-Monitor-Setup-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-Setup-0.119.0.exe)（推奨）
-- **Windows ポータブル版** — [Token-Monitor-0.119.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0.exe)（インストール不要）
-- **Linux amd64** — [Token-Monitor-0.119.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.119.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.0/Token-Monitor-0.119.0-x86_64.AppImage)
+- **Windows インストーラー** — [Token-Monitor-Setup-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-Setup-0.119.1.exe)（推奨）
+- **Windows ポータブル版** — [Token-Monitor-0.119.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1.exe)（インストール不要）
+- **Linux amd64** — [Token-Monitor-0.119.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.119.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.119.1/Token-Monitor-0.119.1-x86_64.AppImage)
 
 </details>
 
