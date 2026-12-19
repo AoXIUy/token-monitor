@@ -39,8 +39,9 @@ test('conversation switch defaults on, preserves saved off and is shown for Host
   state.settings.sessionConversationsEnabled = false;
   sync();
   assert.equal(els.sessionConversationsInput.checked, false);
+  const defaultsSource = fs.readFileSync(path.join(root, 'src/electron/settings/defaults.mts'), 'utf8');
   const main = fs.readFileSync(path.join(root, 'src/electron/main.js'), 'utf8');
-  assert.match(main, /sessionConversationsEnabled: parseBoolean\(process\.env\.TOKEN_MONITOR_SESSION_CONVERSATIONS, true\)/);
+  assert.match(defaultsSource, /sessionConversationsEnabled: parseBoolean\(env\.TOKEN_MONITOR_SESSION_CONVERSATIONS, true\)/);
   assert.match(main, /sessionConversations: settings\.sessionConversationsEnabled !== false/);
 });
 

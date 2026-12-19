@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const { normalizeViewPatch, readViewPreferences } = require('../../src/electron/settings/viewPreferences.mts');
+const { desktopSettings } = require('../fixtures/desktopSettings');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 
@@ -27,6 +29,7 @@ function dashboardWindowFixture(platform = 'win32', settings = {}) {
   const displays = [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }];
   const boundsTimers = new Map();
   const liveRateSends = [];
+  const pluginVisibility = [];
   class Window extends EventEmitter {
     constructor({ x = 40, y = 50, width, height }) {
       super();
@@ -76,6 +79,8 @@ function dashboardWindowFixture(platform = 'win32', settings = {}) {
   }
   const context = vm.createContext({
     dashboardWindow: null, dashboardWindowReady: false, mainWindow: null, lastRendererStatsFingerprint: null,
+    idleHeapCollector: null, latestStats: null,
+    rendererSnapshots: require('../../src/electron/statsPublisher').createRendererSnapshots({ source: () => 1 }),
     pendingDashboardWindowBounds: null,
     BrowserWindow: Window, process: { platform }, path, __dirname: path.join(rootDir, 'src', 'electron'),
     screen: {
@@ -93,24 +98,27 @@ function dashboardWindowFixture(platform = 'win32', settings = {}) {
     windowsAppliedBackdrop: win => backdrops.get(win) || 'transparent',
     windowsBackdropFallback: () => false,
     nativeBlurEnabled: (source = settings) => source.systemGlass !== false,
-    ...require('../../src/electron/windowBehavior'),
+    ...require('../../src/electron/windowPresentation.mts'),
     attachNativeMaterialVisibility() {}, syncNativeMaterialVisibility() {},
+    normalizeDashboardBackdrop: require('../../src/electron/settings/dashboard.mts').normalizeDashboardBackdrop,
     isLiquidGlassBackdrop: require('../../src/electron/macBackdropMode').isLiquidGlassBackdrop,
     liquidGlassStyle: require('../../src/electron/macBackdropMode').liquidGlassStyle,
     liquidGlassTint: require('../../src/electron/macBackdropMode').liquidGlassTint,
     nativeTheme: {}, floatingBubbleState: {},
     ...require('../../src/electron/renderer/themePresets'),
+    pluginRuntime: { refreshWindowVisibility: win => pluginVisibility.push(win.isVisible() && !win.isMinimized()) },
     limitsHistoryController: null, settings,
     isAllowedExternalUrl: () => false, console: { log() {} },
     ipcMain: { on: (name, handler) => handlers.set(name, handler) }
   });
   const main = read('src', 'electron', 'main.js');
-  vm.runInContext(main.slice(main.indexOf('const DEFAULT_WINDOW ='), main.indexOf('const ZOOM_LIMITS ='))
+  vm.runInContext(main.slice(main.indexOf('const DEFAULT_WINDOW ='), main.indexOf('const HUB_MODE_VALUES ='))
     + main.slice(main.indexOf('function isBoundsOnScreen('), main.indexOf('let persistBoundsTimer'))
     + main.slice(main.indexOf('function displayForBounds('), main.indexOf('function displayForPoint('))
     + main.slice(main.indexOf('function persistWindowBounds('), main.indexOf('function collapseFloatingBubble(')), context);
-  vm.runInContext(main.slice(main.indexOf('function normalizeDashboardBackdrop('), main.indexOf('function withHistoryPreview(')), context);
-  vm.runInContext(main.slice(main.indexOf('function dashboardStatsPushWanted()'), main.indexOf('function statsHistoryRevision('))
+  vm.runInContext(main.slice(main.indexOf('function dashboardMaterialSettings('), main.indexOf('function withHistoryPreview(')), context);
+  vm.runInContext(main.slice(main.indexOf('function releaseRendererSnapshots('), main.indexOf('function hibernateMainWindow('))
+    + main.slice(main.indexOf('function dashboardStatsPushWanted()'), main.indexOf('function statsHistoryRevision('))
     + main.slice(main.indexOf('function sendDesktopLiveRatesToDashboard()'), main.indexOf('function updateDesktopLiveRate('))
     + main.slice(main.indexOf('function discardFailedDashboardWindow('), main.indexOf('async function getDashboardHistory(')), context);
   vm.runInContext(main.slice(main.indexOf("ipcMain.on('dashboard:ready'"), main.indexOf("ipcMain.on('dashboard:minimize'")), context);
@@ -122,7 +130,7 @@ function dashboardWindowFixture(platform = 'win32', settings = {}) {
   });
   vm.runInContext(main.slice(main.indexOf('const rendererCrashReloadAt ='), main.indexOf('// Every quit route')), context);
   return {
-    windows, backdrops, displays, liveRateSends, open: () => context.createDashboardWindow(),
+    context, windows, backdrops, displays, liveRateSends, pluginVisibility, open: () => context.createDashboardWindow(),
     setLiveRate(speed) { context.dashboardLiveRates = { all: { sample: { speed }, history: [] }, devices: {} }; },
     applyNativeMaterial: () => context.applyNativeMaterial(),
     applyWindowBehavior: win => context.applyDashboardWindowBehavior(win),
@@ -146,6 +154,21 @@ function dashboardWindowFixture(platform = 'win32', settings = {}) {
     }
   };
 }
+
+test('Dashboard only retires the shared snapshot history when it closes as the last reader', () => {
+  const { open, context } = dashboardWindowFixture('darwin');
+  const stats = { periods: {} };
+  const { id } = context.rendererSnapshots.stamp(stats, {}).snapshot;
+  context.mainWindow = { isDestroyed: () => false };
+  open().close();
+  assert.equal(context.rendererSnapshots.get(id, 1), stats);
+  context.mainWindow = null;
+  const last = open();
+  last.hide();
+  assert.equal(context.rendererSnapshots.get(id, 1), stats);
+  last.close();
+  assert.equal(context.rendererSnapshots.get(id, 1), null);
+});
 
 test('Dashboard delivers its cached live rate on ready, show and restore', () => {
   const fixture = dashboardWindowFixture();
@@ -182,7 +205,10 @@ test('Dashboard rechecks visibility when macOS emits show before the window beco
   win.emit('show');
   assert.deepEqual(sentRates(), [30], 'an early native show event leaves delivery pending');
   win.visible = true;
+  const checks = fixture.pluginVisibility.length;
   fixture.runTimers(50);
+  assert.equal(fixture.pluginVisibility.length, checks + 1);
+  assert.equal(fixture.pluginVisibility.at(-1), true);
   assert.deepEqual(sentRates(), [30, 40], 'the latest reading is delivered without a new usage update');
 
   win.hide();
@@ -444,7 +470,7 @@ test('fixed ranges request existing per-device History without changing ingest',
 
 test('dashboard history is gated by the historyEnabled setting', () => {
   const main = read('src', 'electron', 'main.js');
-  assert.match(main, /historyEnabled:\s*true/);
+  assert.equal(desktopSettings().historyEnabled, true);
   assert.match(main, /historyEnabled:\s*parseBoolean\(patch\.historyEnabled[\s\S]*?,\s*false\)/);
   assert.match(read('src', 'electron', 'historySource.js'), /historyEnabled === false/);
   assert.equal(usageConfigFromSettings({ historyEnabled: true }).historyEnabled, true);
@@ -456,7 +482,7 @@ test('agent history collection defaults to enabled, matching the widget', () => 
   const agent = read('src', 'agent', 'agent.js');
   const envExample = read('.env.example');
   const configDoc = read('docs', 'configuration.md');
-  assert.match(agent, /TOKEN_MONITOR_HISTORY_ENABLED,\s*true\)/);
+  assert.match(agent, /TOKEN_MONITOR_HISTORY_ENABLED \?\? preferences\.history,\s*true\)/);
   assert.doesNotMatch(envExample, /TOKEN_MONITOR_HISTORY_ENABLED=0/);
   assert.match(configDoc, /TOKEN_MONITOR_HISTORY_ENABLED=/);
 });
@@ -1022,12 +1048,12 @@ test('an in-flight Dashboard refresh preserves a hidden invalidation for restore
 });
 
 test('heatmap metric preserves the legacy cost default and normalizes settings', () => {
-  const main = read('src', 'electron', 'main.js');
   const js = read('src', 'electron', 'renderer', 'dashboard', 'dashboard.js');
   const html = read('src', 'electron', 'renderer', 'dashboard', 'dashboard.html');
-  assert.match(main, /heatmapMetric:\s*'cost'/);
-  assert.match(main, /merged\.heatmapMetric = normalizeHeatmapMetric\(merged\.heatmapMetric\)/);
-  assert.match(main, /normalizedPatch\.heatmapMetric = normalizeHeatmapMetric\(patch\.heatmapMetric, settings\.heatmapMetric\)/);
+  assert.equal(desktopSettings().heatmapMetric, 'cost');
+  const { preferences } = readViewPreferences({ heatmapMetric: 'tokens' }, desktopSettings());
+  assert.equal(preferences.heatmapMetric, 'tokens');
+  assert.equal(normalizeViewPatch({ heatmapMetric: 'bad' }, preferences).heatmapMetric, 'tokens');
   assert.match(js, /computeHeatmapIntensities\(state\.history\?\.daily \|\| \[\]\)/);
   assert.match(js, /heatmapMetric:\s*'cost'/);
   assert.match(html, /class="seg-btn active" data-val="cost" aria-pressed="true"/);
@@ -1041,8 +1067,6 @@ test('Home configures heatmap color in Settings while keeping token tooltips', (
   assert.match(app, /saveSettings\(\{ heatmapMetric: metric \}\)/);
   // Activity reuses the nested list and settings rows the other Home modules use.
   const activity = app.slice(app.indexOf('function renderHomeActivitySettings('), app.indexOf('function renderLimitsViewSettingsList('));
-  assert.match(app, /data-home-activity-tooltip-count[^\n]*formatCompact\(Number\(cell\.dataset\.t/);
-  assert.match(app, /data-home-activity-tooltip-label[^\n]*textContent = 'tokens'/);
   assert.doesNotMatch(app, /home-heatmap-metric/);
   assert.match(activity, /wrap\.className = 'settings-nested-list'/);
   assert.match(activity, /label\.className = 'settings-item'/);
@@ -1162,10 +1186,8 @@ test('main forwards live stats:push snapshots to a ready visible dashboard windo
     getLimitsHistoryStore: () => ({ record() {} }),
     limitsHistoryController: null,
     migrateCodexAdditionalLimits() {},
-    rendererSnapshots: { stamp: (_orig, copy) => ({ ...copy, snapshot: { id: 1, source: 1 } }) },
-    rendererStats: (s) => s,
-    buildStatsDelta: () => ({ delta: { patched: true }, fingerprint: 'fp-1' }),
-    fingerprintStats: () => 'fp-1',
+    ...require('../../src/electron/statsDelivery.mts'),
+    rendererSnapshots: require('../../src/electron/statsPublisher').createRendererSnapshots({ source: () => 1 }),
     scheduleMacWidgetSnapshot() {},
     pluginRuntime: null,
     updateEdgeDockCells() {},
@@ -1175,10 +1197,14 @@ test('main forwards live stats:push snapshots to a ready visible dashboard windo
     sendMainWindowEvent() {}
   };
   vm.runInNewContext(main.slice(main.indexOf('function sendPush('), main.indexOf('function statsHistoryRevision(')), context);
+  context.sendPush({ event: 'stats', data: { stats: { periods: { today: { totalTokens: 40 } } } } });
+  const first = sentMain.shift()[1].data.stats.snapshot;
+  assert.deepEqual(sentDashboard.shift()[1].data.stats.snapshot, first);
   context.sendPush({ event: 'stats', data: { stats: { periods: { today: { totalTokens: 42 } }, historyRevision: 'rev-1' } } });
 
   assert.equal(sentMain.length, 1);
-  assert.ok(sentMain[0][1].data.statsDelta, 'main window receives statsDelta');
+  assert.deepEqual(sentMain[0][1].data.statsDelta.baseSnapshot, first);
+  assert.deepEqual(sentMain[0][1].data.statsDelta.snapshot, sentDashboard[0][1].data.stats.snapshot);
   assert.equal(sentDashboard.length, 1);
   assert.equal(sentDashboard[0][0], 'stats:push');
   assert.equal(sentDashboard[0][1].data.stats.periods.today.totalTokens, 42, 'dashboard receives full stats payload, never main-relative statsDelta');
@@ -1198,7 +1224,8 @@ test('dashboard tooltips stay anchored above pointer and survive live renderNow 
   const renderNowBody = /function renderNow\(\)\s*\{([\s\S]*?)\n\}\n\nconst dashboardRenderScheduler/.exec(js);
   assert.ok(renderNowBody, 'renderNow exists');
   assert.doesNotMatch(renderNowBody[1], /\bhideTooltip\(\)/, 'live refreshes must not unconditionally dismiss active hover tooltips');
-  assert.match(css, /\.dash-tooltip\s*\{[^}]*backdrop-filter:\s*blur\(28px\)/);
+  const shared = read('src', 'electron', 'renderer', 'styles.css');
+  assert.match(shared, /\.tm-ui-tooltip,\s*\.dash-tooltip\s*\{[^}]*backdrop-filter:\s*blur\(28px\)/);
   assert.match(css, /\.seg-indicator\s*\{/);
   assert.match(js, /function syncSegIndicator/);
 
@@ -1373,7 +1400,7 @@ test('dashboard hero removes redundant streak, aligns borderless active status, 
   assert.doesNotMatch(listAnimBody[0], /translateY\(5px\)/);
 
   // Provider icons stay monochrome while progress bars / limit meters keep brand colors.
-  assert.match(css, /\.dash-shell \.row-icon:not\(\.dash-brand-mark\)/);
+  assert.match(css, /\.dash-shell \.row-icon:not\(\.dash-brand-mark, \.tm-ui-mark\)/);
   assert.doesNotMatch(js, /class="[^"]*\brow-icon\b[^"]*"\s+data-c="/);
   assert.doesNotMatch(js, /class="\$\{escapeHtml\(acc\.iconClass\)\}"\s+data-c="/);
   assert.doesNotMatch(js, /els\.drawerIcon\.style\.color\s*=\s*displayColor/);
@@ -3748,6 +3775,7 @@ test('dashboard Trends and device selector recover to All Devices when selected 
     deviceRateTrackers: new Map(),
     activeHover: null,
     heatmapMotionGeneration: 0,
+    dashboardPlugins: null,
     lastRenderedTab: 'trends',
     currentLiveRatesByDevice: () => ({}),
     isSyncedSessionPagesLoaded: () => false,
@@ -5320,7 +5348,6 @@ test('2D heatmap assigns one tab stop across recorded dates and retains the sele
 test('Live Flow configures sync/stagger flowMode and applies workspace-gradient and flowPhase via CSSOM without inline style', () => {
   const js = read('src', 'electron', 'renderer', 'dashboard', 'dashboard.js');
   const html = read('src', 'electron', 'renderer', 'dashboard', 'dashboard.html');
-  const mainJs = read('src', 'electron', 'main.js');
   const props = new Map();
   const makeNode = (attr, value) => ({
     attributes: new Map([[attr, value]]),
@@ -5357,16 +5384,7 @@ test('Live Flow configures sync/stagger flowMode and applies workspace-gradient 
   assert.equal(topoLate.startTime, 0);
   assert.equal(other.startTime, 800);
 
-  assert.match(mainJs, /dashboardFlowMode:\s*'sync'/);
-  const start = mainJs.indexOf('function normalizeDashboardFlowMode(');
-  const end = mainJs.indexOf('\nfunction normalizeDashboardPeriods(', start);
-  const ctx = {};
-  vm.runInNewContext(mainJs.slice(start, end), ctx);
-  assert.equal(ctx.normalizeDashboardFlowMode('stagger'), 'stagger');
-  assert.equal(ctx.normalizeDashboardFlowMode('sync'), 'sync');
-  assert.equal(ctx.normalizeDashboardFlowMode('unexpected'), 'sync');
-  assert.equal(ctx.normalizeDashboardFlowMode(undefined), 'sync');
-
+  assert.equal(desktopSettings().dashboardFlowMode, 'sync');
   assert.match(html, /<select id="dashFlowMode">[\s\S]*?<option value="sync"[^>]*>[\s\S]*?<option value="stagger"[^>]*>/);
 });
 

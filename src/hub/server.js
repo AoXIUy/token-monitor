@@ -3046,9 +3046,8 @@ function createHub({
   };
 }
 
-if (require.main === module) {
+function standaloneOptions(args, defaultDatabase = DEFAULT_DATABASE) {
   loadDotEnv();
-  const args = parseArgs(process.argv.slice(2));
   if (args.persistIntervalMs === true || (typeof args.persistIntervalMs === 'string' && !args.persistIntervalMs.trim())) {
     console.error('Hub failed to start: --persistIntervalMs requires a numeric value');
     process.exit(1);
@@ -3073,7 +3072,7 @@ if (require.main === module) {
   const host = String(args.host || process.env.TOKEN_MONITOR_HOST || '0.0.0.0');
   const staleAfterMs = Number(args.staleAfterMs || process.env.TOKEN_MONITOR_STALE_AFTER_MS || DEFAULT_STALE_AFTER_MS);
   const persistIntervalMs = Number(args.persistIntervalMs ?? process.env.TOKEN_MONITOR_PERSIST_INTERVAL_MS ?? 0);
-  const dataFile = String(args.dataFile || process.env.TOKEN_MONITOR_DATA_FILE || DEFAULT_DATABASE);
+  const dataFile = String(args.dataFile || process.env.TOKEN_MONITOR_DATA_FILE || defaultDatabase);
 
   const syncSessionTitles = syncSessionTitlesEnabled(args.syncSessionTitles ?? args['sync-session-titles'] ?? process.env.TOKEN_MONITOR_SYNC_SESSION_TITLES);
   const sessionConversations = syncSessionTitlesEnabled(args.sessionConversations ?? args['session-conversations'] ?? process.env.TOKEN_MONITOR_SESSION_CONVERSATIONS);
@@ -3097,31 +3096,46 @@ if (require.main === module) {
     process.exit(1);
   }
 
+  return {
+    port,
+    deployment: 'standalone',
+    host,
+    secret,
+    readSecret,
+    ingestSecret,
+    adminSecret,
+    allowInsecureLocalNoAuth,
+    allowRemoteAdmin,
+    allowedHosts,
+    trustedProxies,
+    tls: tlsCli,
+    requireTls: tlsCli.requireTls,
+    staleAfterMs,
+    dataFile,
+    syncSessionTitles,
+    sessionConversations,
+    approvalAlerts,
+    persistIntervalMs,
+    reportsDir,
+    ...(reportsArg !== undefined ? { reports: reportsArg } : {})
+  };
+}
+
+function runStandalone(args, defaultDatabase) {
+  const options = standaloneOptions(args, defaultDatabase);
+  const {
+    port,
+    dataFile,
+    persistIntervalMs,
+    secret,
+    readSecret,
+    ingestSecret,
+    adminSecret,
+    allowInsecureLocalNoAuth
+  } = options;
   let hub;
   try {
-    hub = createHub({
-      port,
-      deployment: 'standalone',
-      host,
-      secret,
-      readSecret,
-      ingestSecret,
-      adminSecret,
-      allowInsecureLocalNoAuth,
-      allowRemoteAdmin,
-      allowedHosts,
-      trustedProxies,
-      tls: tlsCli,
-      requireTls: tlsCli.requireTls,
-      staleAfterMs,
-      dataFile,
-      syncSessionTitles,
-      sessionConversations,
-      approvalAlerts,
-      persistIntervalMs,
-      reportsDir,
-      ...(reportsArg !== undefined ? { reports: reportsArg } : {})
-    });
+    hub = createHub(options);
   } catch (error) {
     console.error(`Hub failed to start: ${error.message}`);
     process.exit(1);
@@ -3161,4 +3175,14 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createHub, createOpenClawEndpointSurface, resolveBindHost, isLoopbackHost, validateDeviceId };
+if (require.main === module) runStandalone(parseArgs(process.argv.slice(2)));
+
+module.exports = {
+  createHub,
+  createOpenClawEndpointSurface,
+  resolveBindHost,
+  isLoopbackHost,
+  validateDeviceId,
+  runStandalone,
+  standaloneOptions
+};

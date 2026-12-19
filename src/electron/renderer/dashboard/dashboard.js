@@ -49,7 +49,6 @@ const els = {
   minBtn: document.getElementById('minBtn'),
   closeBtn: document.getElementById('closeBtn'),
   tabsContainer: document.querySelector('.dash-tabs'),
-  tabs: Array.from(document.querySelectorAll('.dash-tab')),
   trendsPane: document.getElementById('trendsPane'),
   activityPane: document.getElementById('activityPane'),
   subscriptionsPane: document.getElementById('subscriptionsPane'),
@@ -471,10 +470,15 @@ function syncSegIndicator(container, { animate = true } = {}) {
     indicator.classList.remove('is-ready');
     return;
   }
+  const width = `${active.offsetWidth}px`;
+  const transform = `translate3d(${active.offsetLeft}px, 0px, 0px)`;
+  // A resize notification can arrive during a slide. Do not cancel a transition
+  // that is already heading to the correct position.
+  if (indicator.classList.contains('is-ready') && indicator.style.width === width && indicator.style.transform === transform) return;
   const instant = !animate || prefersReducedMotion() || !indicator.classList.contains('is-ready');
   if (instant) indicator.classList.add('is-instant');
-  indicator.style.width = `${active.offsetWidth}px`;
-  indicator.style.transform = `translate3d(${active.offsetLeft}px, 0, 0)`;
+  indicator.style.width = width;
+  indicator.style.transform = transform;
   indicator.classList.add('is-ready');
   if (instant) {
     void indicator.offsetWidth;
@@ -1727,36 +1731,24 @@ function renderVelocity(overview) {
       svg = els.velocitySpark.querySelector('svg.dash-vel-svg');
     }
     const pts = vel.points || [];
-    const lineD = pts.length > 1
-      ? pts.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' ')
-      : '';
     const lastPt = pts.at(-1);
-    const areaD = lineD && lastPt
-      ? `${lineD} L${lastPt.x.toFixed(2)},59 L${pts[0].x.toFixed(2)},59 Z`
-      : '';
-    const areaEl = svg?.querySelector('.dash-velocity-area');
-    const lineEl = svg?.querySelector('.dash-velocity-line');
-    const haloEl = svg?.querySelector('.dash-velocity-endpoint-halo');
-    const dotEl = svg?.querySelector('.dash-velocity-endpoint');
-    areaEl?.setAttribute('d', areaD);
-    lineEl?.setAttribute('d', lineD);
+    const halo = svg.querySelector('.dash-velocity-endpoint-halo');
+    const circle = svg.querySelector('.dash-velocity-endpoint');
+    circle.setAttribute('opacity', lastPt ? '1' : '0');
+    halo.setAttribute('opacity', lastPt && live ? '0.25' : '0');
     if (lastPt) {
-      const cx = lastPt.x.toFixed(2);
-      const cy = lastPt.y.toFixed(2);
-      dotEl?.setAttribute('cx', cx);
-      dotEl?.setAttribute('cy', cy);
-      dotEl?.setAttribute('opacity', '1');
-      if (live) {
-        haloEl?.setAttribute('cx', cx);
-        haloEl?.setAttribute('cy', cy);
-        haloEl?.setAttribute('opacity', '0.25');
-      } else {
-        haloEl?.setAttribute('opacity', '0');
+      for (const marker of [circle, halo]) {
+        marker.setAttribute('cx', '144');
+        marker.setAttribute('cy', lastPt.y.toFixed(2));
       }
-    } else {
-      dotEl?.setAttribute('opacity', '0');
-      haloEl?.setAttribute('opacity', '0');
     }
+    window.TokenMonitorLiveRateCard.updatePlot(svg, {
+      mode: vel.rateMode, points: pts, scope: state.selectedDeviceId
+    }, {
+      now: Date.now(), live, animate: !prefersReducedMotion(), circle, halo,
+      path: svg.querySelector('.dash-velocity-line'),
+      area: svg.querySelector('.dash-velocity-area')
+    });
   }
 
   if (els.velocityModels) {
@@ -4718,10 +4710,11 @@ function renderNow() {
   const hasHistory = (state.history?.daily || []).length > 0 || (state.history?.monthly || []).length > 0;
   const accountingStatus = overview?.hero.accountingStatus;
   const hasStats = accountingStatus === 'ready' || accountingStatus === 'partial';
-  els.empty.classList.toggle('hidden', hasHistory || hasStats || state.tab === 'subscriptions' || state.tab === 'trends');
+  els.empty.classList.toggle('hidden', hasHistory || hasStats || state.tab !== 'activity');
   els.trendsPane.classList.toggle('hidden', state.tab !== 'trends');
   els.activityPane.classList.toggle('hidden', state.tab !== 'activity');
   els.subscriptionsPane?.classList.toggle('hidden', state.tab !== 'subscriptions');
+  dashboardPlugins?.sync();
   if (els.periodSelect) {
     const periodOff = state.tab === 'subscriptions';
     els.periodSelect.classList.toggle('is-off', periodOff);
@@ -4756,7 +4749,7 @@ function renderNow() {
       ? overview.dailyLedger
       : modelApi.buildDailyLedger(projected, state.stackBy);
     renderDailyLedger({ dailyLedger }, state.stackBy, selection);
-  } else {
+  } else if (state.tab === 'activity') {
     renderActivity(overview, cardRateSamples);
   }
 
@@ -4768,7 +4761,7 @@ function renderNow() {
       : state.tab === 'trends'
         ? els.trendsPane.querySelectorAll('.dash-trends-open, .dash-ledger-open')
         : els.activityPane.querySelectorAll('.dash-hero-band, .dash-visual-band, .dash-cards, .dash-lower-band');
-    animateSectionReveal(targets);
+    if (!state.tab.startsWith('plugin:')) animateSectionReveal(targets);
   }
 
   refreshActiveHover();
@@ -5672,15 +5665,17 @@ document.addEventListener('pointerdown', (ev) => {
 
 els.stage?.addEventListener('scroll', hideTooltip, { passive: true });
 
-els.tabs.forEach((tab) => tab.addEventListener('click', () => {
+els.tabsContainer.addEventListener('click', event => {
+  const tab = event.target.closest('.dash-tab[data-tab]');
+  if (!tab) return;
   if (state.tab === tab.dataset.tab) return;
   hideTooltip();
   state.tab = tab.dataset.tab;
   state.motion = 'entry';
-  els.tabs.forEach((x) => x.classList.toggle('active', x === tab));
+  syncSegmentSelection(els.tabsContainer.querySelectorAll('[data-tab]'), 'tab', state.tab);
   syncSegIndicator(els.tabsContainer);
   render();
-}));
+});
 
 function updateTrendSelection() {
   hideTooltip();
@@ -6385,4 +6380,5 @@ function handleDashboardFocus() {
 
 window.addEventListener('focus', handleDashboardFocus);
 
-boot();
+let dashboardPlugins = null;
+boot().then(() => { dashboardPlugins = window.createDashboardPlugins?.({ state, t, syncSegIndicator }); });

@@ -326,7 +326,7 @@ function resolveHubAgent(caCertPem, AgentCtor, useCache) {
  *   AgentCtor?: any,
  *   undiciFetchImpl?: typeof undiciFetch
  * }} [options]
- * @returns {((input: string | URL, init?: Record<string, any>) => Promise<any>) & {
+ * @returns {((input: string | URL | Request, init?: Record<string, any>) => Promise<any>) & {
  *   caFingerprintSha256: string,
  *   destroy: () => Promise<void>
  * }}
@@ -360,11 +360,15 @@ function createHubClientFetch(options = {}) {
   }
 
   /**
-   * @param {string | URL} input
+   * @param {string | URL | Request} input
    * @param {Record<string, any>} [init]
    */
   async function hubFetch(input, init = {}) {
-    const urlStr = typeof input === 'string' ? input : String(input);
+    const urlStr = typeof input === 'string'
+      ? input
+      : (input instanceof URL
+        ? input.href
+        : (typeof input?.url === 'string' ? input.url : String(input)));
     let parsed;
     try {
       parsed = new URL(urlStr);

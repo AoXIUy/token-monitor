@@ -4,6 +4,9 @@ const { createApprovalBridge } = require('./approvalBridge');
 const { createApprovalClient } = require('./approvalClient');
 const { ensureApprovalHookLauncher } = require('./approvalHooks');
 
+/**
+ * @param {{ dataDir?: string, onError?: (error: Error) => void, onAlertSent?: (alert: any, result: any) => any }} [options]
+ */
 function createApprovalAlertRuntime({ dataDir, onError, onAlertSent } = {}) {
   let epoch = 0;
   let binding = '';
@@ -21,6 +24,9 @@ function createApprovalAlertRuntime({ dataDir, onError, onAlertSent } = {}) {
     return activeBridge ? activeBridge.stop() : Promise.resolve();
   }
 
+  /**
+   * @param {{ enabled?: boolean, hubUrl?: string, secret?: string, deviceId?: string, localOnly?: boolean }} [options]
+   */
   function reconcile({ enabled, hubUrl, secret = '', deviceId, localOnly = false } = {}) {
     const isLocalOnly = Boolean(localOnly);
     const active = Boolean(enabled && (isLocalOnly || (hubUrl && deviceId)));

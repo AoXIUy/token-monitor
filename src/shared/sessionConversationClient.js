@@ -27,6 +27,17 @@ function readConversationInWorker(query, { signal, wslScanEnabled = false, optio
   });
 }
 
+/**
+ * @param {{
+ *   hubUrl: string,
+ *   secret: string,
+ *   deviceId: string,
+ *   fetchFn?: typeof fetch,
+ *   read?: typeof readConversationInWorker,
+ *   wslScanEnabled?: boolean,
+ *   retryMs?: number
+ * }} [options]
+ */
 function createSessionConversationClient({ hubUrl, secret, deviceId, fetchFn = fetch,
   read = readConversationInWorker, wslScanEnabled = false, retryMs = 3000 } = {}) {
   const controller = new AbortController();

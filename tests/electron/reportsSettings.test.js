@@ -636,10 +636,11 @@ this.syncReportIntegrationsFromSettings = syncReportIntegrationsFromSettings;`,
 }
 
 test('main.js and preload.js wire report settings, hub options, and IPC channels', () => {
-  assert.match(mainSource, /reportsEnabled: parseBoolean\(process\.env\.TOKEN_MONITOR_REPORTS_ENABLED, false\)/);
-  assert.match(mainSource, /reportsDaily: parseBoolean\(process\.env\.TOKEN_MONITOR_REPORTS_DAILY, true\)/);
-  assert.match(mainSource, /reportsWeekly: parseBoolean\(process\.env\.TOKEN_MONITOR_REPORTS_WEEKLY, true\)/);
-  assert.match(mainSource, /reportsMonthly: parseBoolean\(process\.env\.TOKEN_MONITOR_REPORTS_MONTHLY, true\)/);
+  const defaultsSource = fs.readFileSync(path.join(__dirname, '../../src/electron/settings/defaults.mts'), 'utf8');
+  assert.match(defaultsSource, /reportsEnabled: parseBoolean\(env\.TOKEN_MONITOR_REPORTS_ENABLED, false\)/);
+  assert.match(defaultsSource, /reportsDaily: parseBoolean\(env\.TOKEN_MONITOR_REPORTS_DAILY, true\)/);
+  assert.match(defaultsSource, /reportsWeekly: parseBoolean\(env\.TOKEN_MONITOR_REPORTS_WEEKLY, true\)/);
+  assert.match(defaultsSource, /reportsMonthly: parseBoolean\(env\.TOKEN_MONITOR_REPORTS_MONTHLY, true\)/);
   assert.match(mainSource, /reports:\s*\{\s*enabled:\s*settings\.reportsEnabled === true/);
   assert.match(mainSource, /reportsDir:\s*settings\.reportsDir \|\| ''/);
   assert.match(mainSource, /embeddedHub\?\.hub\?\.setReportConfig\?\.\(reportsConfigFromSettings\(settings\)\)/);

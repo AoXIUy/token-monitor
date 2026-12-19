@@ -127,7 +127,7 @@ test('main window limitsToolsBar hides in every non-limits path and limits-tool-
   const renderAppFn = extractFunction(app, 'function renderAppContent(', '\nfunction setStatus(');
   const pluginBranch = renderAppFn.slice(renderAppFn.indexOf('if (pluginPage)'), renderAppFn.indexOf('if (!state.stats)'));
   assert.match(pluginBranch, /els\.limitsToolsBar/);
-  const elseBranch = renderAppFn.slice(renderAppFn.lastIndexOf('} else {'));
+  const elseBranch = renderAppFn.slice(renderAppFn.lastIndexOf('\n  } else {'));
   assert.match(elseBranch, /els\.limitsToolsBar\?\.classList\.add\('hidden'\)/);
 });
 
