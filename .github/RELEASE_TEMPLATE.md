@@ -3,58 +3,17 @@
 ## What's changed
 
 <!-- app-update-notes:en:start -->
-### Added
-
-- **First-launch setup** guides new installs through language, detected tools, appearance and collection frequency. Existing installs skip it. Open it again from Settings → General → Advanced → Replay setup.
-- **Gemini** limits show the 5-hour and weekly Gemini app limits from a pasted browser cookie, with support for multiple Google accounts.
-- **Hermes Agent** limits show Nous Portal plan allowances and credit balance using the existing Hermes sign-in.
-- **Dashboard plugins** can add cards to Overview and pages to the top-level tab bar. Confirm each placement, then reorder cards and pages or set a card to half or full width.
-- **Model Intelligence** is an optional official Dashboard plugin. Compare model scores and API prices, filter by budget, and estimate costs for your own token mix.
-- **Plugin UI kit** gives plugin authors app-styled controls, model and provider icons, and usage queries for every Dashboard period.
-- **Token Monitor CLI** runs the Agent, the Hub or both from the `token-monitor-cli` npm package, with an interactive terminal dashboard. From a checkout, use `npm run tm`.
-
-### Changed
-
-- **Agent and desktop app** on the same computer share one collector. Quit one before starting the other.
-- **Cursor** asks for macOS Keychain access only after you turn on its switch, which is off by default. When the desktop sign-in is encrypted, settings explain how to add the account with a browser cookie.
-
-### Improved
-
-- **Live rate charts** in the Dashboard, the widget hover card and Edge Dock move smoothly between readings and fit the time axis to recent activity.
-- Lower CPU use for the macOS menu bar live rate and Live scans on Apple silicon. Lower memory use for Codex history scans, Edge Dock, Notch and the idle widget.
-- The **Cloudflare Worker** writes fewer rows for each live update after you redeploy it.
-- Usage costs use digit grouping everywhere they appear, such as `$1,234.50`.
-
 ### Fixed
 
-- **Claude Code** sessions stay running while a background subagent is still working.
-- **Claude** limits show the even-pace tick on Home and the Dashboard.
-- **Claude Code** usage from compressed transcripts is counted.
-- **Claude Code** sessions from a custom scan path, such as a second config folder, show their titles and open in Session Detail.
-- **Codex** Work usage includes tasks run from the ChatGPT desktop Chat and Work tabs when local Work collection is on.
-- **Codex** accounts can be added on Windows when only the standalone `codex.exe` is installed.
-- **GitHub Copilot** sign-in uses the network proxy setting.
-- **MiMo** Console accounts work again after the Console moved to mimo.mi.com. Paste a new cookie to sign in again.
-- **Cursor** usage includes Billing V2 history since October 1, 2026 when Cursor provides it.
-- **Muse** and **Antigravity** limits on Home match the Limits card instead of showing notes as reset times.
-- **Limits** accounts can be renamed to an email address. With **Mask account emails** on, the name is masked like other account emails.
-- **Zed** Agent threads count new usage on the day it happens. **Qoder** requests no longer count cached input twice.
-- **Smart collection** keeps the saved collection frequency and no longer skips activity after another tool refreshes. Usage written while the app starts appears without waiting for the hourly scan.
-- **Subscriptions** keep local records when two devices first connect to the same Hub. An invalid Hub reply no longer clears the list.
-- On the **Hub**, Today and Month usage for a tool that a device stops tracking roll over at that device's local midnight.
-- **Plugins** stay on Home and other main pages after closing Settings, and plugin artwork is centered in Settings.
-- The **Floating Bubble** no longer shakes while being dragged on Windows.
-- The **Activity** heatmap on Home returns to the selected week after resizing.
-- **Live Flow** in the Dashboard keeps status icons aligned beside long session titles.
-- Local **Reasonix** sessions no longer keep a stale running indicator.
-- Home modules in Settings no longer jump after being dropped into place.
+- **AGY CLI transactional account switching:** Snapshots pre-switch system keyring (`gemini:antigravity` and `gemini:antigravity-unified`) and isolated AGY CLI file (`~/.gemini/antigravity-cli/antigravity-oauth-token`) state, waits for both parallel writes to settle, and restores and verifies the original credentials whenever either write or read-back check fails so the active account indicator and stored credentials stay consistent.
+- **Rollback failure warning & auto-switch pause:** When a failed AGY CLI switch cannot restore a modified credential store, surfaces localized warnings naming the affected credential targets, records the inconsistency across restarts, and automatically pauses auto-switching until a clean manual switch succeeds.
 <!-- app-update-notes:en:end -->
 ## Download
 
-- **Windows Installer** — [Token-Monitor-Setup-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-Setup-0.120.0.exe) (recommended)
-- **Windows Portable** — [Token-Monitor-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0.exe) (no install required)
-- **Linux amd64** — [Token-Monitor-0.120.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.120.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-x86_64.AppImage)
+- **Windows Installer** — [Token-Monitor-Setup-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-Setup-0.120.1.exe) (recommended)
+- **Windows Portable** — [Token-Monitor-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1.exe) (no install required)
+- **Linux amd64** — [Token-Monitor-0.120.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.120.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-x86_64.AppImage)
 
 <details>
 <summary><strong>First launch and other notes</strong></summary>
@@ -63,7 +22,7 @@
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.120.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.120.0-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.120.1-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.120.1-x86_64.AppImage` then run it.
 
 ### Other notes
 
@@ -82,59 +41,18 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 ## 更新内容
 
 <!-- app-update-notes:zh:start -->
-### 新增
-
-- **首次启动引导：** 新安装时依次设置语言、识别本机工具、选择外观和采集频率。已有安装不会显示，可在“设置 → 常规 → 高级 → 重新启动引导”中再次打开。
-- **Gemini 额度：** 粘贴浏览器 Cookie 后显示 Gemini 应用的 5 小时和每周额度，并支持多个 Google 账户。
-- **Hermes Agent 额度：** 沿用 Hermes 已有的登录，显示 Nous Portal 方案额度和余额。
-- **仪表板插件：** 插件可在“总览”中添加卡片，也可在顶部标签栏添加独立页面。逐一确认位置后，可调整卡片和页面顺序，并把卡片设为半宽或全宽。
-- **模型评测：** 新增可选的官方仪表板插件，可比较模型评分和 API 价格、按预算筛选，并按自己的 Token 构成估算费用。
-- **插件 UI 组件：** 为插件作者提供与应用一致的控件、模型和服务商图标，并支持按任意仪表板时间范围查询用量。
-- **Token Monitor CLI：** 通过 npm 包 `token-monitor-cli` 运行 Agent、Hub 或两者，并提供交互式终端仪表板。从源码运行时使用 `npm run tm`。
-
-### 变更
-
-- **Agent 与桌面应用：** 同一台电脑上共用一个采集器，启动其中一个前请先退出另一个。
-- **Cursor：** 只有打开对应开关后才会请求 macOS 钥匙串权限，该开关默认关闭。桌面登录信息已加密时，设置中会说明如何改用浏览器 Cookie 添加账户。
-
-### 改进
-
-- **实时速率图表：** 仪表板、主窗口悬停卡片和侧边栏中的图表会在读数之间平滑移动，时间轴也会按近期活动自动调整。
-- **资源占用：** 降低 macOS 菜单栏实时速率和 Apple 芯片上实时追踪扫描的 CPU 占用，并降低 Codex 历史扫描、侧边栏、刘海和闲置主窗口的内存占用。
-- **Cloudflare Worker：** 重新部署后，每次实时更新写入的行数更少。
-- **费用显示：** 各处显示的用量费用都会使用千位分隔符，例如 `$1,234.50`。
-
 ### 修复
 
-- **Claude Code 会话：** 后台子代理仍在运行时，会话会继续显示为进行中。
-- **Claude 额度：** 主页和仪表板会显示匀速使用刻度。
-- **Claude Code 用量：** 压缩的对话记录也会计入用量。
-- **Claude Code 自定义路径：** 来自自定义扫描路径（例如第二个配置文件夹）的会话会显示标题，并可打开会话详情。
-- **Codex Work 用量：** 开启本地 Work 采集后，会包含从 ChatGPT 桌面版“聊天”和“Work”标签页运行的任务。
-- **Codex 账户：** 在 Windows 上只安装独立版 `codex.exe` 时也能添加账户。
-- **GitHub Copilot 登录：** 登录时会使用网络代理设置。
-- **MiMo：** Console 迁移到 mimo.mi.com 后，账户可重新使用。粘贴新的 Cookie 即可重新登录。
-- **Cursor 用量：** 在 Cursor 提供数据时，会包含 2026 年 10 月 1 日以来的 Billing V2 历史用量。
-- **Muse 和 Antigravity 额度：** 主页的显示与额度卡片一致，不再把说明文字当作重置时间。
-- **额度账号：** 账号名称可以改为邮箱地址。开启**遮罩账号 Email** 后，该名称会和其他账号邮箱一样被遮罩。
-- **Zed 与 Qoder 用量：** Zed Agent 对话的新用量计入实际发生的日期。Qoder 请求不再重复计算缓存输入。
-- **智能采集：** 会保留已保存的采集频率，其他工具刷新后也不再漏掉活动。应用启动期间写入的用量无需等到每小时扫描即可显示。
-- **订阅：** 两台设备首次连接同一个 Hub 时会保留本地记录，Hub 返回无效内容时也不会清空列表。
-- **Hub：** 设备停止追踪某个工具后，该工具的今日和本月用量会按该设备的本地午夜切换。
-- **插件：** 关闭设置后，插件会继续显示在主页和其他主页面中，设置中的插件图标也已居中。
-- **悬浮小窗：** 在 Windows 上拖动时不再抖动。
-- **活动热力图：** 调整主页宽度后会回到所选的那一周。
-- **实时流向：** 会话标题较长时，状态图标仍保持对齐。
-- **Reasonix 会话：** 本地会话不再残留过期的运行中标记。
-- **主页模块设置：** 在设置中拖放主页模块后不再跳动。
+- **AGY CLI 事务性账号切换回滚：** 在写入前记录系统钥匙串（`gemini:antigravity` 与 `gemini:antigravity-unified`）及隔离 CLI 凭据文件（`~/.gemini/antigravity-cli/antigravity-oauth-token`）的原状态，等待两项并发写入全部结束后再执行回读校验；任一写入失败或回读不匹配时自动恢复并验证原状态，确保管理器活动账户与本地凭据始终一致。
+- **回滚失败告警与自动切换熔断：** 当异常故障导致凭据回滚无法完成时，在界面明确提示具体可能不一致的凭据位置（系统钥匙串 / 统一钥匙串 / AGY CLI 凭据文件），跨重启保留风险提示并自动暂停自动切换，直至手动切换修复成功。
 <!-- app-update-notes:zh:end -->
 
 ## 下载
 
-- **Windows 安装版** — [Token-Monitor-Setup-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-Setup-0.120.0.exe)（推荐）
-- **Windows 便携版** — [Token-Monitor-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0.exe)（免安装）
-- **Linux amd64** — [Token-Monitor-0.120.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.120.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-x86_64.AppImage)
+- **Windows 安装版** — [Token-Monitor-Setup-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-Setup-0.120.1.exe)（推荐）
+- **Windows 便携版** — [Token-Monitor-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1.exe)（免安装）
+- **Linux amd64** — [Token-Monitor-0.120.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.120.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-x86_64.AppImage)
 
 <details>
 <summary><strong>首次启动与其他说明</strong></summary>
@@ -143,7 +61,7 @@ Tokscale is bundled with this app and updated through Token Monitor releases. Se
 
 **Windows:** Unsigned fork executables; Windows may show an unknown publisher warning.
 
-**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.120.0-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.120.0-x86_64.AppImage` then run it.
+**Linux:** `.deb`: `sudo apt install ./Token-Monitor-0.120.1-amd64.deb`; AppImage: `chmod +x Token-Monitor-0.120.1-x86_64.AppImage` then run it.
 
 ### 其他说明
 
@@ -158,7 +76,7 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ---
 
 <details>
-<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.119.3...v0.120.0">v0.119.3...v0.120.0</a></summary>
+<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.120.0...v0.120.1">v0.120.0...v0.120.1</a></summary>
 
 <!-- github-generated-release-notes -->
 
@@ -175,59 +93,18 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ## 更新內容
 
 <!-- app-update-notes:zh-TW:start -->
-### 新增
-
-- **首次啟動引導：** 新安裝時依序設定語言、偵測本機工具、選擇外觀與採集頻率。既有安裝不會顯示，可在「設定 → 一般 → 進階 → 重新啟動引導」再次開啟。
-- **Gemini 額度：** 貼上瀏覽器 Cookie 後顯示 Gemini 應用程式的 5 小時與每週額度，並支援多個 Google 帳號。
-- **Hermes Agent 額度：** 沿用 Hermes 既有的登入，顯示 Nous Portal 方案額度與餘額。
-- **儀表板外掛：** 外掛可在「總覽」加入卡片，也可在頂部分頁列加入獨立頁面。逐一確認位置後，可調整卡片與頁面順序，並將卡片設為半寬或全寬。
-- **模型評測：** 新增可選的官方儀表板外掛，可比較模型評分與 API 價格、依預算篩選，並依自己的 Token 組成估算費用。
-- **外掛 UI 元件：** 為外掛作者提供與應用程式一致的控制項、模型與服務商圖示，並支援依任何儀表板時間範圍查詢用量。
-- **Token Monitor CLI：** 透過 npm 套件 `token-monitor-cli` 執行 Agent、Hub 或兩者，並提供互動式終端機儀表板。從原始碼執行時使用 `npm run tm`。
-
-### 變更
-
-- **Agent 與桌面應用程式：** 同一台電腦上共用一個採集器，啟動其中一個前請先結束另一個。
-- **Cursor：** 只有開啟對應開關後才會要求 macOS 鑰匙圈權限，此開關預設關閉。桌面登入資訊已加密時，設定中會說明如何改用瀏覽器 Cookie 加入帳號。
-
-### 改進
-
-- **即時速度圖表：** 儀表板、主視窗懸停卡片與側邊欄中的圖表會在讀數之間平順移動，時間軸也會依近期活動自動調整。
-- **資源使用：** 降低 macOS 選單列即時速度與 Apple 晶片上即時追蹤掃描的 CPU 使用量，並降低 Codex 歷史掃描、側邊欄、瀏海與閒置主視窗的記憶體用量。
-- **Cloudflare Worker：** 重新部署後，每次即時更新寫入的列數更少。
-- **費用顯示：** 各處顯示的用量費用都會使用千位分隔符號，例如 `$1,234.50`。
-
 ### 修復
 
-- **Claude Code 會話：** 背景子代理仍在執行時，會話會繼續顯示為進行中。
-- **Claude 額度：** 主頁與儀表板會顯示均速使用刻度。
-- **Claude Code 用量：** 壓縮的對話紀錄也會計入用量。
-- **Claude Code 自訂路徑：** 來自自訂掃描路徑（例如第二個設定資料夾）的會話會顯示標題，並可開啟會話詳情。
-- **Codex Work 用量：** 開啟本機 Work 採集後，會包含從 ChatGPT 桌面版「聊天」與「Work」分頁執行的任務。
-- **Codex 帳號：** 在 Windows 上只安裝獨立版 `codex.exe` 時也能加入帳號。
-- **GitHub Copilot 登入：** 登入時會使用網路代理設定。
-- **MiMo：** Console 遷移至 mimo.mi.com 後，帳號可重新使用。貼上新的 Cookie 即可重新登入。
-- **Cursor 用量：** 在 Cursor 提供資料時，會包含 2026 年 10 月 1 日以來的 Billing V2 歷史用量。
-- **Muse 與 Antigravity 額度：** 主頁的顯示與額度卡片一致，不再把說明文字當成重設時間。
-- **額度帳號：** 帳號名稱可以改為 Email 地址。開啟**遮罩帳號 Email** 後，此名稱會和其他帳號 Email 一樣被遮罩。
-- **Zed 與 Qoder 用量：** Zed Agent 對話的新用量會計入實際發生的日期。Qoder 請求不再重複計算快取輸入。
-- **智慧採集：** 會保留已儲存的採集頻率，其他工具重新整理後也不再漏掉活動。應用程式啟動期間寫入的用量不必等到每小時掃描即可顯示。
-- **訂閱：** 兩台裝置首次連接同一個 Hub 時會保留本機紀錄，Hub 回傳無效內容時也不會清空清單。
-- **Hub：** 裝置停止追蹤某個工具後，該工具的今日與本月用量會依該裝置的本地午夜切換。
-- **外掛：** 關閉設定後，外掛會繼續顯示在主頁與其他主要頁面，設定中的外掛圖示也已置中。
-- **懸浮小窗：** 在 Windows 上拖曳時不再抖動。
-- **活動熱力圖：** 調整主頁寬度後會回到所選的那一週。
-- **即時流向：** 會話標題較長時，狀態圖示仍保持對齊。
-- **Reasonix 會話：** 本機會話不再殘留過期的執行中標記。
-- **主頁模組設定：** 在設定中拖放主頁模組後不再跳動。
+- **AGY CLI 交易式帳號切換回滾：** 在寫入前先記錄系統鑰匙圈（`gemini:antigravity` 與 `gemini:antigravity-unified`）及隔離 CLI 憑據檔案（`~/.gemini/antigravity-cli/antigravity-oauth-token`）的原狀態，等待兩項並行寫入全部完成後再執行回讀校驗；任一寫入失敗或回讀不符時自動還原並驗證原狀態，確保管理器活動帳號與本機憑據一致。
+- **回滾失敗告警與自動切換熔斷：** 當異常故障導致憑據回滾無法完成時，於介面明確提示可能不一致的憑據位置（系統鑰匙圈 / 統一鑰匙圈 / AGY CLI 憑據檔案），跨重啟保留風險提示並自動暫停自動切換，直至手動切換修復成功。
 <!-- app-update-notes:zh-TW:end -->
 
 ## 下載
 
-- **Windows 安裝版** — [Token-Monitor-Setup-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-Setup-0.120.0.exe)（推薦）
-- **Windows 便攜版** — [Token-Monitor-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0.exe)（免安裝）
-- **Linux amd64** — [Token-Monitor-0.120.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.120.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-x86_64.AppImage)
+- **Windows 安裝版** — [Token-Monitor-Setup-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-Setup-0.120.1.exe)（推薦）
+- **Windows 便攜版** — [Token-Monitor-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1.exe)（免安裝）
+- **Linux amd64** — [Token-Monitor-0.120.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.120.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-x86_64.AppImage)
 
 </details>
 
@@ -239,59 +116,18 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ## 업데이트 내용
 
 <!-- app-update-notes:ko:start -->
-### 추가
-
-- **첫 실행 설정:** 새로 설치하면 언어, 감지된 도구, 외관, 수집 빈도를 차례로 설정합니다. 기존 설치에는 표시되지 않으며 설정 → 일반 → 고급 → 설정 다시 보기에서 다시 열 수 있습니다.
-- **Gemini 한도:** 브라우저 쿠키를 붙여 넣으면 Gemini 앱의 5시간 및 주간 한도를 표시하며, 여러 Google 계정을 지원합니다.
-- **Hermes Agent 한도:** Hermes에 이미 로그인된 계정으로 Nous Portal 요금제 한도와 크레딧 잔액을 표시합니다.
-- **대시보드 플러그인:** 플러그인이 개요에 카드를, 상단 탭 막대에 페이지를 추가할 수 있습니다. 위치를 하나씩 확인한 뒤 카드와 페이지 순서를 바꾸고 카드 너비를 절반 또는 전체로 정할 수 있습니다.
-- **모델 평가:** 선택 설치하는 공식 대시보드 플러그인입니다. 모델 점수와 API 가격을 비교하고, 예산으로 거르고, 내 토큰 구성으로 비용을 추정할 수 있습니다.
-- **플러그인 UI 키트:** 플러그인 작성자가 앱과 같은 스타일의 컨트롤, 모델 및 공급자 아이콘을 쓰고, 모든 대시보드 기간으로 사용량을 조회할 수 있습니다.
-- **Token Monitor CLI:** npm 패키지 `token-monitor-cli`로 Agent, Hub 또는 둘 다를 실행하고 대화형 터미널 대시보드를 볼 수 있습니다. 소스 체크아웃에서는 `npm run tm`을 사용하세요.
-
-### 변경
-
-- **Agent와 데스크톱 앱:** 같은 컴퓨터에서 하나의 수집기를 함께 씁니다. 하나를 시작하기 전에 다른 하나를 종료하세요.
-- **Cursor:** 스위치를 켠 경우에만 macOS 키체인 접근을 요청하며, 이 스위치는 기본적으로 꺼져 있습니다. 데스크톱 로그인 정보가 암호화되어 있으면 설정에서 브라우저 쿠키로 계정을 추가하는 방법을 안내합니다.
-
-### 개선
-
-- **실시간 속도 차트:** 대시보드, 위젯 호버 카드, 가장자리 도크의 차트가 측정값 사이를 부드럽게 이동하고 최근 활동에 맞춰 시간 축을 조정합니다.
-- **리소스 사용:** macOS 메뉴 막대의 실시간 속도와 Apple 실리콘의 실시간 감시 스캔에서 CPU 사용량을 줄였습니다. Codex 기록 스캔, 가장자리 도크, 노치, 유휴 위젯의 메모리 사용량도 줄였습니다.
-- **Cloudflare Worker:** 다시 배포하면 실시간 업데이트마다 쓰는 행 수가 줄어듭니다.
-- **비용 표시:** 사용 비용이 표시되는 모든 곳에 `$1,234.50`처럼 천 단위 구분 기호를 표시합니다.
-
 ### 수정
 
-- **Claude Code 세션:** 백그라운드 하위 에이전트가 작업 중이면 세션이 계속 진행 중으로 표시됩니다.
-- **Claude 한도:** 홈과 대시보드에 균등 사용 눈금을 표시합니다.
-- **Claude Code 사용량:** 압축된 대화 기록의 사용량도 집계합니다.
-- **Claude Code 사용자 지정 경로:** 사용자 지정 스캔 경로(예: 두 번째 설정 폴더)의 세션에 제목이 표시되고 세션 상세를 열 수 있습니다.
-- **Codex Work 사용량:** 로컬 Work 수집을 켜면 ChatGPT 데스크톱의 채팅 및 Work 탭에서 실행한 작업도 포함합니다.
-- **Codex 계정:** Windows에 독립 실행형 `codex.exe`만 설치되어 있어도 계정을 추가할 수 있습니다.
-- **GitHub Copilot 로그인:** 로그인할 때 네트워크 프록시 설정을 사용합니다.
-- **MiMo:** Console이 mimo.mi.com으로 옮겨진 뒤에도 계정을 다시 사용할 수 있습니다. 새 쿠키를 붙여 넣어 다시 로그인하세요.
-- **Cursor 사용량:** Cursor가 데이터를 제공하면 2026년 10월 1일 이후의 Billing V2 기록을 포함합니다.
-- **Muse와 Antigravity 한도:** 홈 표시가 한도 카드와 같아져 안내 문구를 초기화 시간으로 보여 주지 않습니다.
-- **한도 계정:** 계정 이름을 이메일 주소로 바꿀 수 있습니다. **계정 이메일 가리기**를 켜면 다른 계정 이메일처럼 이 이름도 가려집니다.
-- **Zed와 Qoder 사용량:** Zed Agent 대화의 새 사용량은 실제로 사용한 날짜에 집계됩니다. Qoder 요청은 캐시 입력을 두 번 세지 않습니다.
-- **스마트 수집:** 저장한 수집 빈도를 유지하고, 다른 도구를 새로 고친 뒤에도 활동을 놓치지 않습니다. 앱이 시작되는 동안 기록된 사용량은 매시간 스캔을 기다리지 않고 표시됩니다.
-- **구독:** 두 기기가 처음으로 같은 Hub에 연결해도 로컬 기록을 유지합니다. Hub가 잘못된 응답을 보내도 목록이 비워지지 않습니다.
-- **Hub:** 기기가 추적을 중단한 도구의 오늘 및 이번 달 사용량은 해당 기기의 현지 자정에 넘어갑니다.
-- **플러그인:** 설정을 닫은 뒤에도 홈과 다른 주요 화면에 계속 표시되며, 설정의 플러그인 아이콘이 가운데에 정렬됩니다.
-- **플로팅 버블:** Windows에서 드래그할 때 더 이상 흔들리지 않습니다.
-- **활동 히트맵:** 홈 너비를 바꾼 뒤에도 선택한 주로 돌아갑니다.
-- **실시간 흐름:** 세션 제목이 길어도 상태 아이콘이 정렬된 상태를 유지합니다.
-- **Reasonix 세션:** 로컬 세션에 오래된 실행 중 표시가 남지 않습니다.
-- **홈 모듈 설정:** 설정에서 홈 모듈을 끌어다 놓은 뒤 더 이상 튀지 않습니다.
+- **AGY CLI 트랜잭션 계정 전환 롤백:** 쓰기 전에 시스템 키링(`gemini:antigravity` 및 `gemini:antigravity-unified`)과 격리된 AGY CLI 자격 증명 파일(`~/.gemini/antigravity-cli/antigravity-oauth-token`)의 이전 상태를 기록하고 두 병렬 쓰기가 모두 끝날 때까지 대기하며, 쓰기 또는 재읽기 검증 실패 시 원래 상태를 복원·검증하여 활성 계정과 저장된 자격 증명의 일관성을 보장합니다.
+- **롤백 실패 경고 및 자동 전환 일시 중지:** 예외적인 오류로 자격 증명 롤백을 완료할 수 없을 때 불일치 가능성이 있는 자격 증명 위치(시스템 키링 / 통합 키링 / AGY CLI 자격 증명 파일)를 명확히 안내하고, 재시작 후에도 경고를 유지하며 수동 전환이 성공할 때까지 자동 전환을 자동으로 일시 중지합니다.
 <!-- app-update-notes:ko:end -->
 
 ## 다운로드
 
-- **Windows 설치 버전** — [Token-Monitor-Setup-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-Setup-0.120.0.exe) (권장)
-- **Windows 포터블 버전** — [Token-Monitor-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0.exe) (설치 필요 없음)
-- **Linux amd64** — [Token-Monitor-0.120.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.120.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-x86_64.AppImage)
+- **Windows 설치 버전** — [Token-Monitor-Setup-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-Setup-0.120.1.exe) (권장)
+- **Windows 포터블 버전** — [Token-Monitor-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1.exe) (설치 필요 없음)
+- **Linux amd64** — [Token-Monitor-0.120.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.120.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-x86_64.AppImage)
 
 </details>
 
@@ -303,59 +139,18 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ## 更新内容
 
 <!-- app-update-notes:ja:start -->
-### 追加
-
-- **初回セットアップ:** 新規インストール時に、言語、検出したツール、外観、収集頻度を順に設定できます。既存のインストールでは表示されず、設定 → 一般 → 詳細 → ガイドを再表示から開き直せます。
-- **Gemini の上限:** ブラウザの Cookie を貼り付けると、Gemini アプリの 5 時間と週ごとの上限を表示します。複数の Google アカウントに対応しています。
-- **Hermes Agent の上限:** Hermes のログインをそのまま使い、Nous Portal のプラン上限とクレジット残高を表示します。
-- **ダッシュボードのプラグイン:** プラグインが概要にカードを、上部のタブバーにページを追加できます。配置をひとつずつ確認したあと、カードやページを並べ替え、カードの幅を半分または全幅に設定できます。
-- **モデル評価:** 任意で追加できる公式のダッシュボードプラグインです。モデルの評価と API 料金を比較し、予算で絞り込み、自分のトークン構成で費用を見積もれます。
-- **プラグイン UI キット:** プラグイン作者は、アプリと同じスタイルのコントロール、モデルとプロバイダーのアイコン、すべてのダッシュボード期間での使用量の取得を利用できます。
-- **Token Monitor CLI:** npm パッケージ `token-monitor-cli` で Agent、Hub、またはその両方を実行し、対話型のターミナルダッシュボードで確認できます。ソースから実行する場合は `npm run tm` を使います。
-
-### 変更
-
-- **Agent とデスクトップアプリ:** 同じコンピューターでは収集機能を共有します。一方を起動する前に、もう一方を終了してください。
-- **Cursor:** macOS キーチェーンへのアクセスは、専用のスイッチをオンにした場合にのみ求めます。スイッチは既定でオフです。デスクトップのログイン情報が暗号化されている場合は、ブラウザの Cookie でアカウントを追加する方法を設定に表示します。
-
-### 改善
-
-- **リアルタイム速度のグラフ:** ダッシュボード、ウィジェットのホバーカード、エッジドックのグラフが読み取り値の間をなめらかに動き、最近のアクティビティに合わせて時間軸を調整します。
-- **リソース使用量:** macOS メニューバーのリアルタイム速度と、Apple シリコンでのリアルタイム監視スキャンの CPU 使用量を減らしました。Codex の履歴スキャン、エッジドック、ノッチ、アイドル時のウィジェットのメモリ使用量も減らしました。
-- **Cloudflare Worker:** 再デプロイ後は、リアルタイム更新ごとの書き込み行数が少なくなります。
-- **費用の表示:** 使用料金は、表示されるすべての場所で `$1,234.50` のように桁区切りで表示されます。
-
 ### 修正
 
-- **Claude Code のセッション:** バックグラウンドのサブエージェントが作業中の間は、セッションを実行中として表示し続けます。
-- **Claude の上限:** ホームとダッシュボードに均等ペースの目盛りを表示します。
-- **Claude Code の使用量:** 圧縮された会話記録の使用量も集計します。
-- **Claude Code のカスタムパス:** カスタムスキャンパス（2 つ目の設定フォルダなど）のセッションにタイトルが表示され、セッション詳細を開けます。
-- **Codex Work の使用量:** ローカルの Work 収集がオンの場合、ChatGPT デスクトップの「チャット」と「Work」タブで実行したタスクも含めます。
-- **Codex のアカウント:** Windows でスタンドアロンの `codex.exe` だけがインストールされている場合も、アカウントを追加できます。
-- **GitHub Copilot のログイン:** ログイン時にネットワークのプロキシ設定を使います。
-- **MiMo:** Console が mimo.mi.com に移転した後もアカウントを使えるようになりました。新しい Cookie を貼り付けて再ログインしてください。
-- **Cursor の使用量:** Cursor がデータを提供している場合、2026 年 10 月 1 日以降の Billing V2 の履歴を含めます。
-- **Muse と Antigravity の上限:** ホームの表示が上限カードと一致し、説明文をリセット時刻として表示しなくなりました。
-- **上限のアカウント:** アカウント名をメールアドレスに変更できます。**アカウントメールをマスク**をオンにすると、ほかのアカウントのメールと同じようにマスクされます。
-- **Zed と Qoder の使用量:** Zed Agent の会話の新しい使用量は、実際に使った日に集計されます。Qoder のリクエストでキャッシュ入力を二重に数えなくなりました。
-- **スマート収集:** 保存した収集頻度を保ち、ほかのツールの更新後もアクティビティを見落とさなくなりました。アプリの起動中に書き込まれた使用量は、1 時間ごとのスキャンを待たずに表示されます。
-- **サブスクリプション:** 2 台の端末が同じ Hub に初めて接続しても、ローカルの記録を保持します。Hub から無効な応答が返っても一覧は消えません。
-- **Hub:** 端末が追跡をやめたツールの今日と今月の使用量は、その端末の現地時刻の午前 0 時に切り替わります。
-- **プラグイン:** 設定を閉じた後もホームやほかの主要な画面に表示され続け、設定のプラグインアイコンも中央に配置されます。
-- **フローティングバブル:** Windows でドラッグ中に揺れなくなりました。
-- **アクティビティのヒートマップ:** ホームの幅を変えた後も、選択していた週に戻ります。
-- **ライブフロー:** セッション名が長くても、状態アイコンの位置がずれません。
-- **Reasonix のセッション:** ローカルセッションに古い実行中の表示が残らなくなりました。
-- **ホームモジュールの設定:** 設定でホームモジュールをドロップした後に表示が跳ねなくなりました。
+- **AGY CLI トランザクション型アカウント切り替えロールバック:** 書き込み前にシステムキーリング（`gemini:antigravity` および `gemini:antigravity-unified`）と分離された AGY CLI 認証情報ファイル（`~/.gemini/antigravity-cli/antigravity-oauth-token`）の元の状態を記録し、両方の並列書き込みが完了するまで待機したうえで読み戻し検証を行い、失敗時は元の状態を復元・検証してアクティブアカウントと保存済み認証情報の整合性を保ちます。
+- **ロールバック失敗時の警告と自動切り替え一時停止:** 異常終了により認証情報のロールバックを完了できない場合、不整合の可能性がある対象（システムキーリング / 統合キーリング / AGY CLI 認証情報ファイル）を画面に明示し、再起動後も警告を保持して手動切り替えが成功するまで自動切り替えを自動一時停止します。
 <!-- app-update-notes:ja:end -->
 
 ## ダウンロード
 
-- **Windows インストーラー** — [Token-Monitor-Setup-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-Setup-0.120.0.exe)（推奨）
-- **Windows ポータブル版** — [Token-Monitor-0.120.0.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0.exe)（インストール不要）
-- **Linux amd64** — [Token-Monitor-0.120.0-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-amd64.deb)
-- **Linux x86_64 AppImage** — [Token-Monitor-0.120.0-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.0/Token-Monitor-0.120.0-x86_64.AppImage)
+- **Windows インストーラー** — [Token-Monitor-Setup-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-Setup-0.120.1.exe)（推奨）
+- **Windows ポータブル版** — [Token-Monitor-0.120.1.exe](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1.exe)（インストール不要）
+- **Linux amd64** — [Token-Monitor-0.120.1-amd64.deb](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-amd64.deb)
+- **Linux x86_64 AppImage** — [Token-Monitor-0.120.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-x86_64.AppImage)
 
 </details>
 
