@@ -588,6 +588,32 @@ function formatSlotLabel(slot) {
   return translated !== key ? translated : String(slot || '').toUpperCase();
 }
 
+function formatInconsistentCredentialTargets(targets) {
+  const items = Array.isArray(targets) ? targets : [];
+  const labels = [];
+  for (const rawTarget of items) {
+    const targetId = String(rawTarget || '').trim();
+    if (!targetId) continue;
+    let label = targetId;
+    if (targetId === 'keyring') label = t('agManager.credTarget.keyring');
+    else if (targetId === 'unified_keyring') label = t('agManager.credTarget.unified_keyring');
+    else if (targetId === 'cli_file') label = t('agManager.credTarget.cli_file');
+    if (!labels.includes(label)) labels.push(label);
+  }
+  return labels.join(', ');
+}
+
+function formatSwitchFailureMessage(res) {
+  if (res?.rollbackFailed && Array.isArray(res?.inconsistentTargets) && res.inconsistentTargets.length > 0) {
+    const targets = formatInconsistentCredentialTargets(res.inconsistentTargets);
+    const error = String(res.primaryError || res.error || t('agManager.toast.switchFailed'));
+    return res.autoSwitchPaused
+      ? t('agManager.toast.switchRollbackFailedPaused', { error, targets })
+      : t('agManager.toast.switchRollbackFailed', { error, targets });
+  }
+  return res?.error || t('agManager.toast.switchFailed');
+}
+
 function formatCompactTimestamp(rawTs) {
   const num = Number(rawTs || 0);
   if (!Number.isFinite(num) || num <= 0) return '';
@@ -785,10 +811,18 @@ function renderSummaryAndControls() {
   if (autoSwitchOn) {
     metaNodes.push(makeMetaItem(selectionMode === 'weighted' ? t('agManager.autoSwitchMetaWeighted') : t('agManager.autoSwitchMetaAuto'), 'on'));
   }
+  if (mgr.credentialInconsistency && Array.isArray(mgr.credentialInconsistency.inconsistentTargets) && mgr.credentialInconsistency.inconsistentTargets.length > 0) {
+    metaNodes.push(makeMetaItem(t('agManager.meta.credentialInconsistency', {
+      targets: formatInconsistentCredentialTargets(mgr.credentialInconsistency.inconsistentTargets)
+    }), 'warn'));
+  }
   if (mgr.lastAutoSwitch?.ok && mgr.lastAutoSwitch?.toEmail) {
     metaNodes.push(makeMetaItem(t('agManager.lastAutoSwitchMeta', { email: mgr.lastAutoSwitch.toEmail })));
   } else if (mgr.lastAutoSwitch && mgr.lastAutoSwitch.ok === false && mgr.lastAutoSwitch.error) {
-    metaNodes.push(makeMetaItem(t('agManager.autoSwitchHistoryFailed', { error: mgr.lastAutoSwitch.error }), 'warn'));
+    const errText = mgr.lastAutoSwitch.rollbackFailed
+      ? formatSwitchFailureMessage(mgr.lastAutoSwitch)
+      : mgr.lastAutoSwitch.error;
+    metaNodes.push(makeMetaItem(t('agManager.autoSwitchHistoryFailed', { error: errText }), 'warn'));
   }
   if (mgr.lastRefreshAt > 0) {
     let timeStr;
@@ -829,7 +863,12 @@ function renderSummaryAndControls() {
             target: latestAuto.target || 'auto'
           }));
     } else if (latestAuto?.error) {
-      showToast(t('agManager.toast.autoSwitchFailed', { error: latestAuto.error }), true);
+      showToast(
+        latestAuto.rollbackFailed
+          ? formatSwitchFailureMessage(latestAuto)
+          : t('agManager.toast.autoSwitchFailed', { error: latestAuto.error }),
+        true
+      );
     }
   }
 
@@ -1782,7 +1821,7 @@ function renderAccountCard(acc, activeAccounts) {
           ? t('agManager.toast.switchOkResumed', { email: acc.email, target: res.target, mode: res.mode, count: resumedCount })
           : t('agManager.toast.switchSuccess', { email: acc.email, target: res.target, mode: res.mode }));
       } else {
-        showToast(res?.error || t('agManager.toast.switchFailed'), true);
+        showToast(formatSwitchFailureMessage(res), true);
       }
     } catch (err) {
       showToast(err?.message || t('agManager.toast.switchFailed'), true);
@@ -2544,7 +2583,7 @@ function wireEvents() {
           ? t('agManager.toast.switchBestOkResumed', { target: res.target, mode: res.mode, count: resumedCount })
           : t('agManager.toast.switchBestOk', { target: res.target, mode: res.mode }));
       } else {
-        showToast(res?.error || t('agManager.toast.switchFailed'), true);
+        showToast(formatSwitchFailureMessage(res), true);
       }
     } catch (err) {
       showToast(err?.message || t('agManager.toast.switchFailed'), true);

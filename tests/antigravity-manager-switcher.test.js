@@ -1168,3 +1168,160 @@ test('Antigravity 2.40+ unified keyring sync, Linux AppImage env sanitization, a
   assert.equal(switcher.requiresUnifiedClassicFullRestart('agy', false, '2.40.0', true, true), false);
   assert.equal(switcher.requiresUnifiedClassicFullRestart('classic', false, null, false, true), true);
 });
+
+test('AGY CLI switch snapshots original state, awaits parallel writes, and rolls back + verifies on write or read-back failure', async (t) => {
+  const { setTimeout: delay } = require('node:timers/promises');
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const { createAntigravityManagerService } = require('../src/electron/antigravityManager');
+
+  const makeToken = (name) => ({
+    email: `${name}@example.test`,
+    accessToken: `ya29.test.${name}`,
+    refreshToken: `1//test-${name}`,
+    expiryTimestamp: Math.floor(Date.now() / 1000) + 3600
+  });
+
+  // 1. Consistent state across success, missing secret-tool, verification mismatch, file write error, and slow sibling write race
+  for (const mode of ['success', 'missing-secret-tool', 'verification-mismatch', 'file-write-error', 'slow-file-race']) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `agm-agy-tx-${mode}-`));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const baseDir = path.join(root, 'store');
+    const geminiDir = path.join(root, '.gemini');
+    const store = createAntigravityManagerStore({ baseDir });
+    const a = store.upsertAccount({ email: makeToken('A').email }, makeToken('A'));
+    const b = store.upsertAccount({ email: makeToken('B').email }, makeToken('B'));
+    store.setActiveAccount('agy', a.id);
+    fileCredentials.writeAgyCliCredentials(makeToken('A'), { geminiDir });
+    const cliPath = path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+
+    let ring = makeToken('A');
+    /** @type {Record<string, any>} */
+    const deps = {
+      platform: 'linux',
+      home: root,
+      geminiDir,
+      env: { HOME: root, PATH: root },
+      keyring: {
+        writeToSystemKeyringAsync: async (val) => {
+          if (mode === 'slow-file-race') {
+            await delay(5);
+            throw new Error('keyring locked');
+          }
+          ring = val;
+        },
+        readFromSystemKeyringAsync: async () => (mode === 'verification-mismatch' ? makeToken('A') : ring)
+      },
+      deviceProfile: {
+        getStoragePath: () => null,
+        readDeviceProfileAsync: async () => null,
+        generateDeviceProfile: () => ({})
+      }
+    };
+
+    const oldPath = process.env.PATH;
+    if (mode === 'missing-secret-tool') {
+      process.env.PATH = root;
+      delete deps.keyring;
+    }
+    if (mode === 'file-write-error') {
+      deps.fileCredentials = {
+        writeAgyCliCredentialsAsync: async () => {
+          throw new Error('EACCES');
+        }
+      };
+    } else if (mode === 'slow-file-race') {
+      deps.fileCredentials = {
+        writeAgyCliCredentialsAsync: async (payload, opts) => {
+          await delay(45);
+          return await fileCredentials.writeAgyCliCredentialsAsync(payload, opts);
+        }
+      };
+    }
+
+    const svc = createAntigravityManagerService({
+      baseDir,
+      switcherDeps: deps,
+      fetch: async () => {
+        throw new Error('unexpected fetch');
+      }
+    });
+
+    try {
+      const result = await svc.switchAccountTo(b.id, 'agy');
+      await delay(60);
+      const expectedLabel = mode === 'success' ? 'B' : 'A';
+      assert.equal(result.ok, mode === 'success', `unexpected ok for ${mode}`);
+      const activeId = svc.getState().activeAccounts.agy;
+      const selected = activeId === a.id ? 'A' : (activeId === b.id ? 'B' : 'unknown');
+      assert.equal(selected, expectedLabel, `manager active slot mismatch for ${mode}`);
+
+      const fileRt = JSON.parse(fs.readFileSync(cliPath, 'utf8')).token.refresh_token;
+      const fileOwner = fileRt === makeToken('A').refreshToken ? 'A' : (fileRt === makeToken('B').refreshToken ? 'B' : 'unknown');
+      assert.equal(fileOwner, expectedLabel, `CLI credential file must match manager for ${mode}`);
+
+      if (mode !== 'missing-secret-tool') {
+        const ringOwner = ring.refreshToken === makeToken('A').refreshToken ? 'A' : (ring.refreshToken === makeToken('B').refreshToken ? 'B' : 'unknown');
+        assert.equal(ringOwner, expectedLabel, `keyring must match manager for ${mode}`);
+      }
+    } finally {
+      if (mode === 'missing-secret-tool') {
+        process.env.PATH = oldPath;
+      }
+      svc.stop();
+    }
+  }
+
+  // 2. Fresh host (no prior CLI file or keyring entry) removes partial file/keyring writes and restores unified keyring on failure
+  const freshRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-agy-fresh-rollback-'));
+  t.after(() => fs.rmSync(freshRoot, { recursive: true, force: true }));
+  const freshStore = createAntigravityManagerStore({ baseDir: path.join(freshRoot, 'store') });
+  const accB = freshStore.upsertAccount({ email: makeToken('B').email }, makeToken('B'));
+  const freshGeminiDir = path.join(freshRoot, '.gemini');
+  const freshCliPath = path.join(freshGeminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+  const unifiedBeforeRaw = JSON.stringify({
+    token: { access_token: 'ya29.uniA', refresh_token: '1//uni-A', token_type: 'Bearer', expiry: '2026-01-01T00:00:00Z' },
+    auth_method: 'consumer',
+    unified: true,
+    writer_id: 'desktop-w1'
+  });
+  /** @type {Map<string, Buffer>} */
+  const winCreds = new Map([
+    ['gemini:antigravity-unified', Buffer.from(unifiedBeforeRaw, 'utf8')]
+  ]);
+
+  await assert.rejects(
+    () => switcher.switchAccount({
+      account: accB,
+      tokenData: freshStore.getAccountToken(accB.id),
+      targetClient: 'agy',
+      store: freshStore,
+      deps: {
+        platform: 'win32',
+        geminiDir: freshGeminiDir,
+        oauth: { ensureFreshToken: async (tok) => tok },
+        deviceProfile: { getStoragePath: () => '', generateDeviceProfile: () => ({}) },
+        win32Cred: {
+          read: (target) => winCreds.get(target) || null,
+          write: (target, _user, buf) => { winCreds.set(target, Buffer.from(buf)); },
+          delete: (target) => { winCreds.delete(target); }
+        },
+        fileCredentials: {
+          writeAgyCliCredentialsAsync: async (tok, opts) => {
+            await fileCredentials.writeAgyCliCredentialsAsync(tok, opts);
+            throw new Error('simulated post-write fs error');
+          }
+        }
+      }
+    }),
+    /simulated post-write fs error/
+  );
+
+  assert.equal(fs.existsSync(freshCliPath), false, 'newly created CLI credential file must be removed on rollback');
+  assert.equal(winCreds.has('gemini:antigravity'), false, 'newly written primary keyring credential must be deleted on rollback');
+  assert.equal(
+    winCreds.get('gemini:antigravity-unified')?.toString('utf8'),
+    unifiedBeforeRaw,
+    'unified keyring entry must be restored byte-for-byte on rollback'
+  );
+  assert.equal(freshStore.getStateForRenderer().activeAccounts.agy, null);
+});

@@ -1039,3 +1039,40 @@ test('antigravityManager v5.0.6 UI exposes ban-probe controls, manual OAuth subm
   assert.match(js, /res\?\.noAccountsFound/);
   assert.match(js, /agManager\.toast\.scanLocalEmpty/);
 });
+
+test('antigravityManager formatSwitchFailureMessage localizes rollback failure targets and paused auto-switch notices', () => {
+  const js = readRenderer('antigravityManager.js');
+  const targetsFnSrc = extractFunction(js, 'function formatInconsistentCredentialTargets', 'function formatSwitchFailureMessage');
+  const msgFnSrc = extractFunction(js, 'function formatSwitchFailureMessage', 'function formatCompactTimestamp');
+
+  const ctx = {
+    state: { locale: 'zh-CN' },
+    t: (key, params) => i18n.translate(ctx.state.locale, key, params)
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${targetsFnSrc}\n${msgFnSrc}`, ctx);
+
+  const zhPaused = ctx.formatSwitchFailureMessage({
+    ok: false,
+    rollbackFailed: true,
+    autoSwitchPaused: true,
+    inconsistentTargets: ['keyring', 'cli_file'],
+    primaryError: 'EACCES'
+  });
+  assert.ok(zhPaused.includes('EACCES'));
+  assert.ok(zhPaused.includes('系统钥匙串'));
+  assert.ok(zhPaused.includes('AGY CLI 凭据文件'));
+  assert.ok(zhPaused.includes('自动暂停自动切换'));
+
+  ctx.state.locale = 'en';
+  const enUnpaused = ctx.formatSwitchFailureMessage({
+    ok: false,
+    rollbackFailed: true,
+    autoSwitchPaused: false,
+    inconsistentTargets: ['cli_file'],
+    primaryError: 'secret-tool locked'
+  });
+  assert.ok(enUnpaused.includes('secret-tool locked'));
+  assert.ok(enUnpaused.includes('AGY CLI credential file'));
+  assert.ok(enUnpaused.includes('may not match the active account'));
+});

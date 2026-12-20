@@ -52,6 +52,10 @@ function sanitizeAutoSwitchRecord(raw) {
   const resumedConversations = Array.isArray(src.resumedConversations)
     ? src.resumedConversations.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 10)
     : [];
+  const VALID_INCONSISTENT_TARGETS = new Set(['keyring', 'unified_keyring', 'cli_file']);
+  const inconsistentTargets = Array.isArray(src.inconsistentTargets)
+    ? [...new Set(src.inconsistentTargets.map((item) => String(item || '').trim()).filter((item) => VALID_INCONSISTENT_TARGETS.has(item)))]
+    : [];
   return {
     at,
     fromEmail: typeof src.fromEmail === 'string' ? src.fromEmail.trim().toLowerCase().slice(0, 256) : '',
@@ -68,6 +72,16 @@ function sanitizeAutoSwitchRecord(raw) {
       : {}),
     ...(typeof src.error === 'string' && src.error.trim()
       ? { error: src.error.trim().slice(0, 512) }
+      : {}),
+    ...(src.rollbackFailed === true
+      ? {
+          rollbackFailed: true,
+          inconsistentTargets,
+          ...(typeof src.primaryError === 'string' && src.primaryError.trim()
+            ? { primaryError: src.primaryError.trim().slice(0, 512) }
+            : {}),
+          ...(src.autoSwitchPaused === true ? { autoSwitchPaused: true } : {})
+        }
       : {})
   };
 }

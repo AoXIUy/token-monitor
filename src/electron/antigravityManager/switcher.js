@@ -367,6 +367,7 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
     }
   };
 
+  let filesSynced = false;
   const writeFilesSafe = async () => {
     const payload = {
       accessToken: tokenData.accessToken,
@@ -382,7 +383,10 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
       } else {
         fc.writeFileCredentials(payload, fileOpts);
       }
-    } catch (_) {}
+      filesSynced = true;
+    } catch (_) {
+      filesSynced = false;
+    }
   };
 
   /** @param {boolean} includeStorageMachineId */
@@ -438,7 +442,7 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
       writeKeyringSafe().catch(() => {}),
       writeFilesSafe()
     ]);
-    return;
+    return { filesSynced };
   }
 
   // Classic desktop target: >= 2.0.0 uses keyring (+ file fallback), < 2.0.0 uses SQLite.
@@ -489,6 +493,395 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
   } catch (_) {}
 
   await writeFilesSafe();
+  return { filesSynced };
+}
+
+/**
+ * Compare two raw OS keyring secrets (Buffer on Win32 or UTF-8 string on POSIX).
+ *
+ * @param {Buffer | string | null | undefined} a
+ * @param {Buffer | string | null | undefined} b
+ * @returns {boolean}
+ */
+function rawSecretsEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (Buffer.isBuffer(a) && Buffer.isBuffer(b)) return a.equals(b);
+  return String(a) === String(b);
+}
+
+/**
+ * Look up full stored token metadata matching `refreshToken` so mock keyring readers that return
+ * `{ refreshToken, email }` only can still be restored cleanly via `writeToSystemKeyring*`.
+ *
+ * @param {string} refreshToken
+ * @param {any} store
+ * @returns {Record<string, any> | null}
+ */
+function findStoredTokenForRefreshToken(refreshToken, store) {
+  if (!refreshToken || !store || typeof store.getAccountToken !== 'function') return null;
+  try {
+    const activeId = typeof store.getActiveAccounts === 'function' ? store.getActiveAccounts()?.agy : null;
+    if (activeId) {
+      const activeTok = store.getAccountToken(activeId);
+      if (activeTok?.refreshToken === refreshToken) return activeTok;
+    }
+    if (typeof store.listAccounts === 'function') {
+      for (const acc of store.listAccounts()) {
+        const tok = store.getAccountToken(acc.id);
+        if (tok?.refreshToken === refreshToken) return tok;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+/**
+ * Transactional AGY CLI credential switch:
+ * 1. Snapshots pre-switch system keyring (+ unified keyring when present) and isolated CLI credential file;
+ * 2. Executes both writes concurrently and waits for both to settle (`Promise.allSettled`);
+ * 3. Verifies read-back of keyring and CLI credential file;
+ * 4. On any write or verification failure, restores and verifies the pre-switch state before throwing,
+ *    attaching `rollbackFailed` + `inconsistentTargets` if rollback itself cannot restore consistency.
+ *
+ * @param {{
+ *   credPayload: {
+ *     accessToken: string,
+ *     refreshToken: string,
+ *     expiryTimestamp: number,
+ *     email: string,
+ *     idToken?: string | null
+ *   },
+ *   expectedRefreshToken: string,
+ *   kr: Record<string, any>,
+ *   fc: Record<string, any>,
+ *   store: any,
+ *   deps: Record<string, any>
+ * }} params
+ */
+async function writeAndVerifyAgyCliCredentialsTransactional({
+  credPayload,
+  expectedRefreshToken,
+  kr,
+  fc,
+  store,
+  deps
+}) {
+  const isRealFileCredentials = !deps.fileCredentials || deps.fileCredentials === fileCredentials;
+  const hasCustomFileScope = Boolean(deps.geminiDir || deps.home || deps.env);
+  const trackDiskCliFile = isRealFileCredentials || hasCustomFileScope;
+  const hasRawKeyringApi = typeof kr.readRawSystemKeyringDetailedAsync === 'function'
+    && (typeof kr.writeRawSystemKeyringAsync === 'function' || typeof kr.writeRawSystemKeyring === 'function');
+  const hasUnifiedSync = typeof kr.syncUnifiedAppKeyringAsync === 'function' || typeof kr.syncUnifiedAppKeyring === 'function';
+  const unifiedAccountName = kr.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT;
+
+  /**
+   * @param {Buffer | string | null | undefined} raw
+   * @returns {{ refreshToken: string, email: string } | null}
+   */
+  const parseRawKeyringSecret = (raw) => {
+    if (!raw) return null;
+    if (Buffer.isBuffer(raw)) {
+      const parseWin = kr.parseWin32CredentialBuffer || keyring.parseWin32CredentialBuffer;
+      return parseWin(raw);
+    }
+    const parseText = kr.parseKeyringPayload || keyring.parseKeyringPayload;
+    return parseText(String(raw));
+  };
+
+  /**
+   * @param {Record<string, any>} readOpts
+   * @returns {Promise<{
+   *   status: 'found' | 'not_found' | 'unavailable',
+   *   value: Record<string, any> | null,
+   *   raw: Buffer | string | null,
+   *   reason?: string
+   * }>}
+   */
+  const readKeyringStateSafe = async (readOpts) => {
+    if (hasRawKeyringApi) {
+      const detail = await kr.readRawSystemKeyringDetailedAsync(readOpts);
+      if (detail.status === 'unavailable') {
+        return { status: 'unavailable', value: null, raw: null, reason: detail.reason };
+      }
+      if (detail.status === 'not_found' || !detail.raw) {
+        return { status: 'not_found', value: null, raw: null };
+      }
+      return {
+        status: 'found',
+        value: parseRawKeyringSecret(detail.raw),
+        raw: detail.raw
+      };
+    }
+
+    try {
+      const parsed = typeof kr.readFromSystemKeyringAsync === 'function'
+        ? await kr.readFromSystemKeyringAsync(readOpts)
+        : (typeof kr.readFromSystemKeyring === 'function' ? kr.readFromSystemKeyring(readOpts) : null);
+      if (!parsed) {
+        return { status: 'not_found', value: null, raw: null };
+      }
+      return { status: 'found', value: parsed, raw: null };
+    } catch (err) {
+      return {
+        status: 'unavailable',
+        value: null,
+        raw: null,
+        reason: err instanceof Error ? err.message : String(err)
+      };
+    }
+  };
+
+  // 1. Snapshot original CLI file + keyring state before performing any write.
+  const fileSnapshot = trackDiskCliFile
+    ? await fileCredentials.snapshotAgyCliCredentialsAsync(deps)
+    : (typeof fc.snapshotAgyCliCredentialsAsync === 'function'
+        ? await fc.snapshotAgyCliCredentialsAsync(deps)
+        : null);
+
+  const primaryBefore = await readKeyringStateSafe(deps);
+  const primaryBeforeRt = String(primaryBefore.value?.refreshToken || '').trim();
+  const matchedStoreToken = (!hasRawKeyringApi && primaryBefore.status === 'found' && primaryBeforeRt && !primaryBefore.value?.accessToken)
+    ? findStoredTokenForRefreshToken(primaryBeforeRt, store)
+    : null;
+  const keyringSnapshot = {
+    mode: hasRawKeyringApi ? /** @type {const} */ ('raw') : /** @type {const} */ ('parsed'),
+    status: primaryBefore.status,
+    raw: primaryBefore.raw,
+    refreshToken: primaryBeforeRt,
+    restoreValue: primaryBefore.value
+      ? (matchedStoreToken ? { ...matchedStoreToken, ...primaryBefore.value } : { ...primaryBefore.value })
+      : null,
+    unifiedStatus: /** @type {'found' | 'not_found' | 'unavailable'} */ ('not_found'),
+    unifiedRaw: /** @type {Buffer | string | null} */ (null),
+    unifiedRefreshToken: ''
+  };
+
+  if (hasRawKeyringApi && hasUnifiedSync && primaryBefore.status !== 'unavailable') {
+    const unifiedBefore = await readKeyringStateSafe({ ...deps, account: unifiedAccountName });
+    keyringSnapshot.unifiedStatus = unifiedBefore.status;
+    keyringSnapshot.unifiedRaw = unifiedBefore.raw;
+    keyringSnapshot.unifiedRefreshToken = String(unifiedBefore.value?.refreshToken || '').trim();
+  }
+
+  let unifiedKeyringModified = false;
+  const writeAgyOnlyFile = async () => {
+    if (typeof fc.writeAgyCliCredentialsAsync === 'function') {
+      await fc.writeAgyCliCredentialsAsync(credPayload, deps);
+    } else if (typeof fc.writeAgyCliCredentials === 'function') {
+      fc.writeAgyCliCredentials(credPayload, deps);
+    } else if (typeof fc.writeFileCredentialsAsync === 'function') {
+      await fc.writeFileCredentialsAsync(credPayload, { ...deps, syncAgyCli: true });
+    } else {
+      fc.writeFileCredentials(credPayload, { ...deps, syncAgyCli: true });
+    }
+  };
+
+  const writeKeyringForAgy = async () => {
+    if (typeof kr.syncUnifiedAppKeyringAsync === 'function') {
+      try {
+        const res = await kr.syncUnifiedAppKeyringAsync(credPayload, deps);
+        if (res?.updated) unifiedKeyringModified = true;
+      } catch (_) {}
+    } else if (typeof kr.syncUnifiedAppKeyring === 'function') {
+      try {
+        const res = kr.syncUnifiedAppKeyring(credPayload, deps);
+        if (res?.updated) unifiedKeyringModified = true;
+      } catch (_) {}
+    }
+    if (typeof kr.writeToSystemKeyringAsync === 'function') {
+      await kr.writeToSystemKeyringAsync(credPayload, deps);
+    } else {
+      kr.writeToSystemKeyring(credPayload, deps);
+    }
+  };
+
+  // 2. Wait for BOTH writes to finish so no background write can race with rollback.
+  const [keyringWriteOutcome, fileWriteOutcome] = await Promise.allSettled([
+    writeKeyringForAgy(),
+    writeAgyOnlyFile()
+  ]);
+
+  /** @type {Error | null} */
+  let primaryError = null;
+  if (keyringWriteOutcome.status === 'rejected') {
+    primaryError = keyringWriteOutcome.reason instanceof Error
+      ? keyringWriteOutcome.reason
+      : new Error(String(keyringWriteOutcome.reason));
+  } else if (fileWriteOutcome.status === 'rejected') {
+    primaryError = fileWriteOutcome.reason instanceof Error
+      ? fileWriteOutcome.reason
+      : new Error(String(fileWriteOutcome.reason));
+  } else {
+    // 3. Verify read-back of keyring and CLI credential file.
+    const storedKeyring = typeof kr.readFromSystemKeyringAsync === 'function'
+      ? await kr.readFromSystemKeyringAsync(deps)
+      : kr.readFromSystemKeyring(deps);
+    if (!storedKeyring || storedKeyring.refreshToken !== expectedRefreshToken) {
+      primaryError = new Error('Could not verify AGY CLI keyring credential write');
+    } else if (isRealFileCredentials) {
+      const storedFile = await fileCredentials.readAgyCliCredentialsAsync(deps).catch(() => null);
+      if (!storedFile || storedFile.refreshToken !== expectedRefreshToken) {
+        primaryError = new Error('Could not verify AGY CLI file credential write');
+      }
+    } else if (typeof fc.readAgyCliCredentialsAsync === 'function' || typeof fc.readAgyCliCredentials === 'function') {
+      const storedFile = typeof fc.readAgyCliCredentialsAsync === 'function'
+        ? await fc.readAgyCliCredentialsAsync(deps).catch(() => null)
+        : (() => {
+            try { return fc.readAgyCliCredentials(deps); } catch (_) { return null; }
+          })();
+      if (!storedFile || storedFile.refreshToken !== expectedRefreshToken) {
+        primaryError = new Error('Could not verify AGY CLI file credential write');
+      }
+    }
+  }
+
+  if (!primaryError) {
+    return;
+  }
+
+  // 4. Roll back any written credentials and verify original state.
+  /** @type {Array<'keyring' | 'unified_keyring' | 'cli_file'>} */
+  const inconsistentTargets = [];
+  /** @type {Record<string, string>} */
+  const rollbackErrors = {};
+
+  const rollbackAndVerifyKeyring = async () => {
+    const wrotePrimaryKeyring = keyringWriteOutcome.status === 'fulfilled';
+    try {
+      if (keyringSnapshot.status === 'unavailable') {
+        if (wrotePrimaryKeyring) {
+          throw new Error('System keyring was unreadable before switch and could not be restored safely');
+        }
+      } else if (keyringSnapshot.status === 'found') {
+        let needsRestoreWrite = wrotePrimaryKeyring;
+        if (!needsRestoreWrite) {
+          const current = await readKeyringStateSafe(deps);
+          const intact = keyringSnapshot.mode === 'raw' && keyringSnapshot.raw !== null && current.raw !== null
+            ? (current.status === 'found' && rawSecretsEqual(current.raw, keyringSnapshot.raw))
+            : (current.status === 'found' && Boolean(keyringSnapshot.refreshToken && current.value?.refreshToken === keyringSnapshot.refreshToken));
+          needsRestoreWrite = !intact;
+        }
+
+        if (needsRestoreWrite) {
+          if (keyringSnapshot.mode === 'raw' && keyringSnapshot.raw !== null) {
+            if (typeof kr.writeRawSystemKeyringAsync === 'function') {
+              await kr.writeRawSystemKeyringAsync(keyringSnapshot.raw, deps);
+            } else {
+              kr.writeRawSystemKeyring(keyringSnapshot.raw, deps);
+            }
+          } else if (keyringSnapshot.restoreValue) {
+            if (typeof kr.writeToSystemKeyringAsync === 'function') {
+              await kr.writeToSystemKeyringAsync(keyringSnapshot.restoreValue, deps);
+            } else {
+              kr.writeToSystemKeyring(keyringSnapshot.restoreValue, deps);
+            }
+          } else {
+            throw new Error('Missing pre-switch keyring snapshot payload');
+          }
+        }
+
+        const after = await readKeyringStateSafe(deps);
+        const verified = keyringSnapshot.refreshToken
+          ? (after.status === 'found' && after.value?.refreshToken === keyringSnapshot.refreshToken)
+          : (keyringSnapshot.mode === 'raw' && keyringSnapshot.raw !== null && after.status === 'found' && rawSecretsEqual(after.raw, keyringSnapshot.raw));
+        if (!verified) {
+          throw new Error('Could not verify restored system keyring credential');
+        }
+      } else {
+        // Pre-switch status === 'not_found'
+        let needsDelete = wrotePrimaryKeyring;
+        if (!needsDelete) {
+          const current = await readKeyringStateSafe(deps);
+          needsDelete = current.status !== 'not_found';
+        }
+        if (needsDelete) {
+          if (typeof kr.deleteFromSystemKeyringAsync === 'function') {
+            await kr.deleteFromSystemKeyringAsync(deps);
+          } else if (typeof kr.deleteFromSystemKeyring === 'function') {
+            kr.deleteFromSystemKeyring(deps);
+          } else {
+            throw new Error('System keyring delete operation is unavailable for rollback');
+          }
+        }
+        const after = await readKeyringStateSafe(deps);
+        if (after.status !== 'not_found') {
+          throw new Error('Could not verify removal of newly written system keyring credential');
+        }
+      }
+    } catch (err) {
+      inconsistentTargets.push('keyring');
+      rollbackErrors.keyring = err instanceof Error ? err.message : String(err);
+    }
+
+    if (unifiedKeyringModified && hasRawKeyringApi) {
+      const unifiedOpts = { ...deps, account: unifiedAccountName };
+      try {
+        if (keyringSnapshot.unifiedStatus === 'found' && keyringSnapshot.unifiedRaw !== null) {
+          if (typeof kr.writeRawSystemKeyringAsync === 'function') {
+            await kr.writeRawSystemKeyringAsync(keyringSnapshot.unifiedRaw, unifiedOpts);
+          } else {
+            kr.writeRawSystemKeyring(keyringSnapshot.unifiedRaw, unifiedOpts);
+          }
+          const afterUnified = await readKeyringStateSafe(unifiedOpts);
+          const verifiedUnified = keyringSnapshot.unifiedRefreshToken
+            ? (afterUnified.status === 'found' && afterUnified.value?.refreshToken === keyringSnapshot.unifiedRefreshToken)
+            : (afterUnified.status === 'found' && rawSecretsEqual(afterUnified.raw, keyringSnapshot.unifiedRaw));
+          if (!verifiedUnified) {
+            throw new Error('Could not verify restored unified keyring credential');
+          }
+        }
+      } catch (err) {
+        inconsistentTargets.push('unified_keyring');
+        rollbackErrors.unified_keyring = err instanceof Error ? err.message : String(err);
+      }
+    }
+  };
+
+  const rollbackAndVerifyCliFile = async () => {
+    if (!fileSnapshot) return;
+    try {
+      if (trackDiskCliFile) {
+        await fileCredentials.restoreAgyCliCredentialsAsync(fileSnapshot, deps);
+      } else if (typeof fc.restoreAgyCliCredentialsAsync === 'function') {
+        await fc.restoreAgyCliCredentialsAsync(fileSnapshot, deps);
+      }
+    } catch (err) {
+      inconsistentTargets.push('cli_file');
+      rollbackErrors.cli_file = err instanceof Error ? err.message : String(err);
+    }
+  };
+
+  await Promise.all([
+    rollbackAndVerifyKeyring(),
+    rollbackAndVerifyCliFile()
+  ]);
+
+  if (inconsistentTargets.length > 0) {
+    const targetLabels = inconsistentTargets.map((targetId) => {
+      if (targetId === 'keyring') return 'system keyring (gemini:antigravity)';
+      if (targetId === 'unified_keyring') return 'unified keyring (gemini:antigravity-unified)';
+      if (targetId === 'cli_file') {
+        return fileSnapshot?.filePath
+          ? `AGY CLI credential file (${fileSnapshot.filePath})`
+          : 'AGY CLI credential file';
+      }
+      return targetId;
+    });
+    const rollbackErr = /** @type {Error & Record<string, any>} */ (new Error(
+      `${primaryError.message}. Rollback failed for ${targetLabels.join(' and ')}; active account and written credentials may be inconsistent.`
+    ));
+    rollbackErr.code = 'AGY_SWITCH_ROLLBACK_FAILED';
+    rollbackErr.rollbackFailed = true;
+    rollbackErr.inconsistentTargets = inconsistentTargets;
+    rollbackErr.cliFilePath = fileSnapshot?.filePath || '';
+    rollbackErr.primaryMessage = primaryError.message;
+    rollbackErr.rollbackErrors = rollbackErrors;
+    rollbackErr.cause = primaryError;
+    throw rollbackErr;
+  }
+
+  throw primaryError;
 }
 
 /**
@@ -570,40 +963,14 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
       email: activeAccount.email,
       idToken: freshToken.idToken
     };
-    const writeAgyOnlyFile = async () => {
-      if (typeof fc.writeAgyCliCredentialsAsync === 'function') {
-        await fc.writeAgyCliCredentialsAsync(credPayload, deps);
-      } else if (typeof fc.writeAgyCliCredentials === 'function') {
-        fc.writeAgyCliCredentials(credPayload, deps);
-      } else if (typeof fc.writeFileCredentialsAsync === 'function') {
-        await fc.writeFileCredentialsAsync(credPayload, { ...deps, syncAgyCli: true });
-      } else {
-        fc.writeFileCredentials(credPayload, { ...deps, syncAgyCli: true });
-      }
-    };
-    const writeKeyringForAgy = async () => {
-      if (typeof kr.syncUnifiedAppKeyringAsync === 'function') {
-        try { await kr.syncUnifiedAppKeyringAsync(credPayload, deps); } catch (_) {}
-      } else if (typeof kr.syncUnifiedAppKeyring === 'function') {
-        try { kr.syncUnifiedAppKeyring(credPayload, deps); } catch (_) {}
-      }
-      if (typeof kr.writeToSystemKeyringAsync === 'function') {
-        await kr.writeToSystemKeyringAsync(credPayload, deps);
-      } else {
-        kr.writeToSystemKeyring(credPayload, deps);
-      }
-    };
-    await Promise.all([
-      writeKeyringForAgy(),
-      writeAgyOnlyFile()
-    ]);
-
-    const stored = typeof kr.readFromSystemKeyringAsync === 'function'
-      ? await kr.readFromSystemKeyringAsync(deps)
-      : kr.readFromSystemKeyring(deps);
-    if (!stored || stored.refreshToken !== freshToken.refreshToken) {
-      throw new Error('Could not verify AGY CLI keyring credential write');
-    }
+    await writeAndVerifyAgyCliCredentialsTransactional({
+      credPayload,
+      expectedRefreshToken: freshToken.refreshToken,
+      kr,
+      fc,
+      store,
+      deps
+    });
     store.setActiveAccount('agy', activeAccount.id);
     await syncWslFileCredentialsAsync(credPayload, { ...deps, targetClient: 'agy', syncAgyCli: true }).catch(() => 0);
     return { ok: true, target: 'agy', mode: 'cli', accountId: activeAccount.id };
@@ -746,10 +1113,11 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
     }
   }
 
+  let agyCliFilesSynced = false;
   if (running && !forceRestart && !deps.forceRestart && !stdinBridgeLs && !unifiedClassicSession) {
     try {
       // Pre-write credentials once before killing language_server so supervisor respawns with new account
-      await applyAccountCredentialsAsync(activeAccount, freshToken, { isIde, effectiveTarget, activeExePath, deps: credDeps });
+      const hotApply = await applyAccountCredentialsAsync(activeAccount, freshToken, { isIde, effectiveTarget, activeExePath, deps: credDeps });
       const previousLsPids = typeof pm.getLanguageServerPids === 'function'
         ? pm.getLanguageServerPids(effectiveTarget, snapshotDeps)
         : [];
@@ -765,6 +1133,7 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
         if (respawned) {
           hotSwitched = true;
           launched = true;
+          agyCliFilesSynced = Boolean(hotApply?.filesSynced);
         }
       }
     } catch (_) {
@@ -776,7 +1145,8 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
     if (running) {
       await pm.closeAntigravity(20, effectiveTarget, deps);
     }
-    await applyAccountCredentialsAsync(activeAccount, freshToken, { isIde, effectiveTarget, activeExePath, deps: credDeps });
+    const restartApply = await applyAccountCredentialsAsync(activeAccount, freshToken, { isIde, effectiveTarget, activeExePath, deps: credDeps });
+    agyCliFilesSynced = Boolean(restartApply?.filesSynced);
 
     try {
       pm.startAntigravity(effectiveTarget, activeExePath, activeArgs, deps);
@@ -790,7 +1160,7 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
 
   const activeSlot = isIde ? 'ide' : 'classic';
   store.setActiveAccount(activeSlot, activeAccount.id);
-  if (deps.syncAgyCli) {
+  if (deps.syncAgyCli && agyCliFilesSynced) {
     store.setActiveAccount('agy', activeAccount.id);
   }
   await syncWslFileCredentialsAsync({

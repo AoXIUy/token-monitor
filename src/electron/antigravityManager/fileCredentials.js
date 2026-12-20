@@ -513,6 +513,197 @@ async function writePrivateJsonFileAsync(filePath, value) {
 }
 
 /**
+ * Resolve the isolated AGY CLI credential file path (`<geminiDir>/antigravity-cli/antigravity-oauth-token`).
+ *
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
+ * @returns {string}
+ */
+function resolveAgyCliTokenPath(options = {}) {
+  const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home, options.platform);
+  return path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+}
+
+/**
+ * Read and parse the isolated AGY CLI credential file (`<geminiDir>/antigravity-cli/antigravity-oauth-token`).
+ * Returns `null` when the file does not exist or contains no refresh token; rethrows unexpected I/O errors.
+ *
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform, fs?: typeof fs }} [options]
+ * @returns {{ refreshToken: string, email: string, projectId: string, filePath: string } | null}
+ */
+function readAgyCliCredentials(options = {}) {
+  const fsApi = options.fs || fs;
+  const filePath = resolveAgyCliTokenPath(options);
+  try {
+    const raw = fsApi.readFileSync(filePath, 'utf8');
+    const parsed = parseCredentialFileContent(raw);
+    if (!parsed) return null;
+    return {
+      refreshToken: parsed.refreshToken,
+      email: parsed.email,
+      projectId: parsed.projectId,
+      filePath
+    };
+  } catch (err) {
+    if (/** @type {any} */ (err)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+/**
+ * Async variant of `readAgyCliCredentials`.
+ *
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform, fs?: typeof fs }} [options]
+ * @returns {Promise<{ refreshToken: string, email: string, projectId: string, filePath: string } | null>}
+ */
+async function readAgyCliCredentialsAsync(options = {}) {
+  const fsApi = options.fs || fs;
+  const filePath = resolveAgyCliTokenPath(options);
+  try {
+    const raw = await fsApi.promises.readFile(filePath, 'utf8');
+    const parsed = parseCredentialFileContent(raw);
+    if (!parsed) return null;
+    return {
+      refreshToken: parsed.refreshToken,
+      email: parsed.email,
+      projectId: parsed.projectId,
+      filePath
+    };
+  } catch (err) {
+    if (/** @type {any} */ (err)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+/**
+ * Capture a byte-exact snapshot of `<geminiDir>/antigravity-cli/antigravity-oauth-token` before a switch
+ * so failed or unverified switches can restore and verify the original CLI credential state.
+ *
+ * @param {{ geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform, fs?: typeof fs }} [options]
+ * @returns {Promise<{
+ *   filePath: string,
+ *   cliDir: string,
+ *   cliDirExisted: boolean,
+ *   existed: boolean,
+ *   rawBuffer: Buffer | null,
+ *   mode: number,
+ *   refreshToken: string,
+ *   email: string
+ * }>}
+ */
+async function snapshotAgyCliCredentialsAsync(options = {}) {
+  const fsApi = options.fs || fs;
+  const filePath = resolveAgyCliTokenPath(options);
+  const cliDir = path.dirname(filePath);
+  let cliDirExisted = false;
+  try {
+    const dirStat = await fsApi.promises.stat(cliDir);
+    cliDirExisted = dirStat.isDirectory();
+  } catch (_) {}
+
+  try {
+    const st = await fsApi.promises.lstat(filePath);
+    if (!st.isFile()) {
+      throw new Error(`AGY CLI credential path is not a regular file: ${filePath}`);
+    }
+    const rawBuffer = await fsApi.promises.readFile(filePath);
+    let parsed = null;
+    try {
+      parsed = parseCredentialFileContent(rawBuffer.toString('utf8'));
+    } catch (_) {}
+    return {
+      filePath,
+      cliDir,
+      cliDirExisted,
+      existed: true,
+      rawBuffer,
+      mode: (st.mode & 0o777) || 0o600,
+      refreshToken: parsed?.refreshToken || '',
+      email: parsed?.email || ''
+    };
+  } catch (err) {
+    if (/** @type {any} */ (err)?.code === 'ENOENT') {
+      return {
+        filePath,
+        cliDir,
+        cliDirExisted,
+        existed: false,
+        rawBuffer: null,
+        mode: 0o600,
+        refreshToken: '',
+        email: ''
+      };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Restore `<geminiDir>/antigravity-cli/antigravity-oauth-token` to a pre-switch snapshot
+ * and verify the on-disk state matches byte-for-byte (or is absent when `!snapshot.existed`).
+ *
+ * @param {Awaited<ReturnType<typeof snapshotAgyCliCredentialsAsync>>} snapshot
+ * @param {{ fs?: typeof fs }} [options]
+ * @returns {Promise<void>}
+ */
+async function restoreAgyCliCredentialsAsync(snapshot, options = {}) {
+  const fsApi = options.fs || fs;
+  if (snapshot.existed && Buffer.isBuffer(snapshot.rawBuffer)) {
+    let alreadyMatches = false;
+    try {
+      const current = await fsApi.promises.readFile(snapshot.filePath);
+      alreadyMatches = Buffer.isBuffer(current) && current.equals(snapshot.rawBuffer);
+    } catch (_) {}
+
+    if (!alreadyMatches) {
+      const targetMode = snapshot.mode || 0o600;
+      await fsApi.promises.mkdir(path.dirname(snapshot.filePath), { recursive: true });
+      const tempPath = `${snapshot.filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fsApi.promises.writeFile(tempPath, snapshot.rawBuffer, {
+          ...(process.platform !== 'win32' ? { mode: targetMode } : {})
+        });
+        await renameAtomicAsync(tempPath, snapshot.filePath);
+        if (process.platform !== 'win32') {
+          try { await fsApi.promises.chmod(snapshot.filePath, targetMode); } catch (_) {}
+        }
+      } catch (err) {
+        try { await fsApi.promises.unlink(tempPath); } catch (_) {}
+        throw err;
+      }
+    }
+
+    const verified = await fsApi.promises.readFile(snapshot.filePath);
+    if (!Buffer.isBuffer(verified) || !verified.equals(snapshot.rawBuffer)) {
+      throw new Error('Could not verify restored AGY CLI credential file');
+    }
+    return;
+  }
+
+  try {
+    await fsApi.promises.unlink(snapshot.filePath);
+  } catch (err) {
+    if (/** @type {any} */ (err)?.code !== 'ENOENT') throw err;
+  }
+  if (!snapshot.cliDirExisted && snapshot.cliDir) {
+    try { await fsApi.promises.rmdir(snapshot.cliDir); } catch (_) {}
+  }
+
+  let confirmedAbsent = false;
+  try {
+    await fsApi.promises.lstat(snapshot.filePath);
+  } catch (err) {
+    if (/** @type {any} */ (err)?.code === 'ENOENT') {
+      confirmedAbsent = true;
+    } else {
+      throw err;
+    }
+  }
+  if (!confirmedAbsent) {
+    throw new Error('Could not verify removal of newly created AGY CLI credential file');
+  }
+}
+
+/**
  * Async variant of `writeAgyCliTokenToDir` (v5.0.7 PR #4251, Fixes #4240).
  *
  * @param {string} geminiDir
@@ -669,10 +860,15 @@ module.exports = {
   hasUnifiedSessionMarkerAsync,
   isCompatibleOAuthCredsFile,
   parseCredentialFileContent,
+  readAgyCliCredentials,
+  readAgyCliCredentialsAsync,
   readLocalCredentialFiles,
   readLocalCredentialFilesAsync,
+  resolveAgyCliTokenPath,
   resolveCandidateGeminiDirs,
   resolveGeminiDir,
+  restoreAgyCliCredentialsAsync,
+  snapshotAgyCliCredentialsAsync,
   writeAcpCredentials,
   writeAcpCredentialsAsync,
   writeAgyCliCredentials,

@@ -3451,7 +3451,13 @@
       'agManager.toast.warmupBatchDone': 'Kick finished: {triggered} triggered, {skipped} skipped, {failed} failed',
       'agManager.toast.warmupCliNotFound': 'Official Antigravity CLI (agy) not found. Install agy or configure its path in Refresh Settings.',
       'agManager.toast.warmupFailed': 'Failed to trigger quota cycle',
-      'agManager.aria.dragReorder': 'Drag or use Alt+Arrow keys to reorder {email}'
+      'agManager.aria.dragReorder': 'Drag or use Alt+Arrow keys to reorder {email}',
+      'agManager.credTarget.keyring': 'system keyring',
+      'agManager.credTarget.unified_keyring': 'unified keyring',
+      'agManager.credTarget.cli_file': 'AGY CLI credential file',
+      'agManager.toast.switchRollbackFailed': 'Switch failed ({error}). Could not restore {targets}; written credentials may not match the active account.',
+      'agManager.toast.switchRollbackFailedPaused': 'Switch failed ({error}). Could not restore {targets}; auto-switch was paused to prevent credential mismatch.',
+      'agManager.meta.credentialInconsistency': 'Credential mismatch risk ({targets}) — switch manually to repair'
     }),
     'zh-TW': () => ({
       "realtimeSession.title": "會話即時觀測速率",
@@ -6884,7 +6890,13 @@
       'agManager.toast.warmupBatchDone': '手動蹬額度完成：{triggered} 已觸發，{skipped} 已略過，{failed} 失敗',
       'agManager.toast.warmupCliNotFound': '未找到官方 Antigravity CLI (agy)。請先安裝 agy 或於重新整理設定中填入路徑。',
       'agManager.toast.warmupFailed': '觸發額度重置失敗',
-      'agManager.aria.dragReorder': '拖曳或按 Alt+方向鍵調整 {email} 的排序'
+      'agManager.aria.dragReorder': '拖曳或按 Alt+方向鍵調整 {email} 的排序',
+      'agManager.credTarget.keyring': '系統鑰匙圈',
+      'agManager.credTarget.unified_keyring': '統一鑰匙圈',
+      'agManager.credTarget.cli_file': 'AGY CLI 憑據檔案',
+      'agManager.toast.switchRollbackFailed': '切換失敗（{error}）。未能還原 {targets}，已寫入的憑據可能與活動帳戶不一致。',
+      'agManager.toast.switchRollbackFailedPaused': '切換失敗（{error}）。未能還原 {targets}，憑據可能不一致，已自動暫停自動切換。',
+      'agManager.meta.credentialInconsistency': '憑據可能不一致（{targets}）— 請手動重新切換修復'
     }),
     'zh-CN': () => ({
       "realtimeSession.title": "会话实时观测速率",
@@ -10317,7 +10329,13 @@
       'agManager.toast.warmupBatchDone': '手动蹬额度完成：{triggered} 已触发，{skipped} 已跳过，{failed} 失败',
       'agManager.toast.warmupCliNotFound': '未找到官方 Antigravity CLI (agy)。请先安装 agy 或在刷新设置中填写路径。',
       'agManager.toast.warmupFailed': '触发额度重置失败',
-      'agManager.aria.dragReorder': '拖拽或按 Alt+方向键调整 {email} 的排序'
+      'agManager.aria.dragReorder': '拖拽或按 Alt+方向键调整 {email} 的排序',
+      'agManager.credTarget.keyring': '系统钥匙串',
+      'agManager.credTarget.unified_keyring': '统一钥匙串',
+      'agManager.credTarget.cli_file': 'AGY CLI 凭据文件',
+      'agManager.toast.switchRollbackFailed': '切换失败（{error}）。未能恢复 {targets}，已写入的凭据可能与活动账户不一致。',
+      'agManager.toast.switchRollbackFailedPaused': '切换失败（{error}）。未能恢复 {targets}，凭据可能不一致，已自动暂停自动切换。',
+      'agManager.meta.credentialInconsistency': '凭据可能不一致（{targets}）— 请手动重新切换修复'
     }),
     ko: () => ({
       "realtimeSession.title": "세션 실시간 관측 속도",
@@ -13750,7 +13768,13 @@
       'agManager.toast.warmupBatchDone': '활성화 완료: {triggered}건 실행, {skipped}건 건너뜀, {failed}건 실패',
       'agManager.toast.warmupCliNotFound': '공식 Antigravity CLI(agy)를 찾을 수 없습니다. agy를 설치하거나 새로고침 설정에서 경로를 지정하세요.',
       'agManager.toast.warmupFailed': '할당량 초기화 주기 활성화 실패',
-      'agManager.aria.dragReorder': '드래그하거나 Alt+방향키를 눌러 {email} 순서를 변경하세요'
+      'agManager.aria.dragReorder': '드래그하거나 Alt+방향키를 눌러 {email} 순서를 변경하세요',
+      'agManager.credTarget.keyring': '시스템 키링',
+      'agManager.credTarget.unified_keyring': '통합 키링',
+      'agManager.credTarget.cli_file': 'AGY CLI 자격 증명 파일',
+      'agManager.toast.switchRollbackFailed': '전환 실패({error}). {targets} 복원에 실패하여 기록된 자격 증명이 활성 계정과 일치하지 않을 수 있습니다.',
+      'agManager.toast.switchRollbackFailedPaused': '전환 실패({error}). {targets} 복원에 실패하여 자격 증명 불일치를 방지하기 위해 자동 전환을 일시 중지했습니다.',
+      'agManager.meta.credentialInconsistency': '자격 증명 불일치 위험({targets}) — 수동으로 다시 전환하여 복구하세요'
     }),
     ja: () => ({
       "realtimeSession.title": "セッションのリアルタイム観測速度",
@@ -17183,7 +17207,13 @@
       'agManager.toast.warmupBatchDone': '手動起動完了: 実行 {triggered}、スキップ {skipped}、失敗 {failed}',
       'agManager.toast.warmupCliNotFound': '公式 Antigravity CLI (agy) が見つかりません。agy をインストールするか更新設定でパスを指定してください。',
       'agManager.toast.warmupFailed': 'クォータ周期の起動に失敗しました',
-      'agManager.aria.dragReorder': 'ドラッグまたは Alt+矢印キーで {email} の順序を変更'
+      'agManager.aria.dragReorder': 'ドラッグまたは Alt+矢印キーで {email} の順序を変更',
+      'agManager.credTarget.keyring': 'システムキーリング',
+      'agManager.credTarget.unified_keyring': '統合キーリング',
+      'agManager.credTarget.cli_file': 'AGY CLI 認証情報ファイル',
+      'agManager.toast.switchRollbackFailed': '切り替えに失敗しました（{error}）。{targets} を復元できなかったため、書き込まれた認証情報がアクティブアカウントと一致しない可能性があります。',
+      'agManager.toast.switchRollbackFailedPaused': '切り替えに失敗しました（{error}）。{targets} を復元できなかったため、不整合を防ぐため自動切り替えを一時停止しました。',
+      'agManager.meta.credentialInconsistency': '認証情報の不整合リスク（{targets}）— 手動で切り替えて修復してください'
     }),
     es: () => ({
       "realtimeSession.title": "Ritmo observado de la sesión",
@@ -20611,7 +20641,13 @@
       'agManager.toast.warmupBatchDone': 'Activación finalizada: {triggered} activados, {skipped} omitidos, {failed} fallidos',
       'agManager.toast.warmupCliNotFound': 'No se encontró Antigravity CLI oficial (agy). Instálalo o configura su ruta en Ajustes de actualización.',
       'agManager.toast.warmupFailed': 'Error al activar el ciclo de cuota',
-      'agManager.aria.dragReorder': 'Arrastra o usa Alt+Flechas para reordenar {email}'
+      'agManager.aria.dragReorder': 'Arrastra o usa Alt+Flechas para reordenar {email}',
+      'agManager.credTarget.keyring': 'llavero del sistema',
+      'agManager.credTarget.unified_keyring': 'llavero unificado',
+      'agManager.credTarget.cli_file': 'archivo de credenciales de AGY CLI',
+      'agManager.toast.switchRollbackFailed': 'Error al cambiar ({error}). No se pudo restaurar {targets}; las credenciales escritas pueden no coincidir con la cuenta activa.',
+      'agManager.toast.switchRollbackFailedPaused': 'Error al cambiar ({error}). No se pudo restaurar {targets}; se pausó el cambio automático para evitar credenciales inconsistentes.',
+      'agManager.meta.credentialInconsistency': 'Riesgo de credenciales inconsistentes ({targets}) — cambia manualmente para reparar'
     }),
     'pt-BR': () => ({
       "realtimeSession.title": "Taxa observada da sessão",
@@ -24044,7 +24080,13 @@
       'agManager.toast.warmupBatchDone': 'Ativação concluída: {triggered} ativado(s), {skipped} ignorado(s), {failed} falha(s)',
       'agManager.toast.warmupCliNotFound': 'Antigravity CLI oficial (agy) não encontrado. Instale o agy ou informe o caminho nas Configurações de atualização.',
       'agManager.toast.warmupFailed': 'Falha ao ativar o ciclo de cota',
-      'agManager.aria.dragReorder': 'Arraste ou use Alt+Setas para reordenar {email}'
+      'agManager.aria.dragReorder': 'Arraste ou use Alt+Setas para reordenar {email}',
+      'agManager.credTarget.keyring': 'chaveiro do sistema',
+      'agManager.credTarget.unified_keyring': 'chaveiro unificado',
+      'agManager.credTarget.cli_file': 'arquivo de credenciais do AGY CLI',
+      'agManager.toast.switchRollbackFailed': 'Falha na troca ({error}). Não foi possível restaurar {targets}; as credenciais gravadas podem não corresponder à conta ativa.',
+      'agManager.toast.switchRollbackFailedPaused': 'Falha na troca ({error}). Não foi possível restaurar {targets}; a troca automática foi pausada para evitar inconsistência de credenciais.',
+      'agManager.meta.credentialInconsistency': 'Risco de credenciais inconsistentes ({targets}) — troque manualmente para reparar'
     })
   };
 

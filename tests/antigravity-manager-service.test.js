@@ -1124,3 +1124,137 @@ test('oauth buildOAuthClients includes built-in GCP/unified fallback client and 
     /Unauthorized \(unauthorized_client\)/
   );
 });
+
+test('AGY CLI rollback failure reports inconsistent credential targets, pauses auto-switch across restarts, and clears after clean manual switch', async (t) => {
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-rollback-fail-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const baseDir = path.join(dir, 'mgr');
+  const geminiDir = path.join(dir, '.gemini');
+  const exp = Math.floor(Date.now() / 1000) + 7200;
+  const tokA = { email: 'alice@example.test', accessToken: 'ya29.alice', refreshToken: '1//alice-rt', expiryTimestamp: exp };
+  const tokB = { email: 'bob@example.test', accessToken: 'ya29.bob', refreshToken: '1//bob-rt', expiryTimestamp: exp };
+
+  fileCredentials.writeAgyCliCredentials(tokA, { geminiDir });
+  let ring = { ...tokA };
+  let failFileWrite = true;
+  let lockKeyringOnRollback = true;
+  let ringWrites = 0;
+
+  const makeService = () => createAntigravityManagerService({
+    baseDir,
+    fetch: async (url, init) => {
+      const auth = String(init?.headers?.authorization || '');
+      const isBob = auth.includes('ya29.bob');
+      if (String(url).includes('loadCodeAssist')) {
+        return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+      }
+      if (String(url).includes('retrieveUserQuotaSummary')) {
+        return new Response(JSON.stringify({
+          groups: [{
+            displayName: 'Gemini Models',
+            buckets: [{ window: '5h', remainingFraction: isBob ? 0.9 : 0 }]
+          }]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ models: {} }), { status: 200 });
+    },
+    switcherDeps: {
+      platform: 'linux',
+      home: dir,
+      geminiDir,
+      oauth: { ensureFreshToken: async (tok) => tok },
+      deviceProfile: {
+        getStoragePath: () => null,
+        readDeviceProfileAsync: async () => null,
+        generateDeviceProfile: () => ({})
+      },
+      keyring: {
+        writeToSystemKeyringAsync: async (payload) => {
+          ringWrites += 1;
+          if (lockKeyringOnRollback && payload.refreshToken === tokA.refreshToken) {
+            throw new Error('keyring locked during rollback');
+          }
+          ring = { ...payload };
+        },
+        readFromSystemKeyringAsync: async () => ring
+      },
+      fileCredentials: {
+        writeAgyCliCredentialsAsync: async (payload, opts) => {
+          if (failFileWrite) throw new Error('EACCES writing CLI credential file');
+          return await fileCredentials.writeAgyCliCredentialsAsync(payload, opts);
+        }
+      }
+    }
+  });
+
+  const svc = makeService();
+  t.after(() => svc.stop());
+
+  const seedStore = createAntigravityManagerStore({ baseDir });
+  const accA = seedStore.upsertAccount({ email: tokA.email }, tokA);
+  const accB = seedStore.upsertAccount({ email: tokB.email }, tokB);
+  seedStore.setActiveAccount('agy', accA.id);
+
+  const svcLive = makeService();
+  t.after(() => svcLive.stop());
+  svcLive.updateConfig({
+    defaultSwitchTarget: 'agy',
+    autoSwitchEnabled: true,
+    refreshSlideDelaySecs: 0
+  });
+
+  const exhaustedLimits = {
+    providers: [{
+      provider: 'antigravity',
+      source: 'rpc',
+      sourceDetail: 'cli',
+      status: 'ok',
+      accountEmail: tokA.email,
+      windows: [{ kind: 'session', label: 'Gemini 5-hour', usedPercent: 100, windowMinutes: 300, showMeter: true }]
+    }]
+  };
+
+  // 1. Auto-switch triggers, CLI file write fails, and keyring rollback ALSO fails -> reports inconsistent keyring and pauses auto-switch
+  const autoRes = await svcLive.onLocalLimitsUpdated(exhaustedLimits);
+  assert.equal(autoRes.triggered, true);
+  assert.equal(autoRes.ok, false);
+  assert.equal(autoRes.rollbackFailed, true);
+  assert.deepEqual(autoRes.inconsistentTargets, ['keyring']);
+  assert.equal(autoRes.autoSwitchPaused, true);
+  assert.match(autoRes.error, /system keyring/i);
+  assert.match(autoRes.error, /Auto-switch has been paused/i);
+
+  const stateAfterFail = svcLive.getState();
+  assert.equal(stateAfterFail.activeAccounts.agy, accA.id);
+  assert.equal(stateAfterFail.config.autoSwitchEnabled, false, 'auto-switch must be disabled after rollback failure');
+  assert.deepEqual(stateAfterFail.credentialInconsistency?.inconsistentTargets, ['keyring']);
+  assert.equal(stateAfterFail.lastAutoSwitch?.rollbackFailed, true);
+  assert.deepEqual(stateAfterFail.lastAutoSwitch?.inconsistentTargets, ['keyring']);
+
+  // 2. Further quota events refuse to continue auto-switching while credentials remain inconsistent
+  const WritesBeforeRetry = ringWrites;
+  const blockedRetry = await svcLive.onLocalLimitsUpdated(exhaustedLimits);
+  assert.equal(blockedRetry.triggered, false);
+  assert.equal(blockedRetry.skipped, 'credential_inconsistency');
+  assert.equal(ringWrites, WritesBeforeRetry);
+
+  // 3. Restarting service preserves paused auto-switch and credentialInconsistency warning
+  svcLive.stop();
+  const restartedSvc = makeService();
+  t.after(() => restartedSvc.stop());
+  assert.equal(restartedSvc.getState().config.autoSwitchEnabled, false);
+  assert.deepEqual(restartedSvc.getState().credentialInconsistency?.inconsistentTargets, ['keyring']);
+
+  // 4. Repairing faults and running a clean manual switch clears credentialInconsistency and aligns all 3 stores on B
+  failFileWrite = false;
+  lockKeyringOnRollback = false;
+  const repaired = await restartedSvc.switchAccountTo(accB.id, 'agy');
+  assert.equal(repaired.ok, true);
+  assert.equal(restartedSvc.getState().credentialInconsistency, null);
+  assert.equal(restartedSvc.getState().activeAccounts.agy, accB.id);
+  assert.equal(ring.refreshToken, tokB.refreshToken);
+  const cliFileAfterRepair = fileCredentials.readAgyCliCredentials({ geminiDir });
+  assert.equal(cliFileAfterRepair?.refreshToken, tokB.refreshToken);
+});

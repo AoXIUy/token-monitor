@@ -149,6 +149,35 @@ function createAntigravityManagerService(options) {
   const MANUAL_ACK_PENDING_TTL_MS = 10 * 60_000;
   /** @type {Record<string, any> | null} */
   let lastAutoSwitch = store.getLastAutoSwitch();
+  /**
+   * Latched when a failed AGY CLI switch also fails rollback verification, leaving local
+   * credentials potentially split across accounts. Blocks further automatic switches until
+   * a verified switch completes or the user explicitly re-enables auto-switching.
+   * @type {{
+   *   at: number,
+   *   target: string,
+   *   inconsistentTargets: string[],
+   *   cliFilePath: string,
+   *   primaryError: string,
+   *   error: string,
+   *   autoSwitchPaused: boolean
+   * } | null}
+   */
+  let credentialInconsistency = (
+    lastAutoSwitch?.rollbackFailed === true
+    && Array.isArray(lastAutoSwitch?.inconsistentTargets)
+    && lastAutoSwitch.inconsistentTargets.length > 0
+  )
+    ? {
+        at: Number(lastAutoSwitch.at || nowMsFn()),
+        target: String(lastAutoSwitch.target || 'agy'),
+        inconsistentTargets: [...lastAutoSwitch.inconsistentTargets],
+        cliFilePath: '',
+        primaryError: String(lastAutoSwitch.primaryError || lastAutoSwitch.error || ''),
+        error: String(lastAutoSwitch.error || ''),
+        autoSwitchPaused: Boolean(lastAutoSwitch.autoSwitchPaused)
+      }
+    : null;
 
   /**
    * @param {Record<string, any>} record
@@ -1162,7 +1191,13 @@ function createAntigravityManagerService(options) {
       isSwitching: switching,
       switchingAccountId,
       isAutoSwitching: autoSwitchInFlight,
-      lastAutoSwitch
+      lastAutoSwitch,
+      credentialInconsistency: credentialInconsistency
+        ? {
+            ...credentialInconsistency,
+            inconsistentTargets: [...credentialInconsistency.inconsistentTargets]
+          }
+        : null
     };
   }
 
@@ -1188,7 +1223,7 @@ function createAntigravityManagerService(options) {
     if (stopped || typeof options.probeLocalLimits !== 'function') {
       return opts.fallbackLimits ? await onLocalLimitsUpdated(opts.fallbackLimits) : null;
     }
-    if (!store.getConfig().autoSwitchEnabled) return null;
+    if (credentialInconsistency || !store.getConfig().autoSwitchEnabled) return null;
     if (localProbeInFlight || autoSwitchInFlight || switching || isWarmupInFlight()) return null;
     const now = nowMsFn();
     if (!opts.bypassMinInterval && lastLocalProbeAtMs > 0 && now - lastLocalProbeAtMs < AUTO_SWITCH_ACTIVITY_MIN_INTERVAL_MS) {
@@ -1226,7 +1261,7 @@ function createAntigravityManagerService(options) {
    * @param {boolean} [bypassMinInterval]
    */
   function scheduleLocalQuotaProbe(delayMs, reason, bypassMinInterval = false) {
-    if (stopped || typeof options.probeLocalLimits !== 'function' || !store.getConfig().autoSwitchEnabled) return;
+    if (stopped || credentialInconsistency || typeof options.probeLocalLimits !== 'function' || !store.getConfig().autoSwitchEnabled) return;
     if (localProbeDebounceTimer && !bypassMinInterval) return;
     clearLocalProbeDebounceTimer();
     localProbeDebounceTimer = setTimeout(() => {
@@ -1237,7 +1272,7 @@ function createAntigravityManagerService(options) {
   }
 
   function reconcileAutoSwitchMonitor() {
-    if (stopped || !started || typeof options.probeLocalLimits !== 'function' || !store.getConfig().autoSwitchEnabled) {
+    if (stopped || !started || credentialInconsistency || typeof options.probeLocalLimits !== 'function' || !store.getConfig().autoSwitchEnabled) {
       clearAutoSwitchMonitorTimers();
       return;
     }
@@ -1273,6 +1308,9 @@ function createAntigravityManagerService(options) {
   function updateConfig(patch) {
     const src = patch && typeof patch === 'object' ? patch : {};
     const touchedAutoSwitch = AUTO_SWITCH_CONFIG_KEYS.some((key) => Object.prototype.hasOwnProperty.call(src, key));
+    if (src.autoSwitchEnabled === true && credentialInconsistency) {
+      credentialInconsistency = null;
+    }
     const updated = store.updateConfig(src);
     resetEmptyPoolBackoff();
     if (touchedAutoSwitch) {
@@ -1707,6 +1745,7 @@ function createAntigravityManagerService(options) {
     switchingAccountId = account.id;
     notifyStateChanged(false);
     let switchedOk = false;
+    let rollbackStateDirty = false;
     try {
       /** @type {any} */
       let res = await switcher.switchAccount({
@@ -1772,6 +1811,11 @@ function createAntigravityManagerService(options) {
       switchedOk = Boolean(res?.ok);
       if (switchedOk) {
         lastSwitchCompletedAtMs = nowMsFn();
+        const normalizedTarget = String(res?.target || target || '').trim().toLowerCase();
+        if (credentialInconsistency && (normalizedTarget === 'agy' || Boolean(switchOpts?.syncAgyCli))) {
+          credentialInconsistency = null;
+          reconcileAutoSwitchMonitor();
+        }
       }
       if (switchedOk && !switchOpts?.isAutoSwitch && account.email) {
         manualAck = {
@@ -1815,11 +1859,68 @@ function createAntigravityManagerService(options) {
       }
       return res;
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      const errObj = /** @type {Record<string, any> | null} */ (error && typeof error === 'object' ? error : null);
+      const errMsg = error instanceof Error ? error.message : String(error);
+      if (errObj?.rollbackFailed === true && Array.isArray(errObj.inconsistentTargets) && errObj.inconsistentTargets.length > 0) {
+        const inconsistentTargets = errObj.inconsistentTargets.map((/** @type {unknown} */ item) => String(item || '').trim()).filter(Boolean);
+        const primaryError = typeof errObj.primaryMessage === 'string' && errObj.primaryMessage.trim()
+          ? errObj.primaryMessage.trim()
+          : errMsg;
+        const cliFilePath = typeof errObj.cliFilePath === 'string' ? errObj.cliFilePath : '';
+        const wasAutoSwitchEnabled = store.getConfig().autoSwitchEnabled === true;
+        if (wasAutoSwitchEnabled) {
+          store.updateConfig({ autoSwitchEnabled: false });
+          pendingAutoSwitchLimits = null;
+          busyDeferralStartedAtMs = 0;
+          clearAutoSwitchMonitorTimers();
+        }
+        const finalError = wasAutoSwitchEnabled
+          ? `${errMsg} Auto-switch has been paused to prevent using mismatched credentials.`
+          : errMsg;
+        credentialInconsistency = {
+          at: nowMsFn(),
+          target: String(target || 'agy').trim().toLowerCase() || 'agy',
+          inconsistentTargets,
+          cliFilePath,
+          primaryError,
+          error: finalError,
+          autoSwitchPaused: wasAutoSwitchEnabled
+        };
+        if (!switchOpts?.isAutoSwitch && wasAutoSwitchEnabled) {
+          const activeId = store.getActiveAccounts()?.agy;
+          const prevEmail = activeId ? (store.getAccount(activeId)?.email || '') : '';
+          commitAutoSwitchRecord({
+            at: nowMsFn(),
+            fromEmail: prevEmail,
+            toEmail: account.email || account.id,
+            target: String(target || 'agy'),
+            mode: 'cli',
+            triggerLabel: 'Manual switch rollback failure',
+            ok: false,
+            error: finalError,
+            primaryError,
+            rollbackFailed: true,
+            inconsistentTargets,
+            autoSwitchPaused: true
+          });
+        }
+        rollbackStateDirty = true;
+        (logger.error || console.error)(`[antigravity-manager] ${finalError}`);
+        return {
+          ok: false,
+          error: finalError,
+          primaryError,
+          rollbackFailed: true,
+          inconsistentTargets,
+          cliFilePath,
+          autoSwitchPaused: wasAutoSwitchEnabled
+        };
+      }
+      return { ok: false, error: errMsg };
     } finally {
       switching = false;
       switchingAccountId = null;
-      notifyStateChanged(switchedOk);
+      notifyStateChanged(switchedOk || rollbackStateDirty);
     }
   }
 
@@ -1920,6 +2021,15 @@ function createAntigravityManagerService(options) {
    * @param {ReturnType<typeof autoSwitch.evaluateLocalQuotaTrigger>} evalRes
    */
   async function runAutoSwitchFlow(evalRes) {
+    if (credentialInconsistency) {
+      return {
+        ok: false,
+        skipped: 'credential_inconsistency',
+        error: credentialInconsistency.error,
+        rollbackFailed: true,
+        inconsistentTargets: [...credentialInconsistency.inconsistentTargets]
+      };
+    }
     if (stopped || autoSwitchInFlight || switching || isWarmupInFlight()) {
       return { ok: false, skipped: 'busy' };
     }
@@ -2070,7 +2180,15 @@ function createAntigravityManagerService(options) {
         resumedCount: Number(switchRes?.resumedCount || 0),
         resumedConversations: Array.isArray(switchRes?.resumedConversations) ? switchRes.resumedConversations : [],
         ...(switchRes?.resumeError ? { resumeError: String(switchRes.resumeError) } : {}),
-        ...(switchRes?.error ? { error: String(switchRes.error) } : {})
+        ...(switchRes?.error ? { error: String(switchRes.error) } : {}),
+        ...(switchRes?.rollbackFailed
+          ? {
+              rollbackFailed: true,
+              inconsistentTargets: Array.isArray(switchRes.inconsistentTargets) ? switchRes.inconsistentTargets : [],
+              ...(switchRes?.primaryError ? { primaryError: String(switchRes.primaryError) } : {}),
+              ...(switchRes?.autoSwitchPaused ? { autoSwitchPaused: true } : {})
+            }
+          : {})
       });
       try { options.onAutoSwitchCompleted?.(record); } catch (_) {}
       return { ...switchRes, account: best, lastAutoSwitch: record };
@@ -2213,6 +2331,16 @@ function createAntigravityManagerService(options) {
    */
   async function onLocalLimitsUpdated(limits) {
     if (stopped) return { triggered: false, skipped: 'stopped' };
+    if (credentialInconsistency) {
+      pendingAutoSwitchLimits = null;
+      busyDeferralStartedAtMs = 0;
+      return {
+        triggered: false,
+        skipped: 'credential_inconsistency',
+        error: credentialInconsistency.error,
+        inconsistentTargets: [...credentialInconsistency.inconsistentTargets]
+      };
+    }
     const cfg = store.getConfig();
     if (!cfg.autoSwitchEnabled) {
       pendingAutoSwitchLimits = null;
