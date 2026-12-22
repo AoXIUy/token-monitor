@@ -76,13 +76,6 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 ---
 
 <details>
-<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.120.0...v0.120.1">v0.120.0...v0.120.1</a></summary>
-
-<!-- github-generated-release-notes -->
-
-</details>
-
-<details>
 <summary>繁體中文 · 한국어 · 日本語</summary>
 
 <details>
@@ -153,5 +146,12 @@ Tokscale 已随应用内置，并通过 Token Monitor 发布版本更新。你�
 - **Linux x86_64 AppImage** — [Token-Monitor-0.120.1-x86_64.AppImage](https://github.com/AoXIUy/token-monitor/releases/download/v0.120.1/Token-Monitor-0.120.1-x86_64.AppImage)
 
 </details>
+
+</details>
+
+<details>
+<summary><strong>Full Changelog:</strong> <a href="https://github.com/AoXIUy/token-monitor/compare/v0.120.0...v0.120.1">v0.120.0...v0.120.1</a></summary>
+
+<!-- github-generated-release-notes -->
 
 </details>

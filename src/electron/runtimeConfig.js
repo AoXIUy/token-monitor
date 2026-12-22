@@ -25,6 +25,7 @@ const MODE_STRUCTURAL_KEYS = Object.freeze([
   'secret',
   'hubHostBind',
   'hubHostPort',
+  'hubHostHttpsUrl',
   'hubHostSecret',
   'hubHostTlsEnabled',
   'hubHostTlsMode',

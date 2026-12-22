@@ -582,6 +582,12 @@ Object.assign(els, {
   hubHostTlsExportCertButton: document.getElementById('hubHostTlsExportCertButton'),
   hubHostTlsClearButton: document.getElementById('hubHostTlsClearButton'),
   hubHostTlsMessage: document.getElementById('hubHostTlsMessage'),
+  hubHttpsSection: document.getElementById('hubHttpsSection'),
+  hubHttpsToggle: document.getElementById('hubHttpsToggle'),
+  hubHttpsSummary: document.getElementById('hubHttpsSummary'),
+  hubHttpsBody: document.getElementById('hubHttpsBody'),
+  hubHttpsUrlInput: document.getElementById('hubHttpsUrlInput'),
+  hubLegacyHostNote: document.getElementById('hubLegacyHostNote'),
   hubSecretInput: document.getElementById('hubSecretInput'),
   hubSecretCopyButton: document.getElementById('hubSecretCopyButton'),
   hubSecretRegenButton: document.getElementById('hubSecretRegenButton'),
@@ -10692,9 +10698,27 @@ function renderHubStatus() {
   renderIcloudStatus();
   if (!els.hubStatusRow || !els.hubAddressList) return;
   const info = state.hubInfo;
-  renderHostTlsUi(info);
+  if (typeof renderHostTlsUi === 'function') renderHostTlsUi(info);
   const port = Number(state.settings.hubHostPort || 17321);
-  if (!info) {
+  const httpsOrigin = String(state.settings.hubHostHttpsUrl || info?.httpsUrl || '');
+  const hasHttps = Boolean(httpsOrigin);
+  if (els.hubLegacyHostNote) els.hubLegacyHostNote.hidden = hasHttps;
+  if (els.hubHttpsSummary) {
+    els.hubHttpsSummary.textContent = t(hasHttps ? 'settings.sync.httpsProxyEnabled' : 'settings.sync.httpsProxyOptional');
+  }
+  if (els.hubHttpsSection) {
+    els.hubHttpsSection.dataset.active = String(hasHttps);
+    if ((els.hubHttpsSection.dataset.syncedHttps || '') !== httpsOrigin) {
+      els.hubHttpsSection.dataset.syncedHttps = httpsOrigin;
+      if (hasHttps && els.hubHttpsBody) {
+        els.hubHttpsBody.hidden = false;
+        els.hubHttpsToggle?.setAttribute('aria-expanded', 'true');
+      }
+    }
+  }
+  const awaitingHost = info?.listening && !info.error
+    && (state.settings.hubHostHttpsUrl || '') !== (info.httpsUrl || '');
+  if (!info || awaitingHost) {
     els.hubStatusRow.textContent = t('settings.sync.starting');
     els.hubStatusRow.className = 'hub-status';
     els.hubAddressList.replaceChildren();
@@ -10713,9 +10737,9 @@ function renderHubStatus() {
     els.hubAddressList.replaceChildren();
     return;
   }
-  els.hubStatusRow.textContent = t('settings.sync.listening', { port: info.listeningPort });
+  els.hubStatusRow.textContent = t(info.httpsUrl ? 'settings.sync.listeningLoopback' : 'settings.sync.listening', { port: info.listeningPort });
   els.hubStatusRow.className = 'hub-status ok';
-  renderHubAddresses(info.lanAddresses || [], info.listeningPort, info);
+  renderHubAddresses(info.lanAddresses || [], info.listeningPort, info.httpsUrl);
 }
 
 const SYNC_PANEL_AGE_REFRESH_MS = 30_000;
@@ -11021,16 +11045,14 @@ function renderHubBuildStatus() {
 }
 
 let hubAddressesExpanded = false;
-function hubAddressRow(addr, port, scheme = 'http') {
-  const proto = scheme === 'https' ? 'https' : 'http';
-  const url = `${proto}://${addr.address}:${port}`;
+function hubAddressRow(url, interfaceName = '') {
   const row = document.createElement('div');
   row.className = 'hub-address-row';
   const code = document.createElement('code');
   code.textContent = url;
   const ifaceLabel = document.createElement('span');
   ifaceLabel.className = 'hub-address-iface';
-  ifaceLabel.textContent = addr.interface;
+  ifaceLabel.textContent = interfaceName;
   const copy = document.createElement('button');
   copy.type = 'button';
   copy.className = 'icon-button';
@@ -11041,11 +11063,20 @@ function hubAddressRow(addr, port, scheme = 'http') {
   return row;
 }
 
-function renderHubAddresses(addresses, port, info = state.hubInfo) {
+function renderHubAddresses(addresses, port, httpsUrl = '') {
   els.hubAddressList.replaceChildren();
-  const scheme = info?.scheme === 'https' ? 'https' : 'http';
+  if (httpsUrl) {
+    const header = document.createElement('div');
+    header.className = 'hub-address-header';
+    header.textContent = t('settings.sync.connectWith');
+    els.hubAddressList.append(header, hubAddressRow(httpsUrl));
+    return;
+  }
+  const info = typeof state !== 'undefined' ? state.hubInfo : null;
+  const scheme = info?.scheme;
+  const proto = scheme === 'https' ? 'https' : 'http';
   const bindLoopback = info?.bindHost === '127.0.0.1';
-  const dnsSans = scheme === 'https' && Array.isArray(info?.tls?.cert?.san?.dns)
+  const dnsSans = proto === 'https' && Array.isArray(info?.tls?.cert?.san?.dns)
     ? info.tls.cert.san.dns
         .filter((name) => typeof name === 'string' && name.trim() && !name.includes('*'))
         .map((name) => ({ address: name.trim(), interface: 'TLS SAN' }))
@@ -11071,14 +11102,15 @@ function renderHubAddresses(addresses, port, info = state.hubInfo) {
   const header = document.createElement('div');
   header.className = 'hub-address-header';
   header.textContent = t('settings.sync.connectWith');
-  els.hubAddressList.append(header, hubAddressRow(ordered[0], port, scheme));
+  const lanRow = (addr) => hubAddressRow(`${proto}://${addr.address}:${port}`, addr.interface);
+  els.hubAddressList.append(header, lanRow(ordered[0]));
   const rest = ordered.slice(1);
   if (rest.length === 0) return;
   const extra = document.createElement('div');
   extra.className = 'hub-address-extra';
   extra.id = 'hubAddressExtra';
   extra.hidden = !hubAddressesExpanded;
-  extra.append(...rest.map(addr => hubAddressRow(addr, port, scheme)));
+  extra.append(...rest.map(lanRow));
   const more = document.createElement('button');
   more.type = 'button';
   more.className = 'hub-address-more';
@@ -11087,7 +11119,7 @@ function renderHubAddresses(addresses, port, info = state.hubInfo) {
   more.textContent = hubAddressesExpanded ? t('settings.sync.fewerAddresses') : t('settings.sync.moreAddresses', { count: rest.length });
   more.addEventListener('click', () => {
     hubAddressesExpanded = !hubAddressesExpanded;
-    renderHubAddresses(addresses, port, info);
+    renderHubAddresses(addresses, port, httpsUrl);
     els.hubAddressList.querySelector('.hub-address-more')?.focus({ preventScroll: true });
   });
   // The toggle precedes the rows it reveals, so Tab reaches them next.
@@ -11249,11 +11281,14 @@ function syncPeriodButtonName(button, period, { tooltip = false } = {}) {
 }
 
 function placePeriodChips(list, order) {
-  if (Array.from(list.children).every((chip, index) => chip.dataset.period === order[index])
-    && list.children.length === order.length) return;
-  const focused = document.activeElement;
-  list.append(...order.map(period => periodChips.get(period)));
-  if (list.contains(focused) && document.activeElement !== focused) focused.focus({ preventScroll: true });
+  order.forEach((period, index) => {
+    const chip = periodChips.get(period);
+    const before = list.children[index] || null;
+    if (chip === before) return;
+    // Preserve focus while moving live chips so their tooltips don't reopen.
+    if (chip.isConnected) list.moveBefore(chip, before);
+    else list.insertBefore(chip, before);
+  });
 }
 
 async function savePeriodTabOrder(order, focusPeriod) {
@@ -11280,9 +11315,10 @@ const periodChips = new Map(fixedPeriodRangesApi.PERIOD_TAB_OPTIONS.map(period =
   chip.className = 'tab period-tab-chip';
   chip.dataset.period = period;
   chip.append(document.createElement('span'));
+  const dismissTooltip = () => chip.querySelector('.limit-detail-tooltip:popover-open')?.hidePopover();
   chip.addEventListener('pointerdown', event => {
     if (!periodOrderSaving && chip.parentElement === shownPeriodTabs) {
-      chip.querySelector('.limit-detail-tooltip:popover-open')?.hidePopover();
+      dismissTooltip();
       periodTabDrag.startRowDrag(event, period);
     }
   });
@@ -11294,7 +11330,7 @@ const periodChips = new Map(fixedPeriodRangesApi.PERIOD_TAB_OPTIONS.map(period =
     draggedPeriod = period;
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData('text/plain', period);
-    chip.querySelector('.limit-detail-tooltip:popover-open')?.hidePopover();
+    dismissTooltip();
     chip.classList.add('dragging');
   });
   chip.addEventListener('dragend', () => {
@@ -11305,6 +11341,7 @@ const periodChips = new Map(fixedPeriodRangesApi.PERIOD_TAB_OPTIONS.map(period =
   });
   chip.addEventListener('click', () => {
     if (periodOrderSaving || draggedPeriod || periodTabDrag.isDragging() || chip.getAttribute('aria-disabled') === 'true') return;
+    dismissTooltip();
     const order = shownPeriodOrder();
     const next = order.includes(period) ? order.filter(id => id !== period) : [...order, period];
     void savePeriodTabOrder(next, period);
@@ -11319,6 +11356,7 @@ const periodChips = new Map(fixedPeriodRangesApi.PERIOD_TAB_OPTIONS.map(period =
     const target = index + offset;
     if (target < 0 || target >= order.length) return;
     order.splice(target, 0, ...order.splice(index, 1));
+    dismissTooltip();
     void savePeriodTabOrder(order, period);
   });
   return [period, chip];
@@ -11457,7 +11495,8 @@ const HUB_DRAFT_FIELDS = [
   ['hubUrl', 'hubUrlInput'],
   ['secret', 'secretInput'],
   ['deviceId', 'deviceIdInput'],
-  ['hubHostPort', 'hubPortInput']
+  ['hubHostPort', 'hubPortInput'],
+  ['hubHostHttpsUrl', 'hubHttpsUrlInput']
 ];
 const hubDraftDirty = Object.fromEntries(HUB_DRAFT_FIELDS.map(([field]) => [field, false]));
 const hubDraftRevisions = Object.fromEntries(HUB_DRAFT_FIELDS.map(([field]) => [field, 0]));
@@ -11650,7 +11689,7 @@ function finishClientConnectionSave(submittedRevisions, editRevision) {
 }
 
 function hubDraftFieldIsActive(field) {
-  return field !== 'hubHostPort' || state.settings?.hubMode === 'host';
+  return !['hubHostPort', 'hubHostHttpsUrl'].includes(field) || state.settings?.hubMode === 'host';
 }
 
 function syncHubDraftDirty(field) {
@@ -11730,7 +11769,7 @@ function normalizeHubDraftValue(field, value, fallback) {
 function hubDraftValuesFromInputs() {
   const values = {};
   for (const [field, inputId] of HUB_DRAFT_FIELDS) {
-    if (field === 'hubHostPort' && state.settings?.hubMode !== 'host') continue;
+    if (!hubDraftFieldIsActive(field)) continue;
     // The client URL and secret only apply to (and are only visible in) client
     // mode; another mode's Save must not apply a pending client draft.
     if ((field === 'hubUrl' || field === 'secret') && state.settings?.hubMode !== 'client') continue;
@@ -11744,7 +11783,7 @@ function hubDraftValuesFromInputs() {
 function hubDraftValuesFromSettings() {
   const values = {};
   for (const [field] of HUB_DRAFT_FIELDS) {
-    if (field === 'hubHostPort' && state.settings?.hubMode !== 'host') continue;
+    if (!hubDraftFieldIsActive(field)) continue;
     // The client URL and secret only apply to (and are only visible in) client
     // mode; another mode's Save must not apply a pending client draft.
     if ((field === 'hubUrl' || field === 'secret') && state.settings?.hubMode !== 'client') continue;
@@ -16832,6 +16871,13 @@ els.currencyRateOverrideInput?.addEventListener('change', async () => {
   if (Number.isFinite(num) && num > 0) next[code] = num;
   else delete next[code];                  // cleared/invalid -> revert to auto
   await saveSettings({ currencyRates: next });
+});
+
+els.hubHttpsToggle?.addEventListener('click', () => {
+  if (!els.hubHttpsBody) return;
+  const nextOpen = els.hubHttpsBody.hidden;
+  els.hubHttpsBody.hidden = !nextOpen;
+  els.hubHttpsToggle.setAttribute('aria-expanded', String(nextOpen));
 });
 
 els.hubSecretCopyButton?.addEventListener('click', () => {

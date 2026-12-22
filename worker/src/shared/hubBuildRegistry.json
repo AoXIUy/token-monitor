@@ -573,6 +573,10 @@
       {
         "revision": 143,
         "buildId": "sha256:b106270bf23213074e18443064dbb0225a9b2cdad6cb45d6e5694d56152c5cea"
+      },
+      {
+        "revision": 144,
+        "buildId": "sha256:0f850fdf40055fc168db28ba3f96c810d895b0ae86247c8264e69afe414f7d5a"
       }
     ],
     "node-hub": [

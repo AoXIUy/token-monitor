@@ -1143,6 +1143,19 @@ function normalizeHubPort(value, fallback = HUB_DEFAULT_PORT) {
   return n;
 }
 
+function normalizeHubHostHttpsUrl(value = '') {
+  if (typeof value !== 'string') throw new Error('Enter an HTTPS Hub address.');
+  const address = value.trim();
+  if (!address) return '';
+  if (/^https:\/\/[^\s\\/?#@]+\/?$/i.test(address)) {
+    try {
+      const url = new URL(address);
+      if (url.port !== '0') return `https://${url.hostname}:${url.port || '443'}`;
+    } catch (_) {}
+  }
+  throw new Error('Enter an HTTPS Hub address with only a hostname and optional port.');
+}
+
 function isBoundsOnScreen(bounds) {
   if (!bounds || typeof bounds.x !== 'number' || typeof bounds.y !== 'number') return false;
   try {
@@ -1994,6 +2007,11 @@ function readSettings() {
     merged.cursorDisabledAccountIds = normalizeCursorDisabledAccountIds(merged.cursorDisabledAccountIds);
     merged.cursorManualAccountIds = normalizeCursorAccountIds(merged.cursorManualAccountIds);
     merged.hubHostPort = normalizeHubPort(merged.hubHostPort);
+    try {
+      merged.hubHostHttpsUrl = normalizeHubHostHttpsUrl(merged.hubHostHttpsUrl);
+    } catch (_) {
+      // Leave an invalid saved address present so Host startup fails closed.
+    }
     merged.hubHostSecret = typeof merged.hubHostSecret === 'string' ? merged.hubHostSecret : '';
     delete merged.workbuddyEndpoint;
     merged.archivedClientUsage = normalizeArchivedClientUsage(merged.archivedClientUsage);
@@ -3164,7 +3182,9 @@ function sendHubPush(payload) {
 
 function getHubInfo() {
   const port = normalizeHubPort(settings?.hubHostPort);
-  const bindHost = embeddedHub?.host || normalizeHubHostBind(settings?.hubHostBind);
+  const bindHost = embeddedHub?.host || (typeof normalizeHubHostBind === 'function'
+    ? normalizeHubHostBind(settings?.hubHostBind)
+    : '0.0.0.0');
   const liveTls = embeddedHub?.hub?.tlsStatus?.() || null;
   const hasConfiguredMaterial = Boolean(
     settings?.hubHostTlsPfxPath
@@ -3174,7 +3194,9 @@ function getHubInfo() {
     enabled: settings?.hubHostTlsEnabled === true,
     mode: settings?.hubHostTlsMode === 'path' ? 'path' : 'managed',
     format: settings?.hubHostTlsPfxPath ? 'pfx' : settings?.hubHostTlsCertPath ? 'pem' : null,
-    minVersion: normalizeHubHostTlsMinVersion(settings?.hubHostTlsMinVersion),
+    minVersion: typeof normalizeHubHostTlsMinVersion === 'function'
+      ? normalizeHubHostTlsMinVersion(settings?.hubHostTlsMinVersion)
+      : 'TLSv1.2',
     hsts: false,
     watch: false,
     cert: settings?.hubHostTlsCertMetadata || null,
@@ -3183,6 +3205,8 @@ function getHubInfo() {
     warnings: []
   };
   const scheme = embeddedHub?.scheme || (tls.enabled ? 'https' : 'http');
+  const httpsUrl = embeddedHub?.httpsUrl || '';
+  const hasProxyHttps = Boolean(settings?.hubHostHttpsUrl || httpsUrl);
   return {
     mode: settings?.hubMode || 'local',
     bindHost,
@@ -3192,12 +3216,13 @@ function getHubInfo() {
     listening: Boolean(embeddedHub),
     listeningPort: embeddedHub ? embeddedHub.port : null,
     error: embeddedHubError,
-    lanAddresses: lanIpv4Addresses(),
+    httpsUrl,
+    lanAddresses: hasProxyHttps ? [] : lanIpv4Addresses(),
     tls: {
       ...tls,
       configured: hasConfiguredMaterial || Boolean(liveTls?.enabled)
     },
-    insecureNonLoopbackHttp: !tls.enabled && bindHost !== '127.0.0.1',
+    insecureNonLoopbackHttp: !tls.enabled && !hasProxyHttps && bindHost !== '127.0.0.1',
     icloud: icloudRuntimeHandle?.getStatus?.() || {
       state: process.platform === 'darwin' ? 'waiting' : 'unavailable',
       availability: process.platform === 'darwin' ? 'unknown' : 'unavailable',
@@ -3317,6 +3342,8 @@ function ensureOpenClawBridge() {
 }
 
 function createEmbeddedHost(onFailure) {
+  // Refuse a malformed saved address rather than falling back to a LAN HTTP listener.
+  const httpsUrl = normalizeHubHostHttpsUrl(settings.hubHostHttpsUrl);
   const port = normalizeHubPort(settings.hubHostPort);
   if (!settings.hubHostSecret) {
     const previous = settings;
@@ -3343,6 +3370,7 @@ function createEmbeddedHost(onFailure) {
   const bindHost = typeof normalizeHubHostBind === 'function'
     ? normalizeHubHostBind(settings.hubHostBind)
     : '0.0.0.0';
+  const effectiveHost = httpsUrl ? '127.0.0.1' : bindHost;
   const tlsConfig = typeof buildHostTlsConfigFromSettings === 'function'
     ? buildHostTlsConfigFromSettings(settings)
     : null;
@@ -3353,7 +3381,7 @@ function createEmbeddedHost(onFailure) {
   const hub = createHub({
     port,
     deployment: 'app',
-    host: bindHost,
+    host: effectiveHost,
     secret,
     ...(tlsConfig ? { tls: tlsConfig } : {}),
     syncSessionTitles: settings.hubSyncSessionTitles === true,
@@ -3376,7 +3404,7 @@ function createEmbeddedHost(onFailure) {
     onFailure
   });
   const scheme = hub.scheme || (tlsConfig ? 'https' : 'http');
-  return { hub, port, host: bindHost, scheme, secret };
+  return { hub, host: effectiveHost, port, scheme, secret, httpsUrl };
 }
 
 async function stopEmbeddedHub() {
@@ -3591,7 +3619,7 @@ function getAccountPresentationSync() {
       try { return getSyncContentCredentials().resolvePresentationIdentity(context); } catch (_) { return ''; }
     },
     getCacheIdentity: () => settings.limitAccountPresentationCacheIdentity || '',
-    loadJournal: () => (Array.isArray(settings.limitAccountPresentationPending) ? settings.limitAccountPresentationPending : []),
+    loadJournal: () => (settings.limitAccountPresentationPending === undefined ? [] : settings.limitAccountPresentationPending),
     saveJournal: (journal) => {
       settings = { ...settings, limitAccountPresentationPending: journal };
       saveSettings({ throwOnError: true });
@@ -6141,6 +6169,11 @@ function openViewFromTray(viewId) {
   sendMainWindowEvent('view:open', normalized);
 }
 
+function openDashboardFromTray() {
+  if (screenUiSuspended) return;
+  createDashboardWindow();
+}
+
 function enabledTrayCodexAccounts() {
   return sortCodexAccountsForDisplay(
     codexAccountsForRenderer().filter((account) => account.enabled !== false)
@@ -6272,6 +6305,7 @@ function ensureTray() {
     },
     onCancelMouseDown: () => { recentPopoverBlur = null; },
     onOpenView: openViewFromTray,
+    onOpenDashboard: openDashboardFromTray,
     onOpenAntigravityManager: () => { if (!screenUiSuspended) createAntigravityManagerWindow(); },
     onRefresh: () => { void refreshFromTray(); },
     onSetTrayContent: setTrayContentFromMenu,
@@ -8572,6 +8606,9 @@ app.whenReady().then(() => {
     patch = prepareHubProfilePatch(settings, patch, {
       resolveCaDraft: (token) => resolveClientCaDraft(token)
     });
+    if (patch.hubHostHttpsUrl !== undefined) {
+      patch = { ...patch, hubHostHttpsUrl: normalizeHubHostHttpsUrl(patch.hubHostHttpsUrl) };
+    }
     const skinSelection = preparePluginSkinSettings(patch, settings, pluginRuntime);
     patch = skinSelection.patch;
     const contentRuntime = getSyncContentRuntime();

@@ -395,6 +395,10 @@ function buildTrayMenuTemplate(options = {}) {
         click: () => callback('onOpenView')(value)
       }))
     },
+    {
+      label: t('dashboard.menuLabel'),
+      click: callback('onOpenDashboard')
+    },
     ...(codexItem ? [codexItem] : []),
     ...(state.antigravityManagerAvailable === true ? [{
       label: t('trayMenu.antigravityManager'),
@@ -465,6 +469,7 @@ function createTray({
   onRestartPluginsSafe,
   onPluginMenu,
   onOpenView,
+  onOpenDashboard,
   onOpenAntigravityManager,
   onQuit,
   onRefresh,
@@ -492,6 +497,7 @@ function createTray({
     onRestartPluginsSafe,
     onPluginMenu,
     onOpenView,
+    onOpenDashboard,
     onOpenAntigravityManager,
     onQuit,
     onRefresh,
