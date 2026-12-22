@@ -1902,6 +1902,9 @@ function createAntigravityManagerService(options) {
       if (reasonCode === 'unified_login_required' || reasonCode === 'UNIFIED_KEYRING_NOT_FOUND') {
         return 'Antigravity unified session requires signing in once via the official Antigravity window before switching; original login has been preserved.';
       }
+      if (reasonCode === 'ambiguous_instances') {
+        return 'Multiple Antigravity desktop instances were detected; unable to determine the unique switch target, so the original login has been preserved.';
+      }
       if (reasonCode === 'original_identity_unconfirmed') {
         return 'Unable to confirm the currently logged-in Antigravity desktop account; original login has been preserved.';
       }
@@ -1997,12 +2000,15 @@ function createAntigravityManagerService(options) {
           instance: inspected.instance || null
         };
       } else {
+        const precheckReason = inspected.reasonCode === 'ambiguous_instances'
+          ? 'ambiguous_instances'
+          : 'original_identity_unconfirmed';
         return {
           ok: false,
           status: /** @type {const} */ ('backup_blocked'),
           stage: /** @type {const} */ ('precheck'),
-          reasonCode: inspected.reasonCode === 'ambiguous_instances' ? 'ambiguous_instances' : 'original_identity_unconfirmed',
-          error: describeSwitchFailureMessage('backup_blocked', 'original_identity_unconfirmed')
+          reasonCode: precheckReason,
+          error: describeSwitchFailureMessage('backup_blocked', precheckReason)
         };
       }
     }

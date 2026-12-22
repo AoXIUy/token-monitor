@@ -139,6 +139,8 @@ function isHelperProcess(name, argsStr, exePath) {
     || argsL.includes('nodeipc')
     || argsL.includes('max-old-space-size')
     || argsL.includes('node_modules')
+    || argsL.includes('sidecar_sdk')
+    || argsL.includes('--import=file://')
     || argsL.includes('--standalone')
     || argsL.includes('--subclient_type')
     || argsL.includes('--override_ide_name')
@@ -1587,6 +1589,38 @@ function deriveInstallRoot(exePath, platform = process.platform) {
 }
 
 /**
+ * Resolve the platform's canonical default Electron `--user-data-dir` path(s) for Classic or IDE desktop.
+ *
+ * @param {string | null} [targetIde]
+ * @param {{ platform?: NodeJS.Platform, home?: string, env?: NodeJS.ProcessEnv }} [deps]
+ * @returns {string[]}
+ */
+function getDefaultDesktopUserDataDirs(targetIde = null, deps = {}) {
+  const platform = deps.platform || process.platform;
+  const env = deps.env || process.env;
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const isIde = targetIde === 'ide';
+  const folderNames = isIde
+    ? ['Antigravity IDE', 'antigravity-ide', 'AntigravityIDE', 'antigravity_ide']
+    : (platform === 'linux' ? ['Antigravity', 'antigravity'] : ['Antigravity']);
+
+  if (platform === 'win32') {
+    const appData = String(env.APPDATA || '').trim();
+    const home = deps.home || String(env.USERPROFILE || env.UserProfile || env.HOME || '').trim() || (!deps.env ? os.homedir() : '');
+    const base = appData || (home ? pathApi.join(home, 'AppData', 'Roaming') : '');
+    return base ? folderNames.map((name) => pathApi.join(base, name)) : [];
+  }
+
+  const home = deps.home || String(env.HOME || '').trim() || os.homedir();
+  if (platform === 'darwin') {
+    return home ? folderNames.map((name) => pathApi.join(home, 'Library', 'Application Support', name)) : [];
+  }
+
+  const xdgConfig = String(env.XDG_CONFIG_HOME || '').trim() || (home ? pathApi.join(home, '.config') : '');
+  return xdgConfig ? folderNames.map((name) => pathApi.join(xdgConfig, name)) : [];
+}
+
+/**
  * Group running desktop processes into distinct desktop instances (`mainProc`, owned helpers,
  * owned `language_server` processes, `userDataDir`, `exePath`, and `(pid, startTime)` signatures).
  *
@@ -1660,17 +1694,53 @@ function describeDesktopInstances(targetIde = null, procs = listProcesses(), opt
     });
   }
 
-  // Assign helper GUI processes to their owning main instance
+  // Pass 1: assign helper GUI processes with a direct ppid ancestry link to their owning main instance
+  /** @type {ReturnType<typeof listProcesses>} */
+  const unlinkedHelpers = [];
   for (const proc of runningAppProcs) {
     if (mainPidSet.has(proc.pid)) continue;
-    let ownerPid = findOwningMainPid(proc);
-    if (!ownerPid && instancesByMain.size === 1) {
+    const ownerPid = findOwningMainPid(proc);
+    const inst = ownerPid ? instancesByMain.get(ownerPid) : null;
+    if (inst) {
+      inst.helperProcs.push(proc);
+      inst.allPids.add(proc.pid);
+      inst.ownedSignatures.set(proc.pid, Number(proc.startTime || 0));
+    } else {
+      unlinkedHelpers.push(proc);
+    }
+  }
+
+  // Inherit Chromium/Electron's effective `--user-data-dir` from directly owned GPU/renderer/utility
+  // helpers when the main launcher process was started with the default profile (no explicit flag).
+  for (const inst of instancesByMain.values()) {
+    if (inst.userDataDir) continue;
+    /** @type {Map<string, string>} */
+    const helperDirs = new Map();
+    for (const helper of inst.helperProcs) {
+      const rawDir = chromiumUserDataDir(helper.args);
+      if (!rawDir) continue;
+      const normDir = normalizeInstancePath(rawDir, platform);
+      if (normDir && !helperDirs.has(normDir)) {
+        helperDirs.set(normDir, rawDir);
+      }
+    }
+    if (helperDirs.size === 1) {
+      const [[normDir, rawDir]] = [...helperDirs.entries()];
+      inst.userDataDir = rawDir;
+      inst.normalizedUserDataDir = normDir;
+    }
+  }
+
+  // Pass 2: assign any remaining reparented/unlinked helper processes using the resolved userDataDir
+  for (const proc of unlinkedHelpers) {
+    let ownerPid = 0;
+    if (instancesByMain.size === 1) {
       const only = [...instancesByMain.values()][0];
       const procUdir = normalizeInstancePath(chromiumUserDataDir(proc.args), platform);
       if (!procUdir || !only.normalizedUserDataDir || procUdir === only.normalizedUserDataDir) {
         ownerPid = only.mainPid;
       }
-    } else if (!ownerPid && instancesByMain.size > 1) {
+    } else if (instancesByMain.size > 1) {
       const procUdir = normalizeInstancePath(chromiumUserDataDir(proc.args), platform);
       if (procUdir) {
         const matched = [...instancesByMain.values()].filter((inst) => inst.normalizedUserDataDir === procUdir);
@@ -1981,12 +2051,25 @@ async function closeAntigravity(timeoutSec = 20, targetIde = null, deps = {}) {
  */
 function cleanSpawnEnv(baseEnv, platform) {
   const env = { ...baseEnv };
+  const appDir = platform === 'linux' ? String(baseEnv.APPDIR || '').trim() : '';
+  const fromAppImage = platform === 'linux' && Boolean(baseEnv.APPIMAGE || appDir);
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.NODE_OPTIONS;
   if (platform === 'linux') {
     delete env.APPIMAGE;
     delete env.APPDIR;
     delete env.OWD;
+    delete env.APPIMAGE_EXTRACT_AND_RUN;
+    if (fromAppImage) {
+      delete env.ARGV0;
+    }
+    if (appDir && env.LD_LIBRARY_PATH) {
+      const kept = String(env.LD_LIBRARY_PATH)
+        .split(':')
+        .filter((seg) => seg && seg !== appDir && !seg.startsWith(`${appDir}/`));
+      if (kept.length > 0) env.LD_LIBRARY_PATH = kept.join(':');
+      else delete env.LD_LIBRARY_PATH;
+    }
   }
   return env;
 }
@@ -2125,6 +2208,7 @@ module.exports = {
   getAntigravityExecutablePath,
   getAntigravityExecutablePathAsync,
   getArgsFromRunningProcess,
+  getDefaultDesktopUserDataDirs,
   getLanguageServerPids,
   getMainRunningInstances,
   getRunningInstances,

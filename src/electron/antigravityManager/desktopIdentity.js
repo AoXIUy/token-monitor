@@ -223,14 +223,29 @@ async function inspectClassicDesktopIdentityOnce(options = {}) {
     ? pm.normalizeInstancePath
     : processManager.normalizeInstancePath;
   const normPath = (/** @type {string | null | undefined} */ p) => normPathFn(p, platform);
+  const defaultDirsFn = typeof pm.getDefaultDesktopUserDataDirs === 'function'
+    ? pm.getDefaultDesktopUserDataDirs
+    : processManager.getDefaultDesktopUserDataDirs;
+  const defaultProfileDirs = new Set(
+    defaultDirsFn('classic', { platform, home: homeDir, env })
+      .map((dir) => normPath(dir))
+      .filter(Boolean)
+  );
+  // Canonicalize the platform's default user-data-dir and an omitted main-process flag (`""`)
+  // as the same default profile so real Electron launches (where only GPU/renderer helpers carry
+  // `--user-data-dir`) and early cold-start polls match cleanly without relaxing custom-profile isolation.
+  const canonicalProfileDir = (/** @type {string} */ dirNorm) => (
+    !dirNorm || defaultProfileDirs.has(dirNorm) ? '' : dirNorm
+  );
   const expectedUdirNorm = normPath(options.expectedUserDataDir ?? options.launchHandle?.userDataDir ?? null);
+  const expectedProfileKey = canonicalProfileDir(expectedUdirNorm);
   const hasExplicitExpectedUdir = options.expectedUserDataDir !== undefined || Boolean(options.launchHandle?.userDataDir);
 
   // Filter live Classic desktop instances excluding pre-restart instances and mismatched --user-data-dir profiles
   const candidateInstances = described.instances.filter((inst) => {
     if (isExcludedProcess(inst.mainPid, inst.mainStartTime, mainExcluded)) return false;
     if (isExcludedProcess(inst.mainPid, inst.mainStartTime, allExcluded)) return false;
-    if (hasExplicitExpectedUdir && inst.normalizedUserDataDir !== expectedUdirNorm) {
+    if (hasExplicitExpectedUdir && canonicalProfileDir(inst.normalizedUserDataDir) !== expectedProfileKey) {
       return false;
     }
     return true;

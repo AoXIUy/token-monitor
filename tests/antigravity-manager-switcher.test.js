@@ -1889,4 +1889,25 @@ test('keyring syncUnifiedAppKeyringAsync fails closed on read-back mismatch and 
     code: handleExit.getExitInfo().code,
     signal: handleExit.getExitInfo().signal
   }, { code: 133, signal: 'SIGTRAP' });
+
+  // cleanSpawnEnv strips Linux AppImage mount variables and APPDIR segments from LD_LIBRARY_PATH
+  const cleanLinuxSpawnEnv = processManager.cleanSpawnEnv({
+    PATH: '/usr/bin',
+    APPIMAGE: '/home/user/Token-Monitor.AppImage',
+    APPDIR: '/tmp/.mount_Token-XYZ',
+    OWD: '/home/user',
+    ARGV0: '/home/user/Token-Monitor.AppImage',
+    APPIMAGE_EXTRACT_AND_RUN: '1',
+    ELECTRON_RUN_AS_NODE: '1',
+    NODE_OPTIONS: '--require /tmp/foo.cjs',
+    LD_LIBRARY_PATH: '/tmp/.mount_Token-XYZ/usr/lib:/tmp/.mount_Token-XYZ:/usr/local/lib'
+  }, 'linux');
+  assert.equal(cleanLinuxSpawnEnv.APPIMAGE, undefined);
+  assert.equal(cleanLinuxSpawnEnv.APPDIR, undefined);
+  assert.equal(cleanLinuxSpawnEnv.OWD, undefined);
+  assert.equal(cleanLinuxSpawnEnv.ARGV0, undefined);
+  assert.equal(cleanLinuxSpawnEnv.APPIMAGE_EXTRACT_AND_RUN, undefined);
+  assert.equal(cleanLinuxSpawnEnv.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(cleanLinuxSpawnEnv.NODE_OPTIONS, undefined);
+  assert.equal(cleanLinuxSpawnEnv.LD_LIBRARY_PATH, '/usr/local/lib');
 });

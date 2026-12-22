@@ -400,3 +400,108 @@ test('desktopIdentity rejects mismatched socket ownership, retries mid-round ses
   assert.equal(slowStartVerified.status, 'verified');
   assert.equal(slowStartVerified.email, 'user-b@example.test');
 });
+
+test('desktopIdentity matches default-launched Electron Antigravity (no main --user-data-dir, helper carries default dir) while isolating custom profiles', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ident-default-udir-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const homeDir = path.join(root, 'home');
+  const defaultUdir = path.join(homeDir, '.config', 'Antigravity');
+  const customUdir = path.join(root, 'custom-profile');
+  fs.mkdirSync(path.join(homeDir, '.gemini', 'antigravity', 'daemon'), { recursive: true });
+
+  const portByPid = new Map();
+  const srvDefault = await startMockRpcServer((req, res) => {
+    const key = 'remotes:9105';
+    const set = portByPid.get(key) || new Set();
+    if (req.socket?.remotePort) set.add(req.socket.remotePort);
+    portByPid.set(key, set);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url?.endsWith('/GetAuthStatus')) {
+      res.end(JSON.stringify({ authResult: { hasValidAuth: true, unified: true, sessionGeneration: '7' } }));
+      return;
+    }
+    res.end(JSON.stringify({ userStatus: { email: 'default-owner@example.test' } }));
+  });
+  t.after(srvDefault.close);
+  portByPid.set(9105, srvDefault.port);
+
+  const mainBin = '/opt/Antigravity/antigravity-app';
+  const lsBin = '/opt/Antigravity/resources/bin/language_server';
+  const defaultProcsWithHelpers = [
+    { pid: 9101, ppid: 1, startTime: 4000, name: 'antigravity-app', exePath: mainBin, argv0: mainBin, args: `${mainBin} --remote-debugging-port=0` },
+    { pid: 9102, ppid: 9101, startTime: 4002, name: 'antigravity-app', exePath: mainBin, argv0: mainBin, args: `${mainBin} --type=gpu-process --user-data-dir=${defaultUdir}` },
+    { pid: 9103, ppid: 9101, startTime: 4003, name: 'antigravity-app', exePath: mainBin, argv0: mainBin, args: `${mainBin} --type=renderer --user-data-dir=${defaultUdir}` },
+    { pid: 9105, ppid: 9101, startTime: 4005, name: 'language_server', exePath: lsBin, argv0: lsBin, args: `${lsBin} --standalone --csrf_token tok-9105 --override_ide_name antigravity --subclient_type hub` },
+    { pid: 9106, ppid: 9105, startTime: 4006, name: 'antigravity-app', exePath: mainBin, argv0: mainBin, args: `${mainBin} --import=file:///opt/sidecar/register_loader.js ../launch.mjs device-hub` }
+  ];
+
+  // 1. describeDesktopInstances groups sidecar_sdk child as helper and inherits userDataDir from GPU/renderer helpers
+  const described = processManager.describeDesktopInstances('classic', defaultProcsWithHelpers, { platform: 'linux' });
+  assert.equal(described.instances.length, 1);
+  assert.equal(described.instances[0].mainPid, 9101);
+  assert.equal(described.instances[0].userDataDir, defaultUdir);
+  assert.equal(described.instances[0].helperProcs.some((p) => p.pid === 9106), true);
+
+  let liveProcs = defaultProcsWithHelpers;
+  const pm = {
+    ...processManager,
+    listProcessesAsync: async () => liveProcs,
+    listProcesses: () => liveProcs
+  };
+  const spawn = makeProbeSpawn({ getProcs: () => liveProcs, portByPid, socketOwned: true });
+
+  // 2. Real-world Electron pre-switch check: expectedUserDataDir comes from helper (defaultUdir) -> matches!
+  const withDefaultExpected = await desktopIdentity.inspectClassicDesktopIdentityOnce({
+    platform: 'linux',
+    homeDir,
+    env: { HOME: homeDir },
+    expectedUserDataDir: defaultUdir,
+    processManager: pm,
+    probeDeps: { platform: 'linux', homeDir, env: { HOME: homeDir }, spawn }
+  });
+  assert.equal(withDefaultExpected.status, 'logged_in');
+  assert.equal(withDefaultExpected.email, 'default-owner@example.test');
+
+  // 3. Cold-start before GPU/renderer helpers spawn (mainProc has no --user-data-dir yet) still matches defaultUdir!
+  liveProcs = [defaultProcsWithHelpers[0], defaultProcsWithHelpers[3]];
+  const coldStartDefault = await desktopIdentity.inspectClassicDesktopIdentityOnce({
+    platform: 'linux',
+    homeDir,
+    env: { HOME: homeDir },
+    expectedUserDataDir: defaultUdir,
+    expectedEmail: 'default-owner@example.test',
+    processManager: pm,
+    probeDeps: { platform: 'linux', homeDir, env: { HOME: homeDir }, spawn }
+  });
+  assert.equal(coldStartDefault.status, 'verified');
+  assert.equal(coldStartDefault.email, 'default-owner@example.test');
+
+  // 4. Custom profile isolation remains strict: expecting customUdir MUST reject default-launched instance (with or without helpers)
+  liveProcs = defaultProcsWithHelpers;
+  const customMismatch = await desktopIdentity.inspectClassicDesktopIdentityOnce({
+    platform: 'linux',
+    homeDir,
+    env: { HOME: homeDir },
+    expectedUserDataDir: customUdir,
+    processManager: pm,
+    probeDeps: { platform: 'linux', homeDir, env: { HOME: homeDir }, spawn }
+  });
+  assert.equal(customMismatch.status, 'not_running');
+
+  // 5. Reverse case: default instance + custom sibling running together -> expecting defaultUdir selects ONLY default instance!
+  liveProcs = [
+    ...defaultProcsWithHelpers,
+    { pid: 9201, ppid: 1, startTime: 4100, name: 'antigravity-app', exePath: mainBin, argv0: mainBin, args: `${mainBin} --user-data-dir=${customUdir}` }
+  ];
+  const defaultScoped = await desktopIdentity.inspectClassicDesktopIdentityOnce({
+    platform: 'linux',
+    homeDir,
+    env: { HOME: homeDir },
+    expectedUserDataDir: defaultUdir,
+    processManager: pm,
+    probeDeps: { platform: 'linux', homeDir, env: { HOME: homeDir }, spawn }
+  });
+  assert.equal(defaultScoped.status, 'logged_in');
+  assert.equal(defaultScoped.instance?.mainPid, 9101);
+});
