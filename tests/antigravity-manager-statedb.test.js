@@ -314,3 +314,138 @@ test('stateDb handles Windows APPDATA fallback, Linux XDG_CONFIG_HOME/servers, l
   const fallbackRes = stateDb.extractOAuthStateFromDb(fallbackDbPath);
   assert.equal(fallbackRes.refreshToken, '1//legacy-fallback-rt');
 });
+
+test('stateDb snapshotManagedStateDbRows and restoreManagedStateDbRows restore modified/deleted rows with exact SQLite types, preserve unrelated keys, detect conflicts, and omit .backup files', async (t) => {
+  const desktopSwitchSnapshot = require('../src/electron/antigravityManager/desktopSwitchSnapshot');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-db-snap-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const homeDir = path.join(dir, 'home');
+  const geminiDir = path.join(homeDir, '.gemini');
+  const xdgConfig = path.join(homeDir, '.config');
+  const globalStorage = path.join(xdgConfig, 'antigravity', 'User', 'globalStorage');
+  fs.mkdirSync(geminiDir, { recursive: true });
+  fs.mkdirSync(globalStorage, { recursive: true });
+
+  const dbPath = path.join(globalStorage, 'state.vscdb');
+  const storagePath = path.join(globalStorage, 'storage.json');
+  fs.writeFileSync(storagePath, JSON.stringify({
+    'telemetry.machineId': 'm-orig',
+    'telemetry.macMachineId': 'mac-orig',
+    'telemetry.devDeviceId': 'dev-orig',
+    'telemetry.sqmId': '{SQM-ORIG}',
+    telemetry: {
+      machineId: 'm-orig',
+      macMachineId: 'mac-orig',
+      devDeviceId: 'dev-orig',
+      sqmId: '{SQM-ORIG}'
+    },
+    'window.zoomLevel': 1.25
+  }, null, 2), 'utf8');
+
+  // Seed state.vscdb with distinct SQLite storage classes:
+  // - BLOB on enterprisePreferences (deleted during injectTokenToDbAsync)
+  // - TEXT on jetskiStateSync.agentManagerInitState (deleted during injectTokenToDbAsync)
+  // - INTEGER on telemetry.serviceMachineId
+  // - Unrelated user rows (BLOB + TEXT) that must never be altered
+  // - Intentionally OMIT antigravityOnboarding so injectTokenToDbAsync creates it and restore removes it!
+  const enterpriseBlob = Buffer.from([0x0a, 0x04, 0xde, 0xad, 0xbe, 0xef]);
+  const unrelatedBlob = Buffer.from([0x01, 0x02, 0x03, 0xfe]);
+  const seedDb = new DatabaseSync(dbPath);
+  seedDb.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
+  const ins = seedDb.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)');
+  ins.run('antigravityUnifiedStateSync.oauthToken', 'orig-oauth-topic-a');
+  ins.run('antigravityUnifiedStateSync.enterprisePreferences', enterpriseBlob);
+  ins.run('jetskiStateSync.agentManagerInitState', 'orig-jetski-init-a');
+  ins.run('cloudcode.userState', JSON.stringify({ user: { email: 'orig-a@example.test' } }));
+  ins.run('telemetry.serviceMachineId', 123456789n);
+  ins.run('storage.serviceMachineId', 'dev-orig');
+  ins.run('workbench.panel.chat', 'unrelated-chat-layout');
+  ins.run('custom.binaryExtensionState', unrelatedBlob);
+  seedDb.close();
+
+  const rowSnap = stateDb.snapshotManagedStateDbRows(dbPath);
+  assert.equal(rowSnap.status, 'present');
+  assert.equal(rowSnap.rows.get('antigravityUnifiedStateSync.enterprisePreferences')?.valueType, 'blob');
+  assert.equal(rowSnap.rows.get('telemetry.serviceMachineId')?.valueType, 'integer');
+  assert.equal(rowSnap.rows.get('antigravityOnboarding')?.existed, false);
+
+  // Inject account B with createBackup: false -> MUST NOT create state.vscdb.backup!
+  await stateDb.injectTokenToDbAsync(dbPath, {
+    accessToken: 'ya29.target-b',
+    refreshToken: '1//target-b-rt',
+    expiry: 1850000000,
+    email: 'target-b@example.test',
+    serviceMachineId: 'svc-b',
+    storageServiceMachineId: 'dev-b'
+  }, { createBackup: false });
+  assert.equal(fs.existsSync(`${dbPath}.backup`), false, 'managed Classic switch must not generate extra state.vscdb.backup');
+
+  // Confirm injection deleted enterprisePreferences + jetskiStateSync.agentManagerInitState and created antigravityOnboarding
+  const midDb = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(midDb.prepare('SELECT value FROM ItemTable WHERE key = ?').get('antigravityUnifiedStateSync.enterprisePreferences'), undefined);
+  assert.equal(midDb.prepare('SELECT value FROM ItemTable WHERE key = ?').get('jetskiStateSync.agentManagerInitState'), undefined);
+  assert.equal(midDb.prepare('SELECT value FROM ItemTable WHERE key = ?').get('antigravityOnboarding')?.value, 'true');
+  midDb.close();
+
+  // Restore managed rows and verify exact values + SQLite storage classes + unrelated rows untouched
+  const restoreRes = stateDb.restoreManagedStateDbRows(dbPath, rowSnap);
+  assert.equal(restoreRes.ok, true);
+
+  const afterDb = new DatabaseSync(dbPath, { readOnly: true });
+  const qTypeAndVal = afterDb.prepare('SELECT typeof(value) AS t, value AS v FROM ItemTable WHERE key = ?');
+  const entAfter = qTypeAndVal.get('antigravityUnifiedStateSync.enterprisePreferences');
+  assert.equal(entAfter?.t, 'blob');
+  assert.deepEqual(Buffer.from(entAfter.v), enterpriseBlob);
+
+  const jetskiAfter = qTypeAndVal.get('jetskiStateSync.agentManagerInitState');
+  assert.equal(jetskiAfter?.t, 'text');
+  assert.equal(jetskiAfter?.v, 'orig-jetski-init-a');
+
+  const svcIntAfter = qTypeAndVal.get('telemetry.serviceMachineId');
+  assert.equal(svcIntAfter?.t, 'integer');
+  assert.equal(Number(svcIntAfter?.v), 123456789);
+
+  assert.equal(qTypeAndVal.get('antigravityOnboarding'), undefined, 'newly created onboarding row must be removed on restore');
+  assert.equal(qTypeAndVal.get('workbench.panel.chat')?.v, 'unrelated-chat-layout');
+  const unrelatedAfter = qTypeAndVal.get('custom.binaryExtensionState');
+  assert.equal(unrelatedAfter?.t, 'blob');
+  assert.deepEqual(Buffer.from(unrelatedAfter.v), unrelatedBlob);
+  afterDb.close();
+
+  // Verify desktopSwitchSnapshot refuses blind overwrite when a managed row is externally modified after our write
+  const deps = {
+    platform: 'linux',
+    home: homeDir,
+    geminiDir,
+    env: { HOME: homeDir, XDG_CONFIG_HOME: xdgConfig },
+    keyring: {
+      readRawSystemKeyringDetailedAsync: async () => ({ status: 'not_found', raw: null })
+    }
+  };
+  const fullSnapRes = await desktopSwitchSnapshot.captureDesktopSwitchSnapshotAsync({
+    effectiveTarget: 'classic',
+    syncAgyCli: false,
+    deps
+  });
+  assert.equal(fullSnapRes.ok, true);
+  await stateDb.injectTokenToDbAsync(dbPath, {
+    accessToken: 'ya29.b2',
+    refreshToken: '1//b2',
+    expiry: 1850000000,
+    email: 'b2@example.test'
+  }, { createBackup: false });
+  await desktopSwitchSnapshot.recordPostWriteFootprintAsync(fullSnapRes.snapshot, ['state_db'], deps);
+
+  // Simulate user externally signing into another account (modifying cloudcode.userState after postWrite)
+  const extDb = new DatabaseSync(dbPath);
+  extDb.prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)').run(
+    'cloudcode.userState',
+    JSON.stringify({ user: { email: 'external-c@example.test' } })
+  );
+  extDb.close();
+
+  const conflictCheck = await desktopSwitchSnapshot.inspectSnapshotForRestoreAsync(fullSnapRes.snapshot, deps);
+  assert.equal(conflictCheck.canRestore, false);
+  assert.ok(conflictCheck.conflicts.some((c) => c.includes('state_vscdb:cloudcode.userState')));
+});

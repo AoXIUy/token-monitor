@@ -200,6 +200,12 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     cancelWarmup: () => ipcRenderer.invoke('antigravityManager:cancelWarmup'),
     switchAccount: (id, targetClient) => ipcRenderer.invoke('antigravityManager:switchAccount', id, targetClient),
     switchBestAccount: (targetClient) => ipcRenderer.invoke('antigravityManager:switchBestAccount', targetClient),
+    reverifySwitch: (opId) => ipcRenderer.invoke('antigravityManager:reverifySwitch', typeof opId === 'string' ? opId : ''),
+    restorePreviousAccount: (opId) => ipcRenderer.invoke('antigravityManager:restorePreviousAccount', typeof opId === 'string' ? opId : ''),
+    dismissSwitchResult: (opts) => ipcRenderer.invoke('antigravityManager:dismissSwitchResult', {
+      opId: typeof opts?.opId === 'string' ? opts.opId : '',
+      discardRestore: opts?.discardRestore === true
+    }),
     detectActiveClients: () => ipcRenderer.invoke('antigravityManager:detectActiveClients'),
     startOAuthLogin: (clientKey) => ipcRenderer.invoke('antigravityManager:startOAuthLogin', clientKey),
     submitOAuthCode: (codeInput, opts) => ipcRenderer.invoke('antigravityManager:submitOAuthCode', codeInput, opts),

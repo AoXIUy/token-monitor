@@ -728,8 +728,48 @@ function readCandidateHttpEndpointsFromDaemonDirs(opts = {}) {
 }
 
 /**
+ * Verify that a bound desktop instance (`lsPid`, `lsStartTime`, optional `mainPid`, `mainStartTime`)
+ * is still alive in `procs` without PID reuse.
+ *
+ * @param {Array<{ pid: number, startTime?: number, name: string, exePath: string, argv0: string, args: string }>} procs
+ * @param {{
+ *   mainPid?: number,
+ *   mainStartTime?: number,
+ *   lsPid?: number,
+ *   lsStartTime?: number
+ * }} verifiedInstance
+ * @returns {boolean}
+ */
+function isVerifiedInstanceStillAlive(procs, verifiedInstance) {
+  const lsPid = Number(verifiedInstance?.lsPid || 0);
+  if (!Number.isSafeInteger(lsPid) || lsPid <= 0) return false;
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const lsNow = byPid.get(lsPid);
+  if (!lsNow) return false;
+  const expectedLsStart = Number(verifiedInstance?.lsStartTime || 0);
+  const actualLsStart = Number(lsNow.startTime || 0);
+  if (expectedLsStart > 0 && actualLsStart > 0 && actualLsStart !== expectedLsStart) {
+    return false;
+  }
+  const mainPid = Number(verifiedInstance?.mainPid || 0);
+  if (mainPid > 0) {
+    const mainNow = byPid.get(mainPid);
+    if (!mainNow) return false;
+    const expectedMainStart = Number(verifiedInstance?.mainStartTime || 0);
+    const actualMainStart = Number(mainNow.startTime || 0);
+    if (expectedMainStart > 0 && actualMainStart > 0 && actualMainStart !== expectedMainStart) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Poll until the newly switched Antigravity `language_server` exposes a reachable
  * `ConversationService` HTTP endpoint and `agentapi` binary.
+ * When `options.verifiedInstance` is provided, strictly scopes endpoint discovery and `agentapi`
+ * binary resolution to that exact verified desktop `language_server` (never falling back to CLI,
+ * IDE, or another desktop window's daemon file).
  *
  * @param {{
  *   timeoutMs?: number,
@@ -738,13 +778,22 @@ function readCandidateHttpEndpointsFromDaemonDirs(opts = {}) {
  *   homeDir?: string,
  *   env?: NodeJS.ProcessEnv,
  *   fs?: typeof fs,
- *   listProcessesAsync?: () => Promise<Array<{ pid: number, name: string, exePath: string, argv0: string, args: string }>>,
+ *   listProcessesAsync?: () => Promise<Array<{ pid: number, startTime?: number, name: string, exePath: string, argv0: string, args: string }>>,
  *   callConversationService?: typeof callConversationServiceHttp,
  *   sleep?: (ms: number) => Promise<void>,
  *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string },
- *   targetClient?: string | null
+ *   targetClient?: string | null,
+ *   verifiedInstance?: {
+ *     mainPid?: number,
+ *     mainStartTime?: number,
+ *     lsPid?: number,
+ *     lsStartTime?: number,
+ *     rpcPort?: number,
+ *     rpcCsrfToken?: string,
+ *     exePath?: string
+ *   } | null
  * }} [options]
- * @returns {Promise<{ port: number, csrfToken: string, command: { bin: string, prefixArgs: string[] } } | null>}
+ * @returns {Promise<{ port: number, csrfToken: string, lsPid?: number, command: { bin: string, prefixArgs: string[] } } | null>}
  */
 async function discoverLiveAgentApiEndpoint(options = {}) {
   const timeoutMs = Math.max(500, Number(options.timeoutMs || 18_000));
@@ -755,34 +804,55 @@ async function discoverLiveAgentApiEndpoint(options = {}) {
   const listProcsFn = options.listProcessesAsync || (() => processManager.listProcessesAsync({ platform: options.platform }));
   const callConv = options.callConversationService || callConversationServiceHttp;
   const deadline = Date.now() + timeoutMs;
+  const bound = options.verifiedInstance && Number(options.verifiedInstance.lsPid || 0) > 0
+    ? options.verifiedInstance
+    : null;
 
   while (Date.now() < deadline) {
     try {
       const procs = await listProcsFn();
-      const livePids = new Set(procs.map((p) => p.pid).filter((n) => n > 0));
+      if (bound && !isVerifiedInstanceStillAlive(procs, bound)) {
+        return null;
+      }
+
+      const scopedProcs = bound
+        ? procs.filter((p) => p.pid === bound.lsPid || (bound.mainPid && p.pid === bound.mainPid))
+        : procs;
+      const livePids = bound
+        ? new Set([Number(bound.lsPid)])
+        : new Set(procs.map((p) => p.pid).filter((n) => n > 0));
       const command = resolveAgentApiCommand({
         platform: options.platform,
         homeDir: options.homeDir,
         env: options.env,
-        procs,
+        procs: scopedProcs,
         fs: options.fs,
-        customExecutablePaths: options.customExecutablePaths,
-        targetClient: options.targetClient
+        customExecutablePaths: bound?.exePath
+          ? { ...(options.customExecutablePaths || {}), classic: bound.exePath }
+          : options.customExecutablePaths,
+        targetClient: bound ? 'classic' : options.targetClient
       });
 
       if (command) {
+        /** @type {Array<{ port: number, csrfToken: string }>} */
+        const httpCandidates = [];
+        if (bound && Number(bound.rpcPort || 0) > 0 && bound.rpcCsrfToken) {
+          httpCandidates.push({ port: Number(bound.rpcPort), csrfToken: String(bound.rpcCsrfToken) });
+        }
+
         const daemonEndpoints = readCandidateHttpEndpointsFromDaemonDirs({
           homeDir: options.homeDir,
           env: options.env,
           fs: options.fs,
           livePids,
-          targetClient: options.targetClient
+          targetClient: bound ? 'classic' : options.targetClient
         });
+        for (const d of daemonEndpoints) {
+          if (bound && d.pid !== Number(bound.lsPid)) continue;
+          httpCandidates.push({ port: d.port, csrfToken: d.csrfToken });
+        }
 
-        /** @type {Array<{ port: number, csrfToken: string }>} */
-        const httpCandidates = daemonEndpoints.map((d) => ({ port: d.port, csrfToken: d.csrfToken }));
-
-        if (httpCandidates.length === 0) {
+        if (httpCandidates.length === 0 && !bound) {
           try {
             const infos = await antigravityProbe.detectProcessInfos({
               platform: options.platform,
@@ -817,7 +887,12 @@ async function discoverLiveAgentApiEndpoint(options = {}) {
               body: { pageSize: 1, includeArchived: false },
               timeoutMs: 2500
             });
-            return { port: cand.port, csrfToken: cand.csrfToken, command };
+            return {
+              port: cand.port,
+              csrfToken: cand.csrfToken,
+              ...(bound ? { lsPid: Number(bound.lsPid) } : {}),
+              command
+            };
           } catch (_) {}
         }
       }
@@ -893,7 +968,17 @@ function runAgentApiSendMessage(command, conversationId, prompt, ctx) {
  *   discoverEndpoint?: typeof discoverLiveAgentApiEndpoint,
  *   sleep?: (ms: number) => Promise<void>,
  *   customExecutablePaths?: { classic?: string, ide?: string, cli?: string },
- *   targetClient?: string | null
+ *   targetClient?: string | null,
+ *   verifiedInstance?: {
+ *     mainPid?: number,
+ *     mainStartTime?: number,
+ *     lsPid?: number,
+ *     lsStartTime?: number,
+ *     rpcPort?: number,
+ *     rpcCsrfToken?: string,
+ *     exePath?: string
+ *   } | null,
+ *   verifyOwnershipBeforeSend?: (endpoint: { port: number, csrfToken: string, lsPid?: number }) => Promise<boolean>
  * }} [options]
  * @returns {Promise<{ ok: boolean, resumedIds: string[], skippedIds: string[], error?: string }>}
  */
@@ -908,6 +993,10 @@ async function resumeInterruptedConversations(targets, options = {}) {
   const prompt = normalizeAutoResumePrompt(options.prompt);
   const discoverFn = options.discoverEndpoint || discoverLiveAgentApiEndpoint;
   const callConv = options.callConversationService || callConversationServiceHttp;
+  const listProcsFn = options.listProcessesAsync || (() => processManager.listProcessesAsync({ platform: options.platform }));
+  const bound = options.verifiedInstance && Number(options.verifiedInstance.lsPid || 0) > 0
+    ? options.verifiedInstance
+    : null;
 
   const endpoint = await discoverFn(options);
   if (!endpoint) {
@@ -915,7 +1004,9 @@ async function resumeInterruptedConversations(targets, options = {}) {
       ok: false,
       resumedIds: [],
       skippedIds: [],
-      error: 'Antigravity ConversationService endpoint did not become ready after switch'
+      error: bound
+        ? 'Verified desktop Antigravity ConversationService endpoint is not available for task resume'
+        : 'Antigravity ConversationService endpoint did not become ready after switch'
     };
   }
 
@@ -928,6 +1019,24 @@ async function resumeInterruptedConversations(targets, options = {}) {
 
   for (const conversationId of validTargets) {
     try {
+      // Re-verify process & identity ownership right before sending each resume prompt
+      if (bound) {
+        const procsNow = await listProcsFn();
+        if (!isVerifiedInstanceStillAlive(procsNow, bound)) {
+          skippedIds.push(conversationId);
+          errors.push('Skipped task resume because verified desktop instance exited or changed');
+          continue;
+        }
+      }
+      if (typeof options.verifyOwnershipBeforeSend === 'function') {
+        const stillOwned = await options.verifyOwnershipBeforeSend(endpoint);
+        if (!stillOwned) {
+          skippedIds.push(conversationId);
+          errors.push('Skipped task resume because verified desktop instance ownership or account match was lost');
+          continue;
+        }
+      }
+
       try {
         const meta = await callConv({
           port: endpoint.port,
@@ -977,6 +1086,7 @@ module.exports = {
   discoverLiveAgentApiEndpoint,
   hasActivelyGeneratingTurn,
   inspectTranscriptTailInterruption,
+  isVerifiedInstanceStillAlive,
   normalizeAutoResumePrompt,
   parseSqliteTimestampMs,
   resolveAgentApiCommand,

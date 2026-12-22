@@ -1325,3 +1325,560 @@ test('AGY CLI switch snapshots original state, awaits parallel writes, and rolls
   );
   assert.equal(freshStore.getStateForRenderer().activeAccounts.agy, null);
 });
+
+test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified write and lowercase config detection, while legacy <2.40 fallback remains allowed', async (t) => {
+  const { execFileSync } = require('node:child_process');
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-repro-unified-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const homeDir = path.join(root, 'home');
+  const geminiDir = path.join(homeDir, '.gemini');
+  const lowercaseScope = path.join(homeDir, '.config', 'antigravity', 'credential-user-scope');
+  fs.mkdirSync(path.dirname(lowercaseScope), { recursive: true });
+  fs.mkdirSync(geminiDir, { recursive: true });
+  fs.writeFileSync(lowercaseScope, 'user', 'utf8');
+
+  // 1. Linux lowercase ~/.config/antigravity/credential-user-scope must be detected
+  const detectedMarkers = await switcher.detectUnifiedClassicSessionMarkersAsync({
+    platform: 'linux',
+    home: homeDir,
+    geminiDir,
+    env: { HOME: homeDir }
+  });
+  assert.equal(
+    detectedMarkers.scopeExists,
+    true,
+    'Linux lowercase ~/.config/antigravity/credential-user-scope must be recognized'
+  );
+
+  const exp = Math.floor(Date.now() / 1000) + 7200;
+  const tokA = {
+    email: 'acct-a@example.test',
+    accessToken: 'ya29.acct-a',
+    refreshToken: '1//rt-acct-a',
+    expiryTimestamp: exp
+  };
+  const tokB = {
+    email: 'acct-b@example.test',
+    accessToken: 'ya29.acct-b',
+    refreshToken: '1//rt-acct-b',
+    expiryTimestamp: exp
+  };
+
+  const { EventEmitter } = require('node:events');
+  const makeMockLinuxKeyring = (secretMap, { failUnifiedWrite = false } = {}) => {
+    const execFn = (_cmd, args, opts, cb) => {
+      const done = typeof opts === 'function' ? opts : cb;
+      const userIdx = args.indexOf('username');
+      const acctIdx = args.indexOf('account');
+      const key = userIdx >= 0 ? args[userIdx + 1] : (acctIdx >= 0 ? args[acctIdx + 1] : '');
+      if (args[0] === 'lookup') {
+        if (secretMap.has(key)) done(null, secretMap.get(key), '');
+        else done(Object.assign(new Error('not found'), { code: 1 }), '', '');
+        return;
+      }
+      if (args[0] === 'clear') {
+        secretMap.delete(key);
+        done(null, '', '');
+        return;
+      }
+      done(new Error(`unexpected secret-tool execFile args: ${args.join(' ')}`), '', '');
+    };
+    const spawnFn = (cmd, args) => {
+      const child = new EventEmitter();
+      child.stdout = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+      child.stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+      let buf = '';
+      child.stdin = {
+        on: () => {},
+        write: (chunk) => { buf += String(chunk || ''); },
+        end: (chunk) => {
+          if (chunk) buf += String(chunk);
+          process.nextTick(() => {
+            if (cmd === 'secret-tool' && args[0] === 'store') {
+              const userIdx = args.indexOf('username');
+              const key = userIdx >= 0 ? args[userIdx + 1] : '';
+              if (failUnifiedWrite && key === keyring.UNIFIED_ACCOUNT) {
+                child.stderr.emit('data', Buffer.from('permission denied', 'utf8'));
+                child.emit('close', 1);
+                return;
+              }
+              secretMap.set(key, buf);
+              child.emit('close', 0);
+              return;
+            }
+            child.emit('close', 1);
+          });
+        }
+      };
+      child.kill = () => {};
+      return child;
+    };
+    return { execFile: execFn, spawn: spawnFn };
+  };
+
+  const makeClassicDeps = (ver, krMocks, extra = {}) => ({
+    platform: 'linux',
+    home: homeDir,
+    geminiDir,
+    env: { HOME: homeDir },
+    execFile: krMocks.execFile,
+    spawn: krMocks.spawn,
+    oauth: { ensureFreshToken: async (tok) => tok },
+    fileCredentials,
+    deviceProfile: {
+      getStoragePath: () => path.join(homeDir, '.config', 'antigravity', 'User', 'globalStorage', 'storage.json'),
+      readDeviceProfileAsync: async () => null,
+      writeDeviceProfileAsync: async () => {},
+      syncClassicAppStorageOnboardingAsync: async () => {},
+      generateDeviceProfile: () => ({ machineId: 'm1', macMachineId: 'mm1', devDeviceId: 'd1', sqmId: '{S1}' })
+    },
+    stateDb: {
+      getDbPath: () => path.join(homeDir, '.config', 'antigravity', 'User', 'globalStorage', 'state.vscdb'),
+      injectTokenToDbAsync: async () => {}
+    },
+    processManager: {
+      listProcessesAsync: async () => [],
+      isAntigravityRunning: () => false,
+      getAntigravityExecutablePathAsync: async () => '/opt/Antigravity/antigravity',
+      detectAntigravityVersionAsync: async () => ver,
+      detectAntigravityVersion: () => ver,
+      compareSemver: processManager.compareSemver,
+      getArgsFromRunningProcess: () => [],
+      getUserDataDirFromProcess: () => null,
+      hasStdinBridgeLanguageServer: () => false,
+      closeAntigravity: async () => {},
+      startAntigravity: () => ({ pid: 9100 })
+    },
+    ...extra
+  });
+
+  // 2. Classic 2.42.0 unified session with missing gemini:antigravity-unified must NOT silently succeed on ordinary keyring alone
+  const storeMissingUnified = createAntigravityManagerStore({ baseDir: path.join(root, 'store-missing') });
+  storeMissingUnified.upsertAccount({ email: tokA.email }, tokA);
+  const savedBMissing = storeMissingUnified.upsertAccount({ email: tokB.email }, tokB);
+  const secretsMissingUnified = new Map([
+    [keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tokA)]
+  ]);
+  let missingUnifiedOutcome = null;
+  let missingUnifiedThrew = false;
+  try {
+    missingUnifiedOutcome = await switcher.switchAccount({
+      account: savedBMissing,
+      tokenData: storeMissingUnified.getAccountToken(savedBMissing.id),
+      targetClient: 'classic',
+      store: storeMissingUnified,
+      deps: makeClassicDeps('2.42.0', makeMockLinuxKeyring(secretsMissingUnified))
+    });
+  } catch (_) {
+    missingUnifiedThrew = true;
+  }
+  assert.equal(
+    missingUnifiedThrew || missingUnifiedOutcome?.ok === false,
+    true,
+    'Classic 2.42.0 unified session must not succeed when gemini:antigravity-unified is missing'
+  );
+
+  // 3. Classic 2.42.0 unified session where gemini:antigravity-unified write throws must NOT swallow the error and report ok:true
+  const storeThrowUnified = createAntigravityManagerStore({ baseDir: path.join(root, 'store-throw') });
+  storeThrowUnified.upsertAccount({ email: tokA.email }, tokA);
+  const savedBThrow = storeThrowUnified.upsertAccount({ email: tokB.email }, tokB);
+  const existingUnifiedA = JSON.stringify({
+    token: {
+      access_token: tokA.accessToken,
+      refresh_token: tokA.refreshToken,
+      token_type: 'Bearer',
+      expiry: new Date(tokA.expiryTimestamp * 1000).toISOString()
+    },
+    auth_method: 'consumer',
+    unified: true,
+    id_token_email: tokA.email,
+    writer_id: 'desktop-writer-242'
+  });
+  const secretsThrowUnified = new Map([
+    [keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tokA)],
+    [keyring.UNIFIED_ACCOUNT, existingUnifiedA]
+  ]);
+  let throwUnifiedOutcome = null;
+  let throwUnifiedRejected = false;
+  try {
+    throwUnifiedOutcome = await switcher.switchAccount({
+      account: savedBThrow,
+      tokenData: storeThrowUnified.getAccountToken(savedBThrow.id),
+      targetClient: 'classic',
+      store: storeThrowUnified,
+      deps: makeClassicDeps('2.42.0', makeMockLinuxKeyring(secretsThrowUnified, { failUnifiedWrite: true }))
+    });
+  } catch (_) {
+    throwUnifiedRejected = true;
+  }
+  assert.equal(
+    throwUnifiedRejected || throwUnifiedOutcome?.ok === false,
+    true,
+    'Classic 2.42.0 must fail when gemini:antigravity-unified update fails instead of leaving unified keyring on account A'
+  );
+
+  // 4. Legacy pre-2.40 Classic (2.39.0) without unified session markers still allows fallback without unified entry
+  const legacyHome = path.join(root, 'legacy-home');
+  const legacyGemini = path.join(legacyHome, '.gemini');
+  fs.mkdirSync(legacyGemini, { recursive: true });
+  const storeLegacy = createAntigravityManagerStore({ baseDir: path.join(root, 'store-legacy') });
+  const savedBLegacy = storeLegacy.upsertAccount({ email: tokB.email }, tokB);
+  const secretsLegacy = new Map([
+    [keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tokA)]
+  ]);
+  const legacyOutcome = await switcher.switchAccount({
+    account: savedBLegacy,
+    tokenData: storeLegacy.getAccountToken(savedBLegacy.id),
+    targetClient: 'classic',
+    store: storeLegacy,
+    deps: makeClassicDeps('2.39.0', makeMockLinuxKeyring(secretsLegacy), {
+      home: legacyHome,
+      geminiDir: legacyGemini,
+      env: { HOME: legacyHome }
+    })
+  });
+  assert.equal(legacyOutcome.ok, true, 'pre-2.40 Classic without unified markers remains compatible');
+
+  // 5. Private D-Bus + temporary gnome-keyring-daemon integration check on Linux (never touches user login keyring)
+  if (process.platform === 'linux') {
+    let hasKeyringTools = false;
+    try {
+      execFileSync('sh', ['-c', 'command -v dbus-run-session gnome-keyring-daemon secret-tool'], { stdio: 'ignore' });
+      hasKeyringTools = true;
+    } catch (_) {}
+    if (hasKeyringTools) {
+      const krTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-priv-dbus-'));
+      t.after(() => fs.rmSync(krTmp, { recursive: true, force: true }));
+      const privHome = path.join(krTmp, 'home');
+      const privData = path.join(krTmp, 'data');
+      const privCfg = path.join(krTmp, 'cfg');
+      const privRun = path.join(krTmp, 'run');
+      fs.mkdirSync(path.join(privHome, '.gemini'), { recursive: true });
+      fs.mkdirSync(path.join(privCfg, 'antigravity'), { recursive: true });
+      fs.mkdirSync(privData, { recursive: true });
+      fs.mkdirSync(privRun, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(privHome, '.gemini', 'antigravity-unified-session'), '1', 'utf8');
+      fs.writeFileSync(path.join(privCfg, 'antigravity', 'credential-user-scope'), 'user', 'utf8');
+
+      const runnerScript = path.join(krTmp, 'run-in-private-keyring.js');
+      const switcherPath = require.resolve('../src/electron/antigravityManager/switcher');
+      const storePath = require.resolve('../src/electron/antigravityManager/store');
+      const keyringPath = require.resolve('../src/electron/antigravityManager/keyring');
+      const pmPath = require.resolve('../src/electron/antigravityManager/processManager');
+      fs.writeFileSync(runnerScript, [
+        `'use strict';`,
+        `const path = require('node:path');`,
+        `const switcher = require(${JSON.stringify(switcherPath)});`,
+        `const { createAntigravityManagerStore } = require(${JSON.stringify(storePath)});`,
+        `const keyring = require(${JSON.stringify(keyringPath)});`,
+        `const processManager = require(${JSON.stringify(pmPath)});`,
+        `(async () => {`,
+        `  const home = process.env.HOME;`,
+        `  const geminiDir = path.join(home, '.gemini');`,
+        `  const exp = Math.floor(Date.now() / 1000) + 7200;`,
+        `  const tokA = { email: 'priv-a@example.test', accessToken: 'ya29.pa', refreshToken: '1//pa', expiryTimestamp: exp };`,
+        `  const tokB = { email: 'priv-b@example.test', accessToken: 'ya29.pb', refreshToken: '1//pb', expiryTimestamp: exp };`,
+        `  await keyring.writeToSystemKeyringAsync(tokA, { platform: 'linux', env: process.env });`,
+        `  const store = createAntigravityManagerStore({ baseDir: path.join(home, 'mgr') });`,
+        `  const savedB = store.upsertAccount({ email: tokB.email }, tokB);`,
+        `  let ok = false;`,
+        `  try {`,
+        `    const res = await switcher.switchAccount({`,
+        `      account: savedB,`,
+        `      tokenData: store.getAccountToken(savedB.id),`,
+        `      targetClient: 'classic',`,
+        `      store,`,
+        `      deps: {`,
+        `        platform: 'linux',`,
+        `        home,`,
+        `        geminiDir,`,
+        `        env: process.env,`,
+        `        oauth: { ensureFreshToken: async (tok) => tok },`,
+        `        deviceProfile: {`,
+        `          getStoragePath: () => path.join(process.env.XDG_CONFIG_HOME, 'antigravity', 'User', 'globalStorage', 'storage.json'),`,
+        `          readDeviceProfileAsync: async () => null,`,
+        `          writeDeviceProfileAsync: async () => {},`,
+        `          syncClassicAppStorageOnboardingAsync: async () => {},`,
+        `          generateDeviceProfile: () => ({ machineId: 'm', macMachineId: 'mm', devDeviceId: 'd', sqmId: '{S}' })`,
+        `        },`,
+        `        stateDb: {`,
+        `          getDbPath: () => path.join(process.env.XDG_CONFIG_HOME, 'antigravity', 'User', 'globalStorage', 'state.vscdb'),`,
+        `          injectTokenToDbAsync: async () => {}`,
+        `        },`,
+        `        processManager: {`,
+        `          listProcessesAsync: async () => [],`,
+        `          isAntigravityRunning: () => false,`,
+        `          getAntigravityExecutablePathAsync: async () => '/opt/Antigravity/antigravity',`,
+        `          detectAntigravityVersionAsync: async () => '2.42.0',`,
+        `          detectAntigravityVersion: () => '2.42.0',`,
+        `          compareSemver: processManager.compareSemver,`,
+        `          getArgsFromRunningProcess: () => [],`,
+        `          getUserDataDirFromProcess: () => null,`,
+        `          hasStdinBridgeLanguageServer: () => false,`,
+        `          closeAntigravity: async () => {},`,
+        `          startAntigravity: () => ({ pid: 9200 })`,
+        `        }`,
+        `      }`,
+        `    });`,
+        `    ok = Boolean(res && res.ok);`,
+        `  } catch (_) {`,
+        `    ok = false;`,
+        `  }`,
+        `  const unifiedDetail = await keyring.readRawSystemKeyringDetailedAsync({`,
+        `    platform: 'linux',`,
+        `    account: keyring.UNIFIED_ACCOUNT,`,
+        `    env: process.env`,
+        `  });`,
+        `  process.stdout.write(JSON.stringify({ ok, unifiedStatus: unifiedDetail.status }) + '\\n');`,
+        `})();`
+      ].join('\n'), 'utf8');
+
+      const rawOut = execFileSync(
+        'dbus-run-session',
+        [
+          '--',
+          'sh',
+          '-c',
+          'eval "$(printf \'\\n\' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null)"; exec "$1" "$2"',
+          'sh',
+          process.execPath,
+          runnerScript
+        ],
+        {
+          timeout: 15_000,
+          encoding: 'utf8',
+          env: {
+            PATH: process.env.PATH || '/usr/bin:/bin',
+            HOME: privHome,
+            XDG_DATA_HOME: privData,
+            XDG_CONFIG_HOME: privCfg,
+            XDG_RUNTIME_DIR: privRun,
+            DISPLAY: '',
+            WAYLAND_DISPLAY: '',
+            ...(process.env.ELECTRON_RUN_AS_NODE ? { ELECTRON_RUN_AS_NODE: '1', ELECTRON_NO_ASAR: '1' } : {})
+          }
+        }
+      );
+      const parsedPriv = JSON.parse(rawOut.trim().split('\n').pop() || '{}');
+      assert.equal(parsedPriv.unifiedStatus, 'not_found');
+      assert.equal(
+        parsedPriv.ok,
+        false,
+        'private D-Bus temporary keyring must not report Classic 2.42.0 switch ok when unified entry is missing'
+      );
+    }
+  }
+});
+
+test('Linux closeAntigravity signals only target Classic main process first, preserves sibling instance, SIGKILLs only owned survivors, and blocks writes when exit is unconfirmed', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-close-order-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const profA = path.join(dir, 'profile-a');
+  const profB = path.join(dir, 'profile-b');
+  const mainBin = '/opt/Antigravity/antigravity';
+  const lsBin = '/opt/Antigravity/resources/app/extensions/antigravity/bin/language_server_linux_x64';
+
+  // Case 1: Graceful exit — main process 6100 receives SIGTERM first and cleanly reaps its GPU + language_server children;
+  // sibling Classic instance 6200 on --user-data-dir=profB receives ZERO signals!
+  let liveProcs = [
+    { pid: 6100, ppid: 1, startTime: 1000, name: 'antigravity', exePath: mainBin, argv0: mainBin, args: `${mainBin} --user-data-dir=${profA}` },
+    { pid: 6101, ppid: 6100, startTime: 1002, name: 'antigravity', exePath: mainBin, argv0: mainBin, args: `${mainBin} --type=gpu-process` },
+    { pid: 6102, ppid: 6100, startTime: 1005, name: 'language_server_linux_x64', exePath: lsBin, argv0: lsBin, args: `${lsBin} --override_ide_name antigravity --subclient_type hub` },
+    { pid: 6200, ppid: 1, startTime: 2000, name: 'antigravity', exePath: mainBin, argv0: mainBin, args: `${mainBin} --user-data-dir=${profB}` },
+    { pid: 6201, ppid: 6200, startTime: 2004, name: 'language_server_linux_x64', exePath: lsBin, argv0: lsBin, args: `${lsBin} --override_ide_name antigravity --subclient_type hub` }
+  ];
+  const deliveredSignals = [];
+  const targetInstanceA = processManager.describeDesktopInstances('classic', liveProcs, { platform: 'linux' })
+    .instances
+    .find((i) => i.mainPid === 6100);
+  assert.ok(targetInstanceA);
+
+  await processManager.closeAntigravity(2, 'classic', {
+    platform: 'linux',
+    targetInstance: targetInstanceA,
+    sleep: async () => {},
+    listProcesses: async () => liveProcs,
+    terminatePid: (pid, force) => {
+      const sig = force ? 'SIGKILL' : 'SIGTERM';
+      deliveredSignals.push({ pid, sig });
+      if (pid === 6100 && sig === 'SIGTERM') {
+        // Electron before-quit cleanly shuts down main + GPU + language_server children
+        liveProcs = liveProcs.filter((p) => ![6100, 6101, 6102].includes(p.pid));
+      }
+      return true;
+    }
+  });
+  assert.deepEqual(deliveredSignals, [{ pid: 6100, sig: 'SIGTERM' }], 'Linux graceful close must send SIGTERM ONLY to target main process first');
+  assert.deepEqual(liveProcs.map((p) => p.pid), [6200, 6201], 'sibling Classic profile must remain untouched');
+
+  // Case 2: Main exits on SIGTERM, but one owned child survivor (6302) hangs past timeout -> SIGKILL ONLY 6302
+  let stuckChildProcs = [
+    { pid: 6300, ppid: 1, startTime: 3000, name: 'antigravity', exePath: mainBin, argv0: mainBin, args: `${mainBin} --user-data-dir=${profA}` },
+    { pid: 6302, ppid: 6300, startTime: 3005, name: 'language_server_linux_x64', exePath: lsBin, argv0: lsBin, args: `${lsBin} --override_ide_name antigravity --subclient_type hub` },
+    { pid: 6200, ppid: 1, startTime: 2000, name: 'antigravity', exePath: mainBin, argv0: mainBin, args: `${mainBin} --user-data-dir=${profB}` }
+  ];
+  const signalsCase2 = [];
+  const targetInstanceStuckChild = processManager.describeDesktopInstances('classic', stuckChildProcs, { platform: 'linux' })
+    .instances
+    .find((i) => i.mainPid === 6300);
+  await processManager.closeAntigravity(1, 'classic', {
+    platform: 'linux',
+    gracefulTimeoutMs: 60,
+    targetInstance: targetInstanceStuckChild,
+    listProcesses: async () => stuckChildProcs,
+    terminatePid: (pid, force) => {
+      const sig = force ? 'SIGKILL' : 'SIGTERM';
+      signalsCase2.push({ pid, sig });
+      if (pid === 6300 && sig === 'SIGTERM') {
+        // Main exits, orphaned child 6302 reparents to init (ppid=1) with same startTime 3005
+        stuckChildProcs = stuckChildProcs
+          .filter((p) => p.pid !== 6300)
+          .map((p) => (p.pid === 6302 ? { ...p, ppid: 1 } : p));
+      } else if (pid === 6302 && sig === 'SIGKILL') {
+        stuckChildProcs = stuckChildProcs.filter((p) => p.pid !== 6302);
+      }
+      return true;
+    }
+  });
+  assert.deepEqual(signalsCase2, [
+    { pid: 6300, sig: 'SIGTERM' },
+    { pid: 6302, sig: 'SIGKILL' }
+  ]);
+  assert.deepEqual(stuckChildProcs.map((p) => p.pid), [6200]);
+
+  // Case 3: Unkillable target process -> throws PROCESS_CLOSE_UNCONFIRMED and switcher writes ZERO credentials!
+  const unkillableProcs = [
+    { pid: 6400, ppid: 1, startTime: 4000, name: 'antigravity', exePath: mainBin, argv0: mainBin, args: mainBin }
+  ];
+  let credWrites = 0;
+  const store = createAntigravityManagerStore({ baseDir: path.join(dir, 'store') });
+  const exp = Math.floor(Date.now() / 1000) + 7200;
+  const accB = store.upsertAccount({ email: 'b@example.test' }, {
+    email: 'b@example.test',
+    accessToken: 'ya29.b',
+    refreshToken: '1//b',
+    expiryTimestamp: exp
+  });
+  await assert.rejects(
+    () => switcher.switchAccount({
+      account: accB,
+      tokenData: store.getAccountToken(accB.id),
+      targetClient: 'classic',
+      forceRestart: true,
+      store,
+      deps: {
+        platform: 'linux',
+        home: dir,
+        geminiDir: path.join(dir, '.gemini'),
+        listProcessesAsync: async () => unkillableProcs,
+        listProcesses: () => unkillableProcs,
+        oauth: { ensureFreshToken: async (tok) => tok },
+        keyring: {
+          readRawSystemKeyringDetailedAsync: async () => ({ status: 'found', raw: '{}' }),
+          writeToSystemKeyringAsync: async () => { credWrites += 1; },
+          syncUnifiedAppKeyringAsync: async () => { credWrites += 1; return { updated: true }; }
+        },
+        fileCredentials: {
+          writeFileCredentialsAsync: async () => { credWrites += 1; }
+        },
+        stateDb: {
+          getDbPath: () => path.join(dir, 'state.vscdb'),
+          injectTokenToDbAsync: async () => { credWrites += 1; }
+        },
+        deviceProfile: {
+          getStoragePath: () => path.join(dir, 'storage.json'),
+          readDeviceProfileAsync: async () => null,
+          writeDeviceProfileAsync: async () => { credWrites += 1; },
+          syncClassicAppStorageOnboardingAsync: async () => { credWrites += 1; },
+          generateDeviceProfile: () => ({ machineId: 'm', macMachineId: 'mm', devDeviceId: 'd', sqmId: '{S}' })
+        },
+        processManager: {
+          ...processManager,
+          listProcessesAsync: async () => unkillableProcs,
+          listProcesses: () => unkillableProcs,
+          getAntigravityExecutablePathAsync: async () => mainBin,
+          detectAntigravityVersionAsync: async () => '2.39.0',
+          closeAntigravity: (_secs, target, opts) => processManager.closeAntigravity(1, target, {
+            ...opts,
+            platform: 'linux',
+            gracefulTimeoutMs: 40,
+            sleep: async () => {},
+            listProcesses: async () => unkillableProcs,
+            terminatePid: () => true
+          })
+        }
+      }
+    }),
+    (err) => err?.code === 'PROCESS_CLOSE_UNCONFIRMED'
+  );
+  assert.equal(credWrites, 0, 'zero credentials may be written when target desktop exit cannot be confirmed');
+});
+
+test('keyring syncUnifiedAppKeyringAsync fails closed on read-back mismatch and startAntigravity captures async spawn failure', async () => {
+  const { EventEmitter } = require('node:events');
+  const exp = Math.floor(Date.now() / 1000) + 7200;
+  const tokA = { email: 'a@example.test', accessToken: 'ya29.a', refreshToken: '1//rt-a', expiryTimestamp: exp };
+  const tokB = { email: 'b@example.test', accessToken: 'ya29.b', refreshToken: '1//rt-b', expiryTimestamp: exp };
+  const staleUnifiedRaw = JSON.stringify({
+    token: { access_token: tokA.accessToken, refresh_token: tokA.refreshToken, token_type: 'Bearer', expiry: '2027-01-01T00:00:00Z' },
+    unified: true,
+    writer_id: 'w1'
+  });
+
+  // Simulate store returning exit 0 while secret-tool lookup still returns stale account A
+  await assert.rejects(
+    () => keyring.syncUnifiedAppKeyringAsync(tokB, {
+      platform: 'linux',
+      requireExisting: true,
+      execFile: (_cmd, _args, opts, cb) => {
+        const done = typeof opts === 'function' ? opts : cb;
+        done(null, staleUnifiedRaw, '');
+      },
+      spawn: () => {
+        const child = new EventEmitter();
+        child.stdout = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+        child.stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+        child.stdin = {
+          on: () => {},
+          write: () => {},
+          end: () => process.nextTick(() => child.emit('close', 0))
+        };
+        return child;
+      }
+    }),
+    (err) => err?.code === 'UNIFIED_KEYRING_MISMATCH'
+  );
+
+  // startAntigravity launch handle captures async spawn 'error' and early non-zero 'exit'
+  const fakeChildErr = new EventEmitter();
+  fakeChildErr.pid = 0;
+  fakeChildErr.unref = () => {};
+  const handleErr = processManager.startAntigravity('classic', '/nonexistent/antigravity', [], {
+    platform: 'linux',
+    spawn: () => {
+      process.nextTick(() => fakeChildErr.emit('error', Object.assign(new Error('ENOENT'), { code: 'ENOENT' })));
+      return fakeChildErr;
+    }
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(handleErr?.getSpawnError()?.code, 'ENOENT');
+
+  const fakeChildExit = new EventEmitter();
+  fakeChildExit.pid = 9988;
+  fakeChildExit.unref = () => {};
+  const handleExit = processManager.startAntigravity('classic', '/opt/Antigravity/antigravity', [], {
+    platform: 'linux',
+    spawn: () => {
+      process.nextTick(() => fakeChildExit.emit('exit', 133, 'SIGTRAP'));
+      return fakeChildExit;
+    }
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(handleExit?.getExitInfo() && {
+    code: handleExit.getExitInfo().code,
+    signal: handleExit.getExitInfo().signal
+  }, { code: 133, signal: 'SIGTRAP' });
+});

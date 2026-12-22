@@ -1258,3 +1258,844 @@ test('AGY CLI rollback failure reports inconsistent credential targets, pauses a
   const cliFileAfterRepair = fileCredentials.readAgyCliCredentials({ geminiDir });
   assert.equal(cliFileAfterRepair?.refreshToken, tokB.refreshToken);
 });
+
+test('repro: two Classic full restarts returning invalid auth then stale account A must not commit B, touch B.lastUsedAt, notify success, sync B to Hub, or resume tasks', async (t) => {
+  const http = require('node:http');
+  const { EventEmitter } = require('node:events');
+  const { DatabaseSync } = require('node:sqlite');
+  const { setTimeout: delay } = require('node:timers/promises');
+  const keyring = require('../src/electron/antigravityManager/keyring');
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const stateDb = require('../src/electron/antigravityManager/stateDb');
+  const deviceProfile = require('../src/electron/antigravityManager/deviceProfile');
+  const processManager = require('../src/electron/antigravityManager/processManager');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-repro-two-restarts-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const homeDir = path.join(root, 'home');
+  const geminiDir = path.join(homeDir, '.gemini');
+  const xdgConfig = path.join(homeDir, '.config');
+  const agDataRoot = path.join(geminiDir, 'antigravity');
+  const daemonDir = path.join(agDataRoot, 'daemon');
+  const classicGlobalStorage = path.join(xdgConfig, 'Antigravity', 'User', 'globalStorage');
+  fs.mkdirSync(daemonDir, { recursive: true });
+  fs.mkdirSync(classicGlobalStorage, { recursive: true });
+  fs.mkdirSync(path.join(xdgConfig, 'antigravity'), { recursive: true });
+  fs.writeFileSync(path.join(geminiDir, 'antigravity-unified-session'), '1', 'utf8');
+  fs.writeFileSync(path.join(xdgConfig, 'antigravity', 'credential-user-scope'), 'user', 'utf8');
+
+  let clockMs = Date.parse('2026-12-22T06:26:50.000Z');
+  const expSec = Math.floor(clockMs / 1000) + 7200;
+  const tokA = {
+    email: 'acct-a@example.test',
+    accessToken: 'ya29.repro-a',
+    refreshToken: '1//repro-rt-a',
+    expiryTimestamp: expSec
+  };
+  const tokB = {
+    email: 'acct-b@example.test',
+    accessToken: 'ya29.repro-b',
+    refreshToken: '1//repro-rt-b',
+    expiryTimestamp: expSec
+  };
+
+  // Seed initial local Classic files, SQLite state.vscdb, and device storage for account A
+  const dbPath = path.join(classicGlobalStorage, 'state.vscdb');
+  const storagePath = path.join(classicGlobalStorage, 'storage.json');
+  fs.writeFileSync(storagePath, JSON.stringify({
+    'telemetry.machineId': 'orig-machine-a',
+    'telemetry.macMachineId': 'orig-mac-a',
+    'telemetry.devDeviceId': 'orig-dev-a',
+    'telemetry.sqmId': '{ORIG-A}',
+    unrelatedUserSetting: 'keep-me'
+  }, null, 2), 'utf8');
+  await stateDb.injectTokenToDbAsync(dbPath, {
+    accessToken: tokA.accessToken,
+    refreshToken: tokA.refreshToken,
+    expiry: tokA.expiryTimestamp,
+    email: tokA.email
+  }, { createBackup: false });
+  await fileCredentials.writeFileCredentialsAsync(tokA, { home: homeDir, geminiDir });
+
+  // Seed an active running conversation so taskResume would fire if a switch falsely commits
+  const convDbPath = path.join(agDataRoot, 'conversation_summaries.db');
+  const convDb = new DatabaseSync(convDbPath);
+  convDb.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      status TEXT,
+      not_fully_idle INTEGER,
+      killed INTEGER,
+      parent_conversation_id TEXT,
+      nesting_depth INTEGER,
+      last_modified_time TEXT
+    );
+  `);
+  const lastModIso = new Date(clockMs - 1000).toISOString().replace('T', ' ').replace('Z', '+00:00');
+  convDb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    'conv-repro-running',
+    'CASCADE_RUN_STATUS_RUNNING',
+    1,
+    0,
+    '',
+    0,
+    lastModIso
+  );
+  convDb.close();
+
+  const fakeLsBin = path.join(root, 'opt-agy', 'resources', 'bin', 'language_server');
+  const fakeMainBin = path.join(root, 'opt-agy', 'antigravity');
+  fs.mkdirSync(path.dirname(fakeLsBin), { recursive: true });
+  fs.writeFileSync(fakeLsBin, '', 'utf8');
+  fs.writeFileSync(fakeMainBin, '', 'utf8');
+
+  // Local Connect-RPC language_server double tracking live TCP sockets for socket ownership verification
+  const csrfToken = '01234567-89ab-cdef-0123-456789abcdef';
+  const openClientPorts = new Set();
+  let currentDesktopState = {
+    mainPid: 4100,
+    lsPid: 4101,
+    startTime: 101000,
+    hasValidAuth: true,
+    unified: true,
+    sessionGeneration: '1',
+    email: tokA.email,
+    ineligibleReason: ''
+  };
+  let nextRestartBehavior = 'invalid_auth';
+
+  const rpcServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.headers['x-codeium-csrf-token'] !== csrfToken) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'permission_denied', message: 'invalid csrf token' }));
+        return;
+      }
+      const url = String(req.url || '');
+      if (url.endsWith('/GetAuthStatus')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          authResult: {
+            hasValidAuth: currentDesktopState.hasValidAuth,
+            unified: currentDesktopState.unified,
+            sessionGeneration: currentDesktopState.sessionGeneration,
+            ...(currentDesktopState.ineligibleReason
+              ? { ineligible: { reason: currentDesktopState.ineligibleReason } }
+              : {})
+          }
+        }));
+        return;
+      }
+      if (url.endsWith('/GetUserStatus')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          userStatus: {
+            email: currentDesktopState.email
+          }
+        }));
+        return;
+      }
+      if (url.includes('GetConversation')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'conv-repro-running', state: { runState: 'RUN_STATE_IDLE' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  rpcServer.on('connection', (sock) => {
+    const rp = sock.remotePort;
+    if (rp) openClientPorts.add(rp);
+    sock.on('close', () => {
+      if (rp) openClientPorts.delete(rp);
+    });
+  });
+  await new Promise((resolve) => rpcServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => rpcServer.close(resolve)));
+  const rpcPort = /** @type {import('node:net').AddressInfo} */ (rpcServer.address()).port;
+
+  const writeHubDescriptor = (pid) => {
+    fs.writeFileSync(path.join(daemonDir, `hub_${rpcPort}.json`), JSON.stringify({
+      pid,
+      httpPort: rpcPort,
+      csrfToken
+    }), 'utf8');
+  };
+  writeHubDescriptor(currentDesktopState.lsPid);
+
+  // Keyring double initialized with both ordinary and unified entries for account A
+  const keyringSecrets = new Map([
+    [keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tokA)],
+    [keyring.UNIFIED_ACCOUNT, JSON.stringify({
+      token: {
+        access_token: tokA.accessToken,
+        refresh_token: tokA.refreshToken,
+        token_type: 'Bearer',
+        expiry: new Date(tokA.expiryTimestamp * 1000).toISOString()
+      },
+      auth_method: 'consumer',
+      unified: true,
+      id_token_email: tokA.email,
+      writer_id: 'desktop-242'
+    })]
+  ]);
+
+  const fakeKeyringExecFile = (_cmd, args, opts, cb) => {
+    const done = typeof opts === 'function' ? opts : cb;
+    const runOpts = typeof opts === 'function' ? {} : (opts || {});
+    const userIdx = args.indexOf('username');
+    const acctIdx = args.indexOf('account');
+    const key = userIdx >= 0 ? args[userIdx + 1] : (acctIdx >= 0 ? args[acctIdx + 1] : '');
+    if (args[0] === 'lookup') {
+      if (keyringSecrets.has(key)) done(null, keyringSecrets.get(key), '');
+      else done(Object.assign(new Error('not found'), { code: 1 }), '', '');
+      return;
+    }
+    if (args[0] === 'store') {
+      keyringSecrets.set(key, String(runOpts.input || ''));
+      done(null, '', '');
+      return;
+    }
+    if (args[0] === 'clear') {
+      keyringSecrets.delete(key);
+      done(null, '', '');
+      return;
+    }
+    done(new Error(`unexpected execFile: ${args.join(' ')}`), '', '');
+  };
+
+  const fakeProbeSpawn = (cmd, args) => {
+    const child = new EventEmitter();
+    child.stdout = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+    child.stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+    let stdinBuf = '';
+    child.stdin = {
+      on: () => {},
+      write: (chunk) => { stdinBuf += String(chunk || ''); },
+      end: (chunk) => {
+        if (chunk) stdinBuf += String(chunk);
+        if (cmd === 'secret-tool' && args[0] === 'store') {
+          const userIdx = args.indexOf('username');
+          const key = userIdx >= 0 ? args[userIdx + 1] : '';
+          keyringSecrets.set(key, stdinBuf);
+          process.nextTick(() => child.emit('close', 0));
+        }
+      }
+    };
+    child.kill = () => {};
+    if (cmd === 'secret-tool') return child;
+    process.nextTick(() => {
+      let out = '';
+      if (cmd === 'ps') {
+        if (currentDesktopState.lsPid > 0) {
+          out = [
+            `${currentDesktopState.mainPid} ${fakeMainBin}`,
+            `${currentDesktopState.lsPid} ${fakeLsBin} --standalone --override_ide_name antigravity --subclient_type hub --app_data_dir antigravity --read_host_bridge_token_from_stdin`
+          ].join('\n') + '\n';
+        }
+      } else if (cmd === 'lsof') {
+        const pidIdx = args.indexOf('-p');
+        const askedPid = pidIdx >= 0 ? Number(args[pidIdx + 1]) : 0;
+        if (askedPid === currentDesktopState.lsPid && currentDesktopState.lsPid > 0) {
+          if (args.includes('-sTCP:LISTEN')) {
+            out = `language_ ${askedPid} user 10u IPv4 0x1 0t0 TCP 127.0.0.1:${rpcPort} (LISTEN)\n`;
+          } else if (args.includes('-sTCP:ESTABLISHED')) {
+            const lines = [`p${askedPid}`];
+            for (const clientPort of openClientPorts) {
+              lines.push(`n127.0.0.1:${rpcPort}->127.0.0.1:${clientPort}`);
+            }
+            out = lines.join('\n') + '\n';
+          }
+        }
+      }
+      if (out) child.stdout.emit('data', Buffer.from(out, 'utf8'));
+      child.emit('close', out || cmd === 'ps' ? 0 : 1);
+    });
+    return child;
+  };
+
+  const currentProcList = () => (currentDesktopState.mainPid > 0
+    ? [
+        {
+          pid: currentDesktopState.mainPid,
+          ppid: 1,
+          startTime: currentDesktopState.startTime,
+          name: 'antigravity',
+          exePath: fakeMainBin,
+          argv0: fakeMainBin,
+          args: fakeMainBin
+        },
+        {
+          pid: currentDesktopState.lsPid,
+          ppid: currentDesktopState.mainPid,
+          startTime: currentDesktopState.startTime + 5,
+          name: 'language_server',
+          exePath: fakeLsBin,
+          argv0: fakeLsBin,
+          args: `${fakeLsBin} --standalone --override_ide_name antigravity --subclient_type hub --app_data_dir antigravity --read_host_bridge_token_from_stdin`
+        }
+      ]
+    : []);
+
+  const hubSnapshots = [];
+  const autoSwitchEvents = [];
+  const resumedAgentApiCalls = [];
+  let restartSeq = 0;
+
+  const baseDir = path.join(root, 'mgr');
+  const seedStore = createAntigravityManagerStore({ baseDir });
+  const accA = seedStore.upsertAccount({ email: tokA.email, lastUsedAt: expSec - 7200 }, tokA);
+  const accB = seedStore.upsertAccount({ email: tokB.email, lastUsedAt: null }, tokB);
+  seedStore.setActiveAccount('classic', accA.id);
+
+  const svc = createAntigravityManagerService({
+    baseDir,
+    nowMs: () => clockMs,
+    onAutoSwitchCompleted: (rec) => autoSwitchEvents.push(rec),
+    getHubSyncTarget: () => ({
+      mode: 'host',
+      embeddedHub: {
+        hub: {
+          setAntigravityManagerSnapshot: (snap) => hubSnapshots.push(snap)
+        }
+      }
+    }),
+    switcherDeps: {
+      platform: 'linux',
+      home: homeDir,
+      geminiDir,
+      env: { HOME: homeDir, XDG_CONFIG_HOME: xdgConfig },
+      execFile: fakeKeyringExecFile,
+      spawn: fakeProbeSpawn,
+      oauth: { ensureFreshToken: async (tok) => tok },
+      fileCredentials,
+      stateDb,
+      deviceProfile,
+      processManager: {
+        listProcessesAsync: async () => currentProcList(),
+        listProcesses: () => currentProcList(),
+        isAntigravityRunning: (target) => target !== 'ide' && currentDesktopState.mainPid > 0,
+        getAntigravityExecutablePathAsync: async () => fakeMainBin,
+        detectAntigravityVersionAsync: async () => '2.42.0',
+        detectAntigravityVersion: () => '2.42.0',
+        compareSemver: processManager.compareSemver,
+        getArgsFromRunningProcess: () => [],
+        getUserDataDirFromProcess: () => null,
+        hasStdinBridgeLanguageServer: () => true,
+        getLanguageServerPids: () => (currentDesktopState.lsPid > 0 ? [currentDesktopState.lsPid] : []),
+        closeAntigravity: async () => {
+          currentDesktopState = { ...currentDesktopState, mainPid: 0, lsPid: 0 };
+        },
+        startAntigravity: () => {
+          restartSeq += 1;
+          const mainPid = 4100 + restartSeq * 100;
+          const lsPid = mainPid + 1;
+          if (nextRestartBehavior === 'invalid_auth') {
+            currentDesktopState = {
+              mainPid,
+              lsPid,
+              startTime: 101000 + restartSeq * 1000,
+              hasValidAuth: false,
+              unified: true,
+              sessionGeneration: String(restartSeq + 1),
+              email: '',
+              ineligibleReason: 'INELIGIBLE'
+            };
+          } else {
+            currentDesktopState = {
+              mainPid,
+              lsPid,
+              startTime: 101000 + restartSeq * 1000,
+              hasValidAuth: true,
+              unified: true,
+              sessionGeneration: String(restartSeq + 1),
+              email: tokA.email,
+              ineligibleReason: ''
+            };
+          }
+          writeHubDescriptor(lsPid);
+          return { pid: mainPid };
+        }
+      }
+    },
+    taskResumeDeps: {
+      platform: 'linux',
+      homeDir,
+      env: { HOME: homeDir, XDG_CONFIG_HOME: xdgConfig },
+      listProcessesAsync: async () => currentProcList(),
+      execFile: (bin, args, _opts, cb) => {
+        resumedAgentApiCalls.push({ bin, args });
+        cb(null, '{}', '');
+      }
+    },
+    fetch: async () => new Response(JSON.stringify({ groups: [] }), { status: 200 })
+  });
+  t.after(() => svc.stop());
+  svc.updateConfig({
+    syncToHub: true,
+    autoResumeEnabled: true,
+    autoResumePrompt: '继续'
+  });
+  hubSnapshots.length = 0;
+
+  const initialBLastUsedAt = svc.getState().accounts.find((a) => a.id === accB.id)?.lastUsedAt ?? 0;
+
+  // Attempt 1: full restart launches new Classic instance, but GetAuthStatus returns hasValidAuth=false (ineligible)
+  nextRestartBehavior = 'invalid_auth';
+  clockMs += 10_000;
+  const sw1 = await svc.switchAccountTo(accB.id, 'classic');
+  await delay(650);
+  const stateAfter1 = svc.getState();
+  const bAfter1 = stateAfter1.accounts.find((a) => a.id === accB.id);
+  assert.equal(restartSeq, 1, 'restart #1 must have launched a new Classic desktop instance');
+  assert.equal(sw1.ok, false, 'restart #1 with hasValidAuth=false must not report ok:true');
+  assert.notEqual(stateAfter1.activeAccounts.classic, accB.id, 'restart #1 must not mark B as active Classic account');
+  assert.equal(bAfter1?.lastUsedAt ?? 0, initialBLastUsedAt, 'restart #1 must not touch B.lastUsedAt');
+  assert.equal(resumedAgentApiCalls.length, 0, 'restart #1 must not resume tasks on unauthenticated instance');
+  assert.equal(
+    hubSnapshots.some((snap) => snap?.activeAccounts?.classic === accB.id),
+    false,
+    'restart #1 must not publish B as active Classic account to Hub'
+  );
+
+  // Restore mock desktop state to logged-in A for Attempt 2
+  currentDesktopState = {
+    mainPid: 4250,
+    lsPid: 4251,
+    startTime: 102500,
+    hasValidAuth: true,
+    unified: true,
+    sessionGeneration: '10',
+    email: tokA.email,
+    ineligibleReason: ''
+  };
+  writeHubDescriptor(currentDesktopState.lsPid);
+  keyringSecrets.set(keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tokA));
+  keyringSecrets.set(keyring.UNIFIED_ACCOUNT, JSON.stringify({
+    token: {
+      access_token: tokA.accessToken,
+      refresh_token: tokA.refreshToken,
+      token_type: 'Bearer',
+      expiry: new Date(tokA.expiryTimestamp * 1000).toISOString()
+    },
+    auth_method: 'consumer',
+    unified: true,
+    id_token_email: tokA.email,
+    writer_id: 'desktop-242'
+  }));
+  await fileCredentials.writeFileCredentialsAsync(tokA, { home: homeDir, geminiDir });
+  await stateDb.injectTokenToDbAsync(dbPath, {
+    accessToken: tokA.accessToken,
+    refreshToken: tokA.refreshToken,
+    expiry: tokA.expiryTimestamp,
+    email: tokA.email
+  }, { createBackup: false });
+
+  // Attempt 2: full restart launches new Classic instance, GetAuthStatus hasValidAuth=true, but GetUserStatus is still A!
+  nextRestartBehavior = 'still_account_a';
+  clockMs += 10_000;
+  const sw2 = await svc.switchAccountTo(accB.id, 'classic');
+  await delay(650);
+  const stateAfter2 = svc.getState();
+  const bAfter2 = stateAfter2.accounts.find((a) => a.id === accB.id);
+  assert.equal(sw2.ok, false, 'restart #2 still logged into A must not report ok:true');
+  assert.notEqual(stateAfter2.activeAccounts.classic, accB.id, 'restart #2 must not mark B as active Classic account');
+  assert.equal(bAfter2?.lastUsedAt ?? 0, initialBLastUsedAt, 'restart #2 must not touch B.lastUsedAt');
+  assert.equal(autoSwitchEvents.some((e) => e?.ok === true), false, 'restart #2 must not emit success notification');
+  assert.equal(resumedAgentApiCalls.length, 0, 'restart #2 must not send resume prompts into account A session');
+  assert.equal(
+    hubSnapshots.some((snap) => snap?.activeAccounts?.classic === accB.id),
+    false,
+    'restart #2 must not publish B as active Classic account to Hub'
+  );
+});
+
+test('service covers unknown pre-switch identity block, browser re-auth + reverifySwitch invalidating restore (Path 1), unimported A restore without pool addition (Path 2), expired grant restore_failed, lock/opId guards, and stop() cleanup', async (t) => {
+  const http = require('node:http');
+  const { EventEmitter } = require('node:events');
+  const keyring = require('../src/electron/antigravityManager/keyring');
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const stateDb = require('../src/electron/antigravityManager/stateDb');
+  const deviceProfile = require('../src/electron/antigravityManager/deviceProfile');
+  const processManager = require('../src/electron/antigravityManager/processManager');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-svc-paths-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const homeDir = path.join(root, 'home');
+  const geminiDir = path.join(homeDir, '.gemini');
+  const xdgConfig = path.join(homeDir, '.config');
+  const daemonDir = path.join(geminiDir, 'antigravity', 'daemon');
+  const classicGlobalStorage = path.join(xdgConfig, 'antigravity', 'User', 'globalStorage');
+  fs.mkdirSync(daemonDir, { recursive: true });
+  fs.mkdirSync(classicGlobalStorage, { recursive: true });
+  fs.writeFileSync(path.join(geminiDir, 'antigravity-unified-session'), '1', 'utf8');
+  fs.writeFileSync(path.join(xdgConfig, 'antigravity', 'credential-user-scope'), 'user', 'utf8');
+
+  let clockMs = Date.parse('2026-12-22T09:00:00.000Z');
+  const expSec = Math.floor(clockMs / 1000) + 7200;
+  // Unimported account A (deliberately NEVER added to Token Monitor store!)
+  const unimportedA = {
+    email: 'unimported-owner@example.test',
+    accessToken: 'ya29.secret-unimported-a',
+    refreshToken: '1//secret-rt-unimported-a',
+    expiryTimestamp: expSec
+  };
+  const tokB = {
+    email: 'pooled-b@example.test',
+    accessToken: 'ya29.secret-pooled-b',
+    refreshToken: '1//secret-rt-pooled-b',
+    expiryTimestamp: expSec
+  };
+
+  const dbPath = path.join(classicGlobalStorage, 'state.vscdb');
+  const storagePath = path.join(classicGlobalStorage, 'storage.json');
+
+  const seedHostAsAccount = async (tok) => {
+    fs.writeFileSync(storagePath, JSON.stringify({
+      'telemetry.machineId': `mach-${tok.email}`,
+      'telemetry.macMachineId': `mac-${tok.email}`,
+      'telemetry.devDeviceId': `dev-${tok.email}`,
+      'telemetry.sqmId': `{SQM-${tok.email}}`
+    }, null, 2), 'utf8');
+    await stateDb.injectTokenToDbAsync(dbPath, {
+      accessToken: tok.accessToken,
+      refreshToken: tok.refreshToken,
+      expiry: tok.expiryTimestamp,
+      email: tok.email
+    }, { createBackup: false });
+    await fileCredentials.writeFileCredentialsAsync(tok, { home: homeDir, geminiDir });
+    keyringSecrets.set(keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tok));
+    keyringSecrets.set(keyring.UNIFIED_ACCOUNT, JSON.stringify({
+      token: {
+        access_token: tok.accessToken,
+        refresh_token: tok.refreshToken,
+        token_type: 'Bearer',
+        expiry: new Date(tok.expiryTimestamp * 1000).toISOString()
+      },
+      auth_method: 'consumer',
+      unified: true,
+      id_token_email: tok.email,
+      writer_id: 'desktop-242'
+    }));
+  };
+
+  const keyringSecrets = new Map();
+  await seedHostAsAccount(unimportedA);
+
+  let desktopRpcReachable = true;
+  let desktopState = {
+    mainPid: 8100,
+    lsPid: 8101,
+    startTime: 200000,
+    hasValidAuth: true,
+    email: unimportedA.email,
+    sessionGeneration: '1'
+  };
+  let nextRestartOutcome = 'needs_login';
+  const openClientPorts = new Set();
+
+  const rpcServer = http.createServer((req, res) => {
+    if (!desktopRpcReachable) {
+      res.destroy();
+      return;
+    }
+    if (req.socket?.remotePort) openClientPorts.add(req.socket.remotePort);
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url?.endsWith('/GetAuthStatus')) {
+      res.end(JSON.stringify({
+        authResult: {
+          hasValidAuth: desktopState.hasValidAuth,
+          unified: true,
+          sessionGeneration: desktopState.sessionGeneration,
+          ...(desktopState.hasValidAuth ? {} : { ineligibleReason: 'NEEDS_LOGIN' })
+        }
+      }));
+      return;
+    }
+    res.end(JSON.stringify({ userStatus: { email: desktopState.email } }));
+  });
+  await new Promise((r) => rpcServer.listen(0, '127.0.0.1', r));
+  t.after(() => rpcServer.close());
+  const rpcPort = /** @type {import('node:net').AddressInfo} */ (rpcServer.address()).port;
+
+  const fakeMainBin = '/opt/Antigravity/antigravity';
+  const fakeLsBin = '/opt/Antigravity/resources/app/extensions/antigravity/bin/language_server_linux_x64';
+  const getProcs = () => (desktopState.mainPid > 0
+    ? [
+        { pid: desktopState.mainPid, ppid: 1, startTime: desktopState.startTime, name: 'antigravity', exePath: fakeMainBin, argv0: fakeMainBin, args: fakeMainBin },
+        {
+          pid: desktopState.lsPid,
+          ppid: desktopState.mainPid,
+          startTime: desktopState.startTime + 4,
+          name: 'language_server_linux_x64',
+          exePath: fakeLsBin,
+          argv0: fakeLsBin,
+          args: `${fakeLsBin} --csrf_token csrf-p --override_ide_name antigravity --subclient_type hub`
+        }
+      ]
+    : []);
+
+  const fakeKeyringExecFile = (_cmd, args, opts, cb) => {
+    const done = typeof opts === 'function' ? opts : cb;
+    const userIdx = args.indexOf('username');
+    const key = userIdx >= 0 ? args[userIdx + 1] : '';
+    if (args[0] === 'lookup') {
+      if (keyringSecrets.has(key)) done(null, keyringSecrets.get(key), '');
+      else done(Object.assign(new Error('not found'), { code: 1 }), '', '');
+      return;
+    }
+    if (args[0] === 'clear') {
+      keyringSecrets.delete(key);
+      done(null, '', '');
+      return;
+    }
+    done(new Error('unexpected secret-tool args'), '', '');
+  };
+
+  const fakeSpawn = (cmd, args) => {
+    const child = new EventEmitter();
+    child.stdout = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+    child.stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+    let stdinBuf = '';
+    child.stdin = {
+      on: () => {},
+      write: (c) => { stdinBuf += String(c || ''); },
+      end: (c) => {
+        if (c) stdinBuf += String(c);
+        if (cmd === 'secret-tool' && args[0] === 'store') {
+          const userIdx = args.indexOf('username');
+          const key = userIdx >= 0 ? args[userIdx + 1] : '';
+          keyringSecrets.set(key, stdinBuf);
+          process.nextTick(() => child.emit('close', 0));
+        }
+      }
+    };
+    child.kill = () => {};
+    if (cmd === 'secret-tool') return child;
+    process.nextTick(() => {
+      let out = '';
+      if (cmd === 'ps') {
+        out = getProcs().map((p) => `${p.pid} ${p.args}`).join('\n') + '\n';
+      } else if (cmd === 'lsof') {
+        const pidIdx = args.indexOf('-p');
+        const askedPid = pidIdx >= 0 ? Number(args[pidIdx + 1]) : 0;
+        if (askedPid === desktopState.lsPid && desktopState.lsPid > 0) {
+          if (args.includes('-sTCP:LISTEN')) {
+            out = `language_ ${askedPid} user 10u IPv4 0x1 0t0 TCP 127.0.0.1:${rpcPort} (LISTEN)\n`;
+          } else if (args.includes('-sTCP:ESTABLISHED')) {
+            const lines = [`p${askedPid}`];
+            for (const cp of openClientPorts) lines.push(`n127.0.0.1:${rpcPort}->127.0.0.1:${cp}`);
+            out = lines.join('\n') + '\n';
+          }
+        }
+      }
+      if (out) child.stdout.emit('data', Buffer.from(out, 'utf8'));
+      child.emit('close', out || cmd === 'ps' ? 0 : 1);
+    });
+    return child;
+  };
+
+  // Seed store with ONLY account B (unimportedA is NOT in store!)
+  const baseDir = path.join(root, 'mgr');
+  const seedStore = createAntigravityManagerStore({ baseDir });
+  const accB = seedStore.upsertAccount({ email: tokB.email }, tokB);
+  assert.equal(seedStore.listAccounts().length, 1);
+
+  let closeCalls = 0;
+  let launchSeq = 0;
+  const svc = createAntigravityManagerService({
+    baseDir,
+    nowMs: () => clockMs,
+    fetch: async () => new Response(JSON.stringify({ groups: [] }), { status: 200 }),
+    switcherDeps: {
+      platform: 'linux',
+      home: homeDir,
+      geminiDir,
+      env: { HOME: homeDir, XDG_CONFIG_HOME: xdgConfig },
+      execFile: fakeKeyringExecFile,
+      spawn: fakeSpawn,
+      oauth: { ensureFreshToken: async (tok) => tok },
+      fileCredentials,
+      stateDb,
+      deviceProfile,
+      processManager: {
+        ...processManager,
+        listProcessesAsync: async () => getProcs(),
+        listProcesses: () => getProcs(),
+        isAntigravityRunning: (target) => target !== 'ide' && desktopState.mainPid > 0,
+        getAntigravityExecutablePathAsync: async () => fakeMainBin,
+        detectAntigravityVersionAsync: async () => '2.42.0',
+        detectAntigravityVersion: () => '2.42.0',
+        hasStdinBridgeLanguageServer: () => true,
+        closeAntigravity: async () => {
+          closeCalls += 1;
+          desktopState = { ...desktopState, mainPid: 0, lsPid: 0 };
+        },
+        startAntigravity: () => {
+          launchSeq += 1;
+          const mainPid = 8200 + launchSeq * 10;
+          if (nextRestartOutcome === 'needs_login') {
+            desktopState = {
+              mainPid,
+              lsPid: mainPid + 1,
+              startTime: 210000 + launchSeq * 100,
+              hasValidAuth: false,
+              email: '',
+              sessionGeneration: String(launchSeq + 1)
+            };
+          } else if (nextRestartOutcome === 'restored_a') {
+            desktopState = {
+              mainPid,
+              lsPid: mainPid + 1,
+              startTime: 210000 + launchSeq * 100,
+              hasValidAuth: true,
+              email: unimportedA.email,
+              sessionGeneration: String(launchSeq + 1)
+            };
+          } else if (nextRestartOutcome === 'grant_expired_a') {
+            desktopState = {
+              mainPid,
+              lsPid: mainPid + 1,
+              startTime: 210000 + launchSeq * 100,
+              hasValidAuth: false,
+              email: '',
+              sessionGeneration: String(launchSeq + 1)
+            };
+          }
+          return { pid: mainPid };
+        }
+      }
+    }
+  });
+  t.after(() => svc.stop());
+
+  // 1. Unknown pre-switch desktop identity (RPC unreachable while Classic process is running) -> backup_blocked, 0 closes/writes!
+  desktopRpcReachable = false;
+  const blockedRes = await svc.switchAccountTo(accB.id, 'classic');
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.status, 'backup_blocked');
+  assert.equal(blockedRes.reasonCode, 'original_identity_unconfirmed');
+  assert.equal(closeCalls, 0, 'unknown original identity must not close running Classic window');
+  desktopRpcReachable = true;
+
+  // 2. PATH 2 (Checklist Section VI): Unimported A -> switch to B fails with needs_login;
+  // simulate closing and reopening Account Manager window (`getState()`), ensure ZERO sensitive leaks,
+  // then click `restorePreviousAccount(opId)` -> restores A, `activeAccounts.classic === null`, pool does NOT add A!
+  nextRestartOutcome = 'needs_login';
+  const failToB = await svc.switchAccountTo(accB.id, 'classic');
+  assert.equal(failToB.ok, false);
+  assert.equal(failToB.status, 'needs_login');
+  assert.equal(failToB.canReverify, true);
+  assert.equal(failToB.canRestore, true);
+
+  // Reopen Account Manager window: inspect getState() across process boundary
+  const reopenedState = svc.getState();
+  const serializedState = JSON.stringify(reopenedState);
+  assert.equal(reopenedState.switchResult?.opId, failToB.opId);
+  assert.equal(reopenedState.switchResult?.status, 'needs_login');
+  assert.equal(reopenedState.switchResult?.canReverify, true);
+  assert.equal(reopenedState.switchResult?.canRestore, true);
+  assert.equal(reopenedState.switchResult?.willRestartOnRestore, true);
+  assert.equal(serializedState.includes(unimportedA.email), false, 'raw unimported email must never cross getState()');
+  assert.equal(serializedState.includes(unimportedA.refreshToken), false, 'refresh tokens must never cross getState()');
+  assert.equal(serializedState.includes(tokB.refreshToken), false, 'target refresh tokens must never cross getState()');
+  assert.equal(serializedState.includes(classicGlobalStorage), false, 'filesystem paths must never cross getState()');
+
+  // Stale/mismatched opId must be rejected cleanly without wiping active restore context
+  const staleTry = await svc.restorePreviousAccount('sw-999999');
+  assert.equal(staleTry.ok, false);
+  assert.equal(staleTry.status, 'expired');
+
+  // User clicks Restore Previous Account with valid opId -> restores unimported A
+  nextRestartOutcome = 'restored_a';
+  const restoredRes = await svc.restorePreviousAccount(failToB.opId);
+  assert.equal(restoredRes.ok, true);
+  assert.equal(restoredRes.status, 'restored');
+  assert.equal(restoredRes.restoredUnimported, true);
+  assert.equal(restoredRes.restoredAccountId, null);
+
+  const afterUnimportedRestore = svc.getState();
+  assert.equal(afterUnimportedRestore.activeAccounts.classic, null, 'unimported A must clear Classic managed slot');
+  assert.equal(afterUnimportedRestore.accounts.length, 1, 'restoring unimported A must NOT add A to account pool');
+  assert.equal(afterUnimportedRestore.accounts[0].id, accB.id);
+  assert.equal(afterUnimportedRestore.switchResult?.status, 'restored');
+  assert.equal(afterUnimportedRestore.switchResult?.restoredUnimported, true);
+  assert.equal(afterUnimportedRestore.switchResult?.canRestore, false);
+
+  // Verify keyring, files, and state.vscdb were actually restored to unimported A
+  assert.ok(String(keyringSecrets.get(keyring.UNIFIED_ACCOUNT) || '').includes(unimportedA.refreshToken));
+  assert.equal(stateDb.extractOAuthStateFromDb(dbPath)?.refreshToken, unimportedA.refreshToken);
+
+  // Snapshot was cleaned after restore: repeating restore returns expired
+  const repeatRestore = await svc.restorePreviousAccount(failToB.opId);
+  assert.equal(repeatRestore.ok, false);
+  assert.equal(repeatRestore.status, 'expired');
+
+  // 3. PATH 1 (Checklist Section VI): Switch A -> B fails with needs_login, user completes browser OAuth to B
+  // in the retained Classic window, clicks reverifySwitch(opId) -> confirms B once, old restore is invalidated!
+  nextRestartOutcome = 'needs_login';
+  const failPath1 = await svc.switchAccountTo(accB.id, 'classic');
+  assert.equal(failPath1.ok, false);
+  assert.equal(failPath1.status, 'needs_login');
+
+  // Simulate user completing Google OAuth in the retained Classic desktop window
+  desktopState = {
+    ...desktopState,
+    hasValidAuth: true,
+    email: tokB.email,
+    sessionGeneration: '42'
+  };
+
+  // Concurrent lock guard: launching a second switch while reverify is running returns busy
+  const reverifyPromise = svc.reverifySwitch(failPath1.opId);
+  const concurrentSwitch = await svc.switchAccountTo(accB.id, 'classic');
+  assert.equal(concurrentSwitch.ok, false);
+  assert.equal(concurrentSwitch.status, 'busy');
+  const reverifyRes = await reverifyPromise;
+  assert.equal(reverifyRes.ok, true);
+  assert.equal(reverifyRes.status, 'verified');
+  assert.equal(reverifyRes.accountId, accB.id);
+
+  const afterReverify = svc.getState();
+  assert.equal(afterReverify.activeAccounts.classic, accB.id);
+  assert.equal(afterReverify.switchResult?.status, 'verified');
+  assert.equal(afterReverify.switchResult?.canRestore, false);
+  assert.equal(afterReverify.switchResult?.canReverify, false);
+
+  // Old restore button/request is now invalidated and cannot overwrite confirmed B!
+  const invalidatedRestore = await svc.restorePreviousAccount(failPath1.opId);
+  assert.equal(invalidatedRestore.ok, false);
+  assert.equal(invalidatedRestore.status, 'expired');
+  assert.equal(svc.getState().activeAccounts.classic, accB.id);
+
+  // 4. Restore failure when original account A's OAuth grant has expired -> prompts official login & cleans snapshot
+  await seedHostAsAccount(unimportedA);
+  desktopState = {
+    mainPid: 8900,
+    lsPid: 8901,
+    startTime: 290000,
+    hasValidAuth: true,
+    email: unimportedA.email,
+    sessionGeneration: '50'
+  };
+  nextRestartOutcome = 'needs_login';
+  const failBeforeExpiredGrant = await svc.switchAccountTo(accB.id, 'classic');
+  assert.equal(failBeforeExpiredGrant.status, 'needs_login');
+
+  nextRestartOutcome = 'grant_expired_a';
+  const expiredGrantRestore = await svc.restorePreviousAccount(failBeforeExpiredGrant.opId);
+  assert.equal(expiredGrantRestore.ok, false);
+  assert.equal(expiredGrantRestore.status, 'restore_failed');
+  assert.equal(expiredGrantRestore.reasonCode, 'original_grant_expired_needs_official_login');
+  assert.equal(svc.getState().switchResult?.canRestore, false);
+
+  // 5. stop() wipes any remaining switchResult and in-memory snapshot immediately
+  svc.stop();
+  assert.equal(svc.getState().switchResult, null);
+});

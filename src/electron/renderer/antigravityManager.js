@@ -37,6 +37,9 @@ const state = {
   importBusy: false,
   switchBestBusy: false,
   switchingId: '',
+  reverifyBusy: false,
+  restoreBusy: false,
+  confirmDiscardRestoreOpId: '',
   refreshingIds: new Set(),
   refreshClickBusy: false,
   warmingIds: new Set(),
@@ -107,6 +110,7 @@ const els = {
   selectedCount: document.getElementById('agmSelectedCount'),
   clearSelectionBtn: document.getElementById('agmClearSelectionBtn'),
   batchDeleteBtn: document.getElementById('agmBatchDeleteBtn'),
+  switchResultBanner: document.getElementById('agmSwitchResultBanner'),
   progressBar: document.getElementById('agmProgressBar'),
   toast: document.getElementById('agmToast'),
   accountList: document.getElementById('agmAccountList'),
@@ -611,6 +615,65 @@ function formatSwitchFailureMessage(res) {
       ? t('agManager.toast.switchRollbackFailedPaused', { error, targets })
       : t('agManager.toast.switchRollbackFailed', { error, targets });
   }
+  const status = String(res?.status || '').trim();
+  const reason = String(res?.reasonCode || '').trim();
+  if (status === 'backup_blocked') {
+    if (reason === 'keyring_locked' || reason === 'keyring_unavailable') {
+      return t('agManager.switchStatus.backupBlockedKeyring');
+    }
+    if (reason === 'unified_login_required' || reason === 'UNIFIED_KEYRING_NOT_FOUND') {
+      return t('agManager.switchStatus.backupBlockedUnified');
+    }
+    if (reason === 'original_identity_unconfirmed') {
+      return t('agManager.switchStatus.backupBlockedIdentity');
+    }
+    if (reason === 'ambiguous_instances') {
+      return t('agManager.switchStatus.backupBlockedAmbiguous');
+    }
+    return t('agManager.switchStatus.backupBlockedGeneric');
+  }
+  if (status === 'needs_login') {
+    return t('agManager.switchStatus.needsLogin');
+  }
+  if (status === 'wrong_account') {
+    if (reason === 'signed_in_third_account') {
+      return t('agManager.switchStatus.signedInThirdAccount');
+    }
+    return t('agManager.switchStatus.wrongAccount');
+  }
+  if (status === 'unconfirmed') {
+    return t('agManager.switchStatus.unconfirmed');
+  }
+  if (status === 'launch_failed') {
+    return t('agManager.switchStatus.launchFailed');
+  }
+  if (status === 'write_failed') {
+    if (reason === 'close_unconfirmed') return t('agManager.switchStatus.closeUnconfirmed');
+    if (reason === 'store_save_failed') return t('agManager.switchStatus.storeSaveFailed');
+    if (reason === 'external_change_on_close') return t('agManager.switchStatus.externalChangeOnClose');
+    return t('agManager.switchStatus.writeFailed');
+  }
+  if (status === 'restore_failed') {
+    if (reason === 'original_grant_expired_needs_official_login') {
+      return t('agManager.switchStatus.restoreGrantExpired');
+    }
+    if (reason === 'external_modification_conflict' || reason === 'external_account_active') {
+      return t('agManager.switchStatus.restoreConflict');
+    }
+    if (reason === 'ambiguous_instances') {
+      return t('agManager.switchStatus.backupBlockedAmbiguous');
+    }
+    if (reason === 'close_unconfirmed') {
+      return t('agManager.switchStatus.closeUnconfirmed');
+    }
+    return t('agManager.switchStatus.restoreFailed');
+  }
+  if (status === 'expired') {
+    return t('agManager.switchStatus.expired');
+  }
+  if (status === 'verified' && res?.restoreInvalidated) {
+    return t('agManager.switchStatus.alreadySignedInTarget');
+  }
   return res?.error || t('agManager.toast.switchFailed');
 }
 
@@ -818,8 +881,8 @@ function renderSummaryAndControls() {
   }
   if (mgr.lastAutoSwitch?.ok && mgr.lastAutoSwitch?.toEmail) {
     metaNodes.push(makeMetaItem(t('agManager.lastAutoSwitchMeta', { email: mgr.lastAutoSwitch.toEmail })));
-  } else if (mgr.lastAutoSwitch && mgr.lastAutoSwitch.ok === false && mgr.lastAutoSwitch.error) {
-    const errText = mgr.lastAutoSwitch.rollbackFailed
+  } else if (mgr.lastAutoSwitch && mgr.lastAutoSwitch.ok === false && (mgr.lastAutoSwitch.error || mgr.lastAutoSwitch.status)) {
+    const errText = (mgr.lastAutoSwitch.rollbackFailed || mgr.lastAutoSwitch.status)
       ? formatSwitchFailureMessage(mgr.lastAutoSwitch)
       : mgr.lastAutoSwitch.error;
     metaNodes.push(makeMetaItem(t('agManager.autoSwitchHistoryFailed', { error: errText }), 'warn'));
@@ -838,9 +901,13 @@ function renderSummaryAndControls() {
     const found = accounts.find((a) => a.id === id);
     if (found) metaNodes.push(makeMetaItem(`${formatSlotLabel(slot)}: ${found.email}`));
   }
+  if (!active.classic && mgr.switchResult?.status === 'restored' && mgr.switchResult?.restoredUnimported) {
+    metaNodes.push(makeMetaItem(`${formatSlotLabel('classic')}: ${t('agManager.switchStatus.restoredUnimported')}`, 'on'));
+  }
   els.runtimeMeta.replaceChildren(...metaNodes);
 
   renderAutoSwitchHistory(mgr.autoSwitchHistory);
+  renderSwitchResultBanner();
 
   const latestAuto = mgr.lastAutoSwitch || null;
   const latestAutoAt = Number(latestAuto?.at || 0);
@@ -862,9 +929,9 @@ function renderSummaryAndControls() {
             email: latestAuto.toEmail || '',
             target: latestAuto.target || 'auto'
           }));
-    } else if (latestAuto?.error) {
+    } else if (latestAuto?.error || latestAuto?.status) {
       showToast(
-        latestAuto.rollbackFailed
+        (latestAuto.rollbackFailed || latestAuto.status)
           ? formatSwitchFailureMessage(latestAuto)
           : t('agManager.toast.autoSwitchFailed', { error: latestAuto.error }),
         true
@@ -934,8 +1001,8 @@ function renderSummaryAndControls() {
       ? t('agManager.showClaudeQuota')
       : t('agManager.hideClaudeQuota');
   }
-  const switchingBest = state.switchBestBusy || mgr.isAutoSwitching === true || (mgr.isSwitching === true && !state.switchingId);
-  els.switchBestBtn.disabled = Boolean(state.switchBestBusy || state.switchingId || mgr.isSwitching || mgr.isAutoSwitching || warming || !hasSwitchable);
+  const switchingBest = state.switchBestBusy || mgr.isAutoSwitching === true || (mgr.isSwitching === true && !state.switchingId && !state.reverifyBusy && !state.restoreBusy);
+  els.switchBestBtn.disabled = Boolean(isAnySwitchInFlight() || warming || !hasSwitchable);
   els.switchBestBtn.textContent = switchingBest ? t('agManager.switching') : t('agManager.switchBest');
   els.exportBtn.disabled = accounts.length === 0;
   els.exportBtn.textContent = selectedCount > 0
@@ -986,7 +1053,11 @@ function renderAutoSwitchHistory(historyList) {
     const tailParts = [];
     if (item?.triggerLabel) tailParts.push(item.triggerLabel);
     if (item?.target) tailParts.push(item.target);
-    const errMsg = item?.error || item?.resumeError || '';
+    const errMsg = !item?.ok
+      ? ((item?.rollbackFailed || item?.status)
+          ? formatSwitchFailureMessage(item)
+          : (item?.error || item?.resumeError || ''))
+      : (item?.resumeError || '');
     if (!item?.ok && errMsg) {
       tailParts.push(t('agManager.autoSwitchHistoryFailed', { error: errMsg }));
     }
@@ -1000,6 +1071,243 @@ function renderAutoSwitchHistory(historyList) {
     return li;
   });
   els.autoSwitchHistory.replaceChildren(...nodes);
+}
+
+function getSwitchBannerTitle(status) {
+  if (status === 'backup_blocked') return t('agManager.switchBanner.titleBackupBlocked');
+  if (status === 'needs_login') return t('agManager.switchBanner.titleNeedsLogin');
+  if (status === 'wrong_account') return t('agManager.switchBanner.titleWrongAccount');
+  if (status === 'unconfirmed') return t('agManager.switchBanner.titleUnconfirmed');
+  if (status === 'write_failed') return t('agManager.switchBanner.titleWriteFailed');
+  if (status === 'launch_failed') return t('agManager.switchBanner.titleLaunchFailed');
+  if (status === 'restore_failed') return t('agManager.switchBanner.titleRestoreFailed');
+  if (status === 'restored') return t('agManager.switchBanner.titleRestored');
+  return t('agManager.switchBanner.titleUnconfirmed');
+}
+
+async function handleReverifySwitchClick(opId, fallbackTargetEmail = '') {
+  if (isAnySwitchInFlight() || isAnyWarmupInFlight()) return;
+  state.reverifyBusy = true;
+  state.confirmDiscardRestoreOpId = '';
+  renderAll();
+  const revBefore = state.stateRevision;
+  try {
+    const res = await agmApi().reverifySwitch(opId);
+    if (res?.ok) {
+      const verifiedAcc = (state.manager?.accounts || []).find((a) => a.id === res.accountId);
+      const email = verifiedAcc?.email || fallbackTargetEmail;
+      showToast(email ? t('agManager.toast.reverifyOk', { email }) : t('agManager.toast.reverifyOkGeneric'));
+    } else {
+      showToast(formatSwitchFailureMessage(res), true);
+    }
+  } catch (err) {
+    showToast(err?.message || t('agManager.toast.actionFailed'), true);
+  } finally {
+    state.reverifyBusy = false;
+    if (state.stateRevision === revBefore) await loadState();
+    else renderAll();
+  }
+}
+
+async function handleRestorePreviousClick(opId) {
+  if (isAnySwitchInFlight() || isAnyWarmupInFlight()) return;
+  state.restoreBusy = true;
+  state.confirmDiscardRestoreOpId = '';
+  renderAll();
+  const revBefore = state.stateRevision;
+  try {
+    const res = await agmApi().restorePreviousAccount(opId);
+    if (res?.ok) {
+      if (res.restoredUnimported) {
+        showToast(t('agManager.switchStatus.restoredUnimported'));
+      } else {
+        const restoredAcc = (state.manager?.accounts || []).find((a) => a.id === res.restoredAccountId);
+        showToast(restoredAcc?.email
+          ? t('agManager.switchStatus.restoredImported', { email: restoredAcc.email })
+          : t('agManager.switchStatus.restoredGeneric'));
+      }
+    } else {
+      const isAlreadyTarget = Boolean(res?.restoreInvalidated && res?.status === 'verified');
+      showToast(formatSwitchFailureMessage(res), !isAlreadyTarget);
+    }
+  } catch (err) {
+    showToast(err?.message || t('agManager.toast.actionFailed'), true);
+  } finally {
+    state.restoreBusy = false;
+    if (state.stateRevision === revBefore) await loadState();
+    else renderAll();
+  }
+}
+
+async function handleDismissSwitchBannerClick(opId, discardRestore = false) {
+  if (isAnySwitchInFlight() || isAnyWarmupInFlight()) return;
+  if (discardRestore && state.confirmDiscardRestoreOpId !== opId) {
+    state.confirmDiscardRestoreOpId = opId;
+    renderSwitchResultBanner();
+    return;
+  }
+  state.confirmDiscardRestoreOpId = '';
+  const revBefore = state.stateRevision;
+  try {
+    const res = await agmApi().dismissSwitchResult({ opId, discardRestore });
+    if (res && res.ok === false) {
+      showToast(formatSwitchFailureMessage(res), true);
+    }
+  } catch (err) {
+    showToast(err?.message || t('agManager.toast.actionFailed'), true);
+  } finally {
+    if (state.stateRevision === revBefore) await loadState();
+    else renderAll();
+  }
+}
+
+function renderSwitchResultBanner() {
+  if (!els.switchResultBanner) return;
+  const sr = state.manager?.switchResult || null;
+  if (!sr || sr.status === 'verified') {
+    state.confirmDiscardRestoreOpId = '';
+    els.switchResultBanner.className = 'agm-switch-result-banner hidden';
+    els.switchResultBanner.replaceChildren();
+    return;
+  }
+  if (state.confirmDiscardRestoreOpId && state.confirmDiscardRestoreOpId !== sr.opId) {
+    state.confirmDiscardRestoreOpId = '';
+  }
+
+  const accounts = state.manager?.accounts || [];
+  const targetAcc = sr.targetAccountId ? accounts.find((a) => a.id === sr.targetAccountId) : null;
+  const actualAcc = sr.actualAccountId ? accounts.find((a) => a.id === sr.actualAccountId) : null;
+  const restoredAcc = sr.restoredAccountId ? accounts.find((a) => a.id === sr.restoredAccountId) : null;
+
+  const toneCls = sr.status === 'restored'
+    ? 'is-ok'
+    : ((sr.status === 'write_failed' || sr.status === 'launch_failed' || sr.status === 'restore_failed')
+        ? 'is-danger'
+        : 'is-warn');
+  els.switchResultBanner.className = `agm-switch-result-banner ${toneCls}`;
+
+  const head = document.createElement('div');
+  head.className = 'agm-switch-result-head';
+
+  const titleEl = document.createElement('strong');
+  titleEl.className = 'agm-switch-result-title';
+  titleEl.textContent = getSwitchBannerTitle(sr.status);
+  head.appendChild(titleEl);
+
+  const badges = document.createElement('div');
+  badges.className = 'agm-switch-result-badges';
+  if (targetAcc?.email && sr.status !== 'restored') {
+    badges.appendChild(makePill(t('agManager.switchBanner.targetBadge', { email: targetAcc.email }), 'muted', true));
+  }
+  if (sr.status === 'wrong_account') {
+    if (actualAcc?.email) {
+      badges.appendChild(makePill(t('agManager.switchBanner.actualBadge', { email: actualAcc.email }), 'amber', true));
+    } else if (sr.actualAccountUnimported) {
+      badges.appendChild(makePill(t('agManager.switchBanner.actualUnimportedBadge'), 'amber', true));
+    }
+  }
+  if (sr.autoSwitchPaused) {
+    badges.appendChild(makePill(t('agManager.switchBanner.autoSwitchPausedBadge'), 'amber', true));
+  }
+  const showWindowNotRunning = !sr.desktopLaunched && (
+    sr.status === 'write_failed'
+    || sr.status === 'launch_failed'
+    || (sr.status === 'restore_failed' && sr.reasonCode !== 'original_grant_expired_needs_official_login')
+  );
+  if (showWindowNotRunning) {
+    badges.appendChild(makePill(t('agManager.switchBanner.windowNotRunningBadge'), 'danger', true));
+  }
+  if (badges.childNodes.length > 0) {
+    head.appendChild(badges);
+  }
+
+  const detail = document.createElement('p');
+  detail.className = 'agm-switch-result-detail';
+  if (sr.status === 'restored') {
+    detail.textContent = sr.restoredUnimported
+      ? t('agManager.switchStatus.restoredUnimported')
+      : (restoredAcc?.email
+          ? t('agManager.switchStatus.restoredImported', { email: restoredAcc.email })
+          : t('agManager.switchStatus.restoredGeneric'));
+  } else {
+    detail.textContent = formatSwitchFailureMessage(sr);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'agm-switch-result-actions';
+  const actionLocked = isAnySwitchInFlight() || isAnyWarmupInFlight();
+
+  if (sr.canReverify) {
+    const reverifyBtn = document.createElement('button');
+    reverifyBtn.type = 'button';
+    reverifyBtn.id = 'agmReverifySwitchBtn';
+    reverifyBtn.className = `agm-btn agm-btn-primary agm-switch-reverify-btn${state.reverifyBusy ? ' is-busy' : ''}`;
+    reverifyBtn.dataset.switchAction = 'reverify';
+    reverifyBtn.disabled = actionLocked;
+    reverifyBtn.textContent = state.reverifyBusy
+      ? t('agManager.switchBanner.reverifying')
+      : t('agManager.switchBanner.reverifyBtn');
+    reverifyBtn.addEventListener('click', () => {
+      void handleReverifySwitchClick(sr.opId, targetAcc?.email || '');
+    });
+    actions.appendChild(reverifyBtn);
+  }
+
+  if (sr.canRestore) {
+    const restoreGroup = document.createElement('div');
+    restoreGroup.className = 'agm-switch-restore-group';
+
+    const restoreBtn = document.createElement('button');
+    restoreBtn.type = 'button';
+    restoreBtn.id = 'agmRestorePreviousBtn';
+    restoreBtn.className = `agm-btn agm-btn-accent agm-switch-restore-btn${state.restoreBusy ? ' is-busy' : ''}`;
+    restoreBtn.dataset.switchAction = 'restore';
+    restoreBtn.disabled = actionLocked;
+    restoreBtn.textContent = state.restoreBusy
+      ? t('agManager.switchBanner.restoring')
+      : t('agManager.switchBanner.restoreBtn');
+    restoreBtn.addEventListener('click', () => {
+      void handleRestorePreviousClick(sr.opId);
+    });
+    restoreGroup.appendChild(restoreBtn);
+
+    if (sr.willRestartOnRestore) {
+      const note = document.createElement('span');
+      note.className = 'agm-switch-result-note';
+      note.textContent = t('agManager.switchBanner.restoreRestartHint');
+      restoreGroup.appendChild(note);
+    }
+    actions.appendChild(restoreGroup);
+  }
+
+  if (sr.canRestore) {
+    const confirming = state.confirmDiscardRestoreOpId === sr.opId;
+    const discardBtn = document.createElement('button');
+    discardBtn.type = 'button';
+    discardBtn.className = `agm-btn agm-btn-sm agm-switch-discard-btn${confirming ? ' agm-btn-danger' : ''}`;
+    discardBtn.dataset.switchAction = 'discard';
+    discardBtn.disabled = actionLocked;
+    discardBtn.textContent = confirming
+      ? t('agManager.switchBanner.confirmDiscardBtn')
+      : t('agManager.switchBanner.discardBackupBtn');
+    discardBtn.addEventListener('click', () => {
+      void handleDismissSwitchBannerClick(sr.opId, true);
+    });
+    actions.appendChild(discardBtn);
+  } else {
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'agm-btn agm-btn-sm agm-switch-dismiss-btn';
+    dismissBtn.dataset.switchAction = 'dismiss';
+    dismissBtn.disabled = actionLocked;
+    dismissBtn.textContent = t('agManager.switchBanner.dismissBtn');
+    dismissBtn.addEventListener('click', () => {
+      void handleDismissSwitchBannerClick(sr.opId, false);
+    });
+    actions.appendChild(dismissBtn);
+  }
+
+  els.switchResultBanner.replaceChildren(head, detail, actions);
 }
 
 function is5hBucket(b) {
@@ -1309,7 +1617,14 @@ function effectiveSwitchingId() {
 }
 
 function isAnySwitchInFlight() {
-  return Boolean(state.switchBestBusy || state.switchingId || state.manager?.isSwitching || state.manager?.isAutoSwitching);
+  return Boolean(
+    state.switchBestBusy
+    || state.switchingId
+    || state.reverifyBusy
+    || state.restoreBusy
+    || state.manager?.isSwitching
+    || state.manager?.isAutoSwitching
+  );
 }
 
 function isAnyWarmupInFlight() {

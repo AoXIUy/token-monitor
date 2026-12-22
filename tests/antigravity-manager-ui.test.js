@@ -1076,3 +1076,256 @@ test('antigravityManager formatSwitchFailureMessage localizes rollback failure t
   assert.ok(enUnpaused.includes('AGY CLI credential file'));
   assert.ok(enUnpaused.includes('may not match the active account'));
 });
+
+test('antigravityManager unifies failure messages across all 3 switch entry points, reconstructs Reverify/Restore banner on window reopen across 7 locales, and enforces IPC sender/opId guards', async () => {
+  const js = readRenderer('antigravityManager.js');
+  const html = readRenderer('antigravityManager.html');
+  const css = readRenderer('antigravityManager.css');
+  const preload = fs.readFileSync(path.join(__dirname, '..', 'src', 'electron', 'preload.js'), 'utf8');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'electron', 'main.js'), 'utf8');
+  const { MESSAGES } = require('../src/electron/renderer/i18n');
+
+  // 1. HTML, CSS, Preload & Main IPC guard assertions
+  assert.match(html, /id="agmSwitchResultBanner"/);
+  assert.match(css, /\.agm-switch-result-banner\s*\{/);
+  assert.doesNotMatch(css, /\.hidden\s*\{/);
+  assert.match(preload, /reverifySwitch:\s*\(opId\)\s*=>\s*ipcRenderer\.invoke\('antigravityManager:reverifySwitch'/);
+  assert.match(preload, /restorePreviousAccount:\s*\(opId\)\s*=>\s*ipcRenderer\.invoke\('antigravityManager:restorePreviousAccount'/);
+  assert.match(preload, /dismissSwitchResult:\s*\(opts\)\s*=>\s*ipcRenderer\.invoke\('antigravityManager:dismissSwitchResult'/);
+  assert.match(main, /validateAntigravityManagerSwitchActionIpc/);
+  assert.match(main, /event\.sender !== antigravityManagerWindow\.webContents/);
+  assert.match(main, /\/\^sw-\\d\{1,12\}\$\//);
+  assert.match(main, /ipcMain\.handle\('antigravityManager:reverifySwitch'/);
+  assert.match(main, /ipcMain\.handle\('antigravityManager:restorePreviousAccount'/);
+  assert.match(main, /ipcMain\.handle\('antigravityManager:dismissSwitchResult'/);
+
+  // 2. All 3 switch entry points (card switchBtn, toolbar switchBestBtn, and auto-switch toast/meta/history) share formatSwitchFailureMessage
+  assert.match(js, /agmApi\(\)\.switchBestAccount[\s\S]*?formatSwitchFailureMessage\(res\)/);
+  assert.match(js, /agmApi\(\)\.switchAccount\([\s\S]*?formatSwitchFailureMessage\(res\)/);
+  assert.match(js, /mgr\.lastAutoSwitch\.rollbackFailed \|\| mgr\.lastAutoSwitch\.status[\s\S]*?formatSwitchFailureMessage\(mgr\.lastAutoSwitch\)/);
+  assert.match(js, /latestAuto\.rollbackFailed \|\| latestAuto\.status[\s\S]*?formatSwitchFailureMessage\(latestAuto\)/);
+
+  // 3. Evaluate formatSwitchFailureMessage + renderSwitchResultBanner across all 7 locales and simulated window reopen
+  const targetsFnSrc = extractFunction(js, 'function formatInconsistentCredentialTargets', 'function formatSwitchFailureMessage');
+  const msgFnSrc = extractFunction(js, 'function formatSwitchFailureMessage', 'function formatCompactTimestamp');
+  const bannerFnSrc = extractFunction(js, 'function getSwitchBannerTitle(', '\nfunction is5hBucket(');
+  const inFlightFnSrc = extractFunction(js, 'function isAnySwitchInFlight(', '\nfunction canReorderAccounts(');
+
+  function makeFakeNode(tag) {
+    const listeners = new Map();
+    const classes = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      id: '',
+      type: '',
+      textContent: '',
+      disabled: false,
+      dataset: {},
+      childNodes: [],
+      get className() {
+        return [...classes].join(' ');
+      },
+      set className(val) {
+        classes.clear();
+        for (const token of String(val || '').split(/\s+/).filter(Boolean)) classes.add(token);
+      },
+      classList: {
+        add: (...tokens) => tokens.forEach((c) => c && classes.add(c)),
+        remove: (...tokens) => tokens.forEach((c) => classes.delete(c)),
+        toggle: (c, on) => {
+          const next = on === undefined ? !classes.has(c) : Boolean(on);
+          if (next) classes.add(c);
+          else classes.delete(c);
+          return next;
+        },
+        contains: (c) => classes.has(c)
+      },
+      appendChild(child) {
+        this.childNodes.push(child);
+        return child;
+      },
+      append(...nodes) {
+        for (const n of nodes) this.childNodes.push(n);
+      },
+      replaceChildren(...nodes) {
+        this.childNodes = [...nodes];
+      },
+      addEventListener(ev, fn) {
+        listeners.set(ev, fn);
+      },
+      async click() {
+        const fn = listeners.get('click');
+        if (fn) await fn();
+      }
+    };
+  }
+
+  function findById(root, targetId) {
+    if (!root) return null;
+    if (root.id === targetId) return root;
+    for (const child of root.childNodes || []) {
+      const found = findById(child, targetId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function collectText(root) {
+    if (!root) return '';
+    const own = root.textContent ? [root.textContent] : [];
+    for (const child of root.childNodes || []) {
+      own.push(collectText(child));
+    }
+    return own.filter(Boolean).join(' ');
+  }
+
+  const bannerEl = makeFakeNode('section');
+  const apiCalls = [];
+  const toasts = [];
+  let reverifyResponse = { ok: true, opId: 'sw-7', status: 'verified', accountId: 'acc-b' };
+  let restoreResponse = { ok: true, opId: 'sw-8', status: 'restored', restoredAccountId: null, restoredUnimported: true };
+
+  const ctx = {
+    state: {
+      locale: 'zh-CN',
+      stateRevision: 1,
+      switchBestBusy: false,
+      switchingId: '',
+      reverifyBusy: false,
+      restoreBusy: false,
+      confirmDiscardRestoreOpId: '',
+      warmupClickBusy: false,
+      warmingIds: new Set(),
+      manager: null
+    },
+    els: { switchResultBanner: bannerEl },
+    document: { createElement: (tag) => makeFakeNode(tag) },
+    t: (key, params) => i18n.translate(ctx.state.locale, key, params),
+    makePill: (text, tone) => {
+      const pill = makeFakeNode('span');
+      pill.className = `agm-pill ${tone || ''}`;
+      pill.textContent = text;
+      return pill;
+    },
+    agmApi: () => ({
+      reverifySwitch: async (opId) => {
+        apiCalls.push({ action: 'reverify', opId });
+        return reverifyResponse;
+      },
+      restorePreviousAccount: async (opId) => {
+        apiCalls.push({ action: 'restore', opId });
+        return restoreResponse;
+      },
+      dismissSwitchResult: async (opts) => {
+        apiCalls.push({ action: 'dismiss', ...opts });
+        return { ok: true };
+      }
+    }),
+    showToast: (msg, isErr) => toasts.push({ msg, isErr: Boolean(isErr) }),
+    loadState: async () => {},
+    renderAll: () => ctx.renderSwitchResultBanner()
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${targetsFnSrc}\n${msgFnSrc}\n${inFlightFnSrc}\n${bannerFnSrc}`, ctx);
+
+  // Verify all 7 locales produce non-key localized strings for structured statuses across all 3 switch entry points
+  const statusesToCheck = [
+    { status: 'backup_blocked', reasonCode: 'keyring_locked' },
+    { status: 'backup_blocked', reasonCode: 'unified_login_required' },
+    { status: 'backup_blocked', reasonCode: 'original_identity_unconfirmed' },
+    { status: 'needs_login', reasonCode: 'NEEDS_OAUTH' },
+    { status: 'wrong_account', reasonCode: 'account_mismatch' },
+    { status: 'unconfirmed', reasonCode: 'timeout' },
+    { status: 'write_failed', reasonCode: 'credential_write_failed' },
+    { status: 'launch_failed', reasonCode: 'spawn_error' },
+    { status: 'restore_failed', reasonCode: 'original_grant_expired_needs_official_login' }
+  ];
+  for (const locale of Object.keys(MESSAGES)) {
+    ctx.state.locale = locale;
+    for (const sample of statusesToCheck) {
+      const cardMsg = ctx.formatSwitchFailureMessage({ ok: false, ...sample });
+      const bestMsg = ctx.formatSwitchFailureMessage({ ok: false, ...sample });
+      const autoMsg = ctx.formatSwitchFailureMessage({ ok: false, isAutoSwitch: true, ...sample });
+      assert.equal(cardMsg, bestMsg);
+      assert.equal(bestMsg, autoMsg);
+      assert.equal(cardMsg.startsWith('agManager.'), false, `untranslated status in ${locale}: ${cardMsg}`);
+      assert.ok(cardMsg.length > 5);
+    }
+  }
+
+  // Simulated Account Manager window close & reopen while switch sw-7 is pending needs_login:
+  ctx.state.locale = 'zh-CN';
+  ctx.state.manager = {
+    isSwitching: false,
+    isAutoSwitching: false,
+    isWarming: false,
+    accounts: [{ id: 'acc-b', email: 'target-b@example.test' }],
+    activeAccounts: { classic: null },
+    switchResult: {
+      opId: 'sw-7',
+      status: 'needs_login',
+      stage: 'verify',
+      target: 'classic',
+      targetAccountId: 'acc-b',
+      actualAccountId: null,
+      actualAccountUnimported: false,
+      restoredAccountId: null,
+      restoredUnimported: false,
+      reasonCode: 'NEEDS_LOGIN',
+      canReverify: true,
+      canRestore: true,
+      willRestartOnRestore: true,
+      desktopLaunched: true,
+      autoSwitchPaused: true,
+      isAutoSwitch: false,
+      updatedAtMs: 1766390000000
+    }
+  };
+  ctx.renderSwitchResultBanner();
+
+  assert.equal(bannerEl.classList.contains('hidden'), false, 'reopened window must display pending switchResult banner');
+  const reverifyBtn = findById(bannerEl, 'agmReverifySwitchBtn');
+  const restoreBtn = findById(bannerEl, 'agmRestorePreviousBtn');
+  assert.ok(reverifyBtn && !reverifyBtn.disabled, 'Reverify button must be enabled');
+  assert.ok(restoreBtn && !restoreBtn.disabled, 'Restore button must be enabled');
+  const bannerText = collectText(bannerEl);
+  assert.ok(bannerText.includes('target-b@example.test'));
+  assert.ok(bannerText.includes('可能再次重启桌面窗口'), 'must warn next to Restore button when restart may occur');
+
+  // While a switch/reverify is in flight, banner buttons disable to prevent duplicate requests
+  ctx.state.manager.isSwitching = true;
+  ctx.renderSwitchResultBanner();
+  assert.equal(findById(bannerEl, 'agmReverifySwitchBtn')?.disabled, true);
+  assert.equal(findById(bannerEl, 'agmRestorePreviousBtn')?.disabled, true);
+  ctx.state.manager.isSwitching = false;
+  ctx.renderSwitchResultBanner();
+
+  // Clicking Reverify sends ONLY opId ('sw-7')
+  await findById(bannerEl, 'agmReverifySwitchBtn').click();
+  assert.deepEqual(apiCalls[0], { action: 'reverify', opId: 'sw-7' });
+
+  // Simulated unimported account A restored state ('已恢复原账号（未导入）')
+  ctx.state.manager.switchResult = {
+    opId: 'sw-8',
+    status: 'restored',
+    stage: 'restore',
+    target: 'classic',
+    targetAccountId: 'acc-b',
+    actualAccountId: null,
+    actualAccountUnimported: true,
+    restoredAccountId: null,
+    restoredUnimported: true,
+    reasonCode: '',
+    canReverify: false,
+    canRestore: false,
+    willRestartOnRestore: false,
+    desktopLaunched: true,
+    autoSwitchPaused: false,
+    isAutoSwitch: false,
+    updatedAtMs: 1766390005000
+  };
+  ctx.renderSwitchResultBanner();
+  assert.equal(bannerEl.classList.contains('is-ok'), true);
+  assert.equal(findById(bannerEl, 'agmRestorePreviousBtn'), null, 'old restore button must not appear after restore');
+  assert.ok(collectText(bannerEl).includes('已恢复原账号（未导入）'));
+});

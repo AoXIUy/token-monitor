@@ -116,6 +116,7 @@ html.native-reduced-transparency body * {
 }
 html.native-high-contrast .agm-header,
 html.native-high-contrast .agm-toolbar,
+html.native-high-contrast .agm-switch-result-banner,
 html.native-high-contrast .agm-card,
 html.native-high-contrast .agm-popover,
 html.native-high-contrast .agm-more-menu,
@@ -482,6 +483,78 @@ textarea:focus-visible {
 }
 .agm-batch-bar { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .agm-select-all { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; cursor: pointer; }
+
+.agm-switch-result-banner {
+  margin: 0 14px 8px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  color: var(--text);
+  background: rgba(var(--warn-rgb), 0.12);
+  border: 1px solid rgba(var(--warn-rgb), 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.agm-switch-result-banner.is-danger {
+  background: var(--agm-danger-bg);
+  border-color: var(--agm-danger-border);
+}
+.agm-switch-result-banner.is-ok {
+  background: rgba(var(--ok-rgb), 0.13);
+  border-color: rgba(var(--ok-rgb), 0.36);
+}
+.agm-switch-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.agm-switch-result-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--warn);
+}
+.agm-switch-result-banner.is-danger .agm-switch-result-title {
+  color: var(--agm-danger-fg);
+}
+.agm-switch-result-banner.is-ok .agm-switch-result-title {
+  color: var(--ok);
+}
+.agm-switch-result-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.agm-switch-result-detail {
+  margin: 0;
+  line-height: 1.45;
+  opacity: 0.92;
+  word-break: break-word;
+}
+.agm-switch-result-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.agm-switch-restore-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.agm-switch-result-note {
+  font-size: 11px;
+  opacity: 0.8;
+  line-height: 1.35;
+}
+.agm-switch-dismiss-btn,
+.agm-switch-discard-btn {
+  margin-left: auto;
+}
 
 .agm-progress-banner {
   margin: 0 14px 8px;

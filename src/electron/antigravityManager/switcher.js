@@ -92,13 +92,21 @@ async function detectUnifiedClassicSessionMarkersAsync(deps = {}) {
       scopePaths.push(pathApi.join(home, 'Library', 'Application Support', 'Antigravity', 'credential-user-scope'));
     } else if (platform === 'win32') {
       const appData = String(env.APPDATA || env.AppData || '').trim() || (home ? pathApi.join(home, 'AppData', 'Roaming') : '');
-      if (appData) scopePaths.push(pathApi.join(appData, 'Antigravity', 'credential-user-scope'));
+      if (appData) {
+        scopePaths.push(pathApi.join(appData, 'Antigravity', 'credential-user-scope'));
+        scopePaths.push(pathApi.join(appData, 'antigravity', 'credential-user-scope'));
+      }
     } else if (home) {
       const xdg = String(env.XDG_CONFIG_HOME || '').trim();
       if (xdg && pathApi.isAbsolute(xdg)) {
         scopePaths.push(pathApi.join(xdg, 'Antigravity', 'credential-user-scope'));
+        scopePaths.push(pathApi.join(xdg, 'antigravity', 'credential-user-scope'));
       }
       scopePaths.push(pathApi.join(home, '.config', 'Antigravity', 'credential-user-scope'));
+      scopePaths.push(pathApi.join(home, '.config', 'antigravity', 'credential-user-scope'));
+    }
+    if (deps.userDataDir) {
+      scopePaths.unshift(pathApi.join(String(deps.userDataDir), 'credential-user-scope'));
     }
     const fsApi = deps.fs || fs;
     for (const p of scopePaths) {
@@ -308,7 +316,10 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
 
 /**
  * Async variant of `applyAccountCredentials` that consolidates SQLite writes into a single
- * transaction and runs file/keyring/backup I/O without blocking Electron's main thread.
+ * transaction, runs file/keyring/device writes without blocking Electron's main thread,
+ * waits for all parallel operations to settle before judging failure, and verifies read-back
+ * of required credential targets (never silently succeeding on ordinary keyring alone when
+ * unified keyring, files, or database writes fail).
  *
  * @param {Record<string, any>} account
  * @param {Record<string, any>} tokenData
@@ -316,10 +327,19 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
  *   isIde: boolean,
  *   effectiveTarget: 'classic' | 'ide' | null,
  *   activeExePath: string | null,
+ *   detectedVersion?: string | null,
+ *   requiresUnifiedEntry?: boolean,
  *   deps?: Record<string, any>
  * }} ctx
  */
-async function applyAccountCredentialsAsync(account, tokenData, { isIde, effectiveTarget, activeExePath, deps = {} }) {
+async function applyAccountCredentialsAsync(account, tokenData, {
+  isIde,
+  effectiveTarget,
+  activeExePath,
+  detectedVersion = undefined,
+  requiresUnifiedEntry = false,
+  deps = {}
+}) {
   const pm = deps.processManager || processManager;
   const sdb = deps.stateDb || stateDb;
   const dp = deps.deviceProfile || deviceProfile;
@@ -334,6 +354,24 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
   const dbPath = sdb.getDbPath(effectiveTarget, deps);
   const storagePath = dp.getStoragePath(effectiveTarget, deps);
   const hasAsyncInject = typeof sdb.injectTokenToDbAsync === 'function';
+  const expectedRt = String(tokenData.refreshToken || '');
+
+  /** @type {Set<string>} */
+  const touchedTargets = new Set();
+  /** @type {Record<string, { status: 'ok' | 'skipped' | 'failed', error?: string }>} */
+  const outcomes = {};
+  /** @type {Array<{ target: string, error: Error }>} */
+  const failures = [];
+
+  /**
+   * @param {string} target
+   * @param {unknown} err
+   */
+  const recordFailure = (target, err) => {
+    const errorObj = err instanceof Error ? err : new Error(String(err));
+    outcomes[target] = { status: 'failed', error: errorObj.message };
+    failures.push({ target, error: errorObj });
+  };
 
   /** @param {string} p */
   const pathExists = async (p) => {
@@ -347,7 +385,7 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
     }
   };
 
-  const writeKeyringSafe = async () => {
+  const writeKeyringChecked = async (/** @type {boolean} */ keyringRequired) => {
     const payload = {
       accessToken: tokenData.accessToken,
       refreshToken: tokenData.refreshToken,
@@ -355,20 +393,73 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
       email: account.email,
       idToken: tokenData.idToken
     };
+    const unifiedOpts = { ...deps, requireExisting: Boolean(!isTargetIde && requiresUnifiedEntry) };
     if (typeof kr.syncUnifiedAppKeyringAsync === 'function') {
-      try { await kr.syncUnifiedAppKeyringAsync(payload, deps); } catch (_) {}
+      try {
+        const uniRes = await kr.syncUnifiedAppKeyringAsync(payload, unifiedOpts);
+        if (uniRes?.updated) {
+          touchedTargets.add('unified_keyring');
+          outcomes.unified_keyring = { status: 'ok' };
+        } else {
+          outcomes.unified_keyring = { status: 'skipped' };
+        }
+      } catch (err) {
+        if (keyringRequired || !isTargetIde) {
+          recordFailure('unified_keyring', err);
+        } else {
+          outcomes.unified_keyring = { status: 'skipped' };
+        }
+      }
     } else if (typeof kr.syncUnifiedAppKeyring === 'function') {
-      try { kr.syncUnifiedAppKeyring(payload, deps); } catch (_) {}
+      try {
+        const uniRes = kr.syncUnifiedAppKeyring(payload, unifiedOpts);
+        if (uniRes?.updated) {
+          touchedTargets.add('unified_keyring');
+          outcomes.unified_keyring = { status: 'ok' };
+        } else {
+          outcomes.unified_keyring = { status: 'skipped' };
+        }
+      } catch (err) {
+        if (keyringRequired || !isTargetIde) {
+          recordFailure('unified_keyring', err);
+        } else {
+          outcomes.unified_keyring = { status: 'skipped' };
+        }
+      }
     }
-    if (typeof kr.writeToSystemKeyringAsync === 'function') {
-      await kr.writeToSystemKeyringAsync(payload, deps);
-    } else {
-      kr.writeToSystemKeyring(payload, deps);
+
+    try {
+      if (typeof kr.writeToSystemKeyringAsync === 'function') {
+        await kr.writeToSystemKeyringAsync(payload, deps);
+      } else if (typeof kr.writeToSystemKeyring === 'function') {
+        kr.writeToSystemKeyring(payload, deps);
+      }
+      touchedTargets.add('keyring');
+
+      const canVerifyOrdinaryReadBack = (
+        (!deps.keyring || deps.keyring === keyring)
+        && (!deps.spawn || Boolean(deps.execFile || deps.execFileSync || deps.win32Cred || deps.win32CredApi))
+      );
+      if (canVerifyOrdinaryReadBack && expectedRt) {
+        const readBack = typeof kr.readFromSystemKeyringAsync === 'function'
+          ? await kr.readFromSystemKeyringAsync(deps)
+          : (typeof kr.readFromSystemKeyring === 'function' ? kr.readFromSystemKeyring(deps) : null);
+        if (!readBack || readBack.refreshToken !== expectedRt) {
+          throw new Error('System keyring credential read-back did not match written token');
+        }
+      }
+      outcomes.keyring = { status: 'ok' };
+    } catch (err) {
+      if (keyringRequired) {
+        recordFailure('keyring', err);
+      } else {
+        outcomes.keyring = { status: 'failed', error: err instanceof Error ? err.message : String(err) };
+      }
     }
   };
 
   let filesSynced = false;
-  const writeFilesSafe = async () => {
+  const writeFilesChecked = async () => {
     const payload = {
       accessToken: tokenData.accessToken,
       refreshToken: tokenData.refreshToken,
@@ -378,19 +469,32 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
     };
     const fileOpts = { ...deps, syncAgyCli: Boolean(deps.syncAgyCli) };
     try {
+      /** @type {any} */
+      let writeRes = null;
       if (typeof fc.writeFileCredentialsAsync === 'function') {
-        await fc.writeFileCredentialsAsync(payload, fileOpts);
+        writeRes = await fc.writeFileCredentialsAsync(payload, fileOpts);
       } else {
         fc.writeFileCredentials(payload, fileOpts);
       }
+      touchedTargets.add('files');
+      if (Array.isArray(writeRes?.writtenTargets)) {
+        for (const t of writeRes.writtenTargets) touchedTargets.add(t);
+      }
       filesSynced = true;
-    } catch (_) {
+      outcomes.files = { status: 'ok' };
+    } catch (err) {
       filesSynced = false;
+      const errAny = /** @type {any} */ (err);
+      if (Array.isArray(errAny?.writtenTargets)) {
+        touchedTargets.add('files');
+        for (const t of errAny.writtenTargets) touchedTargets.add(t);
+      }
+      recordFailure('files', err);
     }
   };
 
   /** @param {boolean} includeStorageMachineId */
-  const injectDb = async (includeStorageMachineId) => {
+  const injectDbChecked = async (includeStorageMachineId) => {
     const dbPayload = {
       accessToken: tokenData.accessToken,
       refreshToken: tokenData.refreshToken,
@@ -407,93 +511,135 @@ async function applyAccountCredentialsAsync(account, tokenData, { isIde, effecti
         ? { storageServiceMachineId: account.deviceProfile.devDeviceId }
         : {})
     };
-    if (hasAsyncInject) {
-      await sdb.injectTokenToDbAsync(dbPath, dbPayload, deps);
-    } else {
-      sdb.injectTokenToDb(dbPath, dbPayload, deps);
-      if (account.deviceProfile?.macMachineId && typeof sdb.writeServiceMachineId === 'function') {
-        try { sdb.writeServiceMachineId(dbPath, account.deviceProfile.macMachineId, deps); } catch (_) {}
+    const dbDeps = deps.disableDbFileBackup ? { ...deps, createBackup: false } : deps;
+    try {
+      if (hasAsyncInject) {
+        await sdb.injectTokenToDbAsync(dbPath, dbPayload, dbDeps);
+      } else {
+        sdb.injectTokenToDb(dbPath, dbPayload, dbDeps);
+        if (account.deviceProfile?.macMachineId && typeof sdb.writeServiceMachineId === 'function') {
+          sdb.writeServiceMachineId(dbPath, account.deviceProfile.macMachineId, dbDeps);
+        }
       }
+      touchedTargets.add('state_vscdb');
+      outcomes.state_vscdb = { status: 'ok' };
+    } catch (err) {
+      recordFailure('state_vscdb', err);
     }
   };
 
-  if (isTargetIde) {
-    if (account.deviceProfile && storagePath) {
-      try {
-        if (typeof dp.writeDeviceProfileAsync === 'function') {
-          await dp.writeDeviceProfileAsync(storagePath, account.deviceProfile, { ...deps, skipDbSync: hasAsyncInject });
-        } else {
-          dp.writeDeviceProfile(storagePath, account.deviceProfile, { ...deps, skipDbSync: hasAsyncInject });
-        }
-      } catch (_) {}
+  const writeDeviceChecked = async (/** @type {boolean} */ skipDbSync) => {
+    if (!account.deviceProfile || !storagePath) {
+      outcomes.storage_json = { status: 'skipped' };
+      return;
     }
-
-    await injectDb(Boolean(account.deviceProfile && storagePath));
-
     try {
-      if (typeof dp.syncClassicAppStorageOnboardingAsync === 'function') {
-        await dp.syncClassicAppStorageOnboardingAsync(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
-      } else if (typeof dp.syncClassicAppStorageOnboarding === 'function') {
-        dp.syncClassicAppStorageOnboarding(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
-      }
-    } catch (_) {}
-
-    await Promise.all([
-      writeKeyringSafe().catch(() => {}),
-      writeFilesSafe()
-    ]);
-    return { filesSynced };
-  }
-
-  // Classic desktop target: >= 2.0.0 uses keyring (+ file fallback), < 2.0.0 uses SQLite.
-  const version = typeof pm.detectAntigravityVersionAsync === 'function'
-    ? await pm.detectAntigravityVersionAsync(activeExePath)
-    : pm.detectAntigravityVersion(activeExePath);
-  const dbExists = await pathExists(dbPath);
-  const useKeyring = version
-    ? pm.compareSemver(version, '2.0.0') >= 0
-    : !dbExists;
-  const willInjectClassicDb = !useKeyring || dbExists;
-
-  if (account.deviceProfile && storagePath) {
-    try {
-      const skipDbSync = hasAsyncInject && willInjectClassicDb;
       if (typeof dp.writeDeviceProfileAsync === 'function') {
         await dp.writeDeviceProfileAsync(storagePath, account.deviceProfile, { ...deps, skipDbSync });
       } else {
         dp.writeDeviceProfile(storagePath, account.deviceProfile, { ...deps, skipDbSync });
       }
-    } catch (_) {}
+      touchedTargets.add('storage_json');
+      if (!skipDbSync) touchedTargets.add('state_vscdb');
+      outcomes.storage_json = { status: 'ok' };
+    } catch (err) {
+      recordFailure('storage_json', err);
+    }
+  };
+
+  const writeOnboardingChecked = async () => {
+    try {
+      let count = 0;
+      if (typeof dp.syncClassicAppStorageOnboardingAsync === 'function') {
+        count = Number(await dp.syncClassicAppStorageOnboardingAsync(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps) || 0);
+      } else if (typeof dp.syncClassicAppStorageOnboarding === 'function') {
+        count = Number(dp.syncClassicAppStorageOnboarding(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps) || 0);
+      }
+      if (count > 0) touchedTargets.add('app_storage_json');
+      outcomes.app_storage_json = { status: count > 0 ? 'ok' : 'skipped' };
+    } catch (err) {
+      recordFailure('app_storage_json', err);
+    }
+  };
+
+  const finalizeWriteOutcome = () => {
+    if (failures.length > 0) {
+      const msg = failures.map((f) => `${f.target}: ${f.error.message}`).join('; ');
+      const writeErr = /** @type {Error & Record<string, any>} */ (new Error(msg));
+      writeErr.code = failures.some((f) => /** @type {any} */ (f.error)?.code === 'UNIFIED_KEYRING_NOT_FOUND')
+        ? 'UNIFIED_KEYRING_NOT_FOUND'
+        : 'SWITCH_WRITE_FAILED';
+      writeErr.touchedTargets = [...touchedTargets];
+      writeErr.outcomes = outcomes;
+      writeErr.failures = failures.map((f) => ({ target: f.target, message: f.error.message }));
+      throw writeErr;
+    }
+    return {
+      ok: true,
+      filesSynced,
+      touchedTargets: [...touchedTargets],
+      outcomes
+    };
+  };
+
+  if (isTargetIde) {
+    await writeDeviceChecked(hasAsyncInject);
+    await injectDbChecked(Boolean(account.deviceProfile && storagePath));
+    await writeOnboardingChecked();
+    await Promise.allSettled([
+      writeKeyringChecked(false),
+      writeFilesChecked()
+    ]);
+    return finalizeWriteOutcome();
   }
+
+  // Classic desktop target: >= 2.0.0 uses keyring (+ file fallback), < 2.0.0 uses SQLite.
+  const version = detectedVersion !== undefined
+    ? detectedVersion
+    : (typeof pm.detectAntigravityVersionAsync === 'function'
+        ? await pm.detectAntigravityVersionAsync(activeExePath)
+        : pm.detectAntigravityVersion(activeExePath));
+  const dbExists = await pathExists(dbPath);
+  const isCustomDbStub = Boolean(deps.stateDb && deps.stateDb !== stateDb);
+  const hasRealDbFile = dbExists && (!deps.fs?.existsSync || isCustomDbStub || fs.existsSync(dbPath));
+  const useKeyring = version
+    ? pm.compareSemver(version, '2.0.0') >= 0
+    : !dbExists;
+  const willInjectClassicDb = !useKeyring || hasRealDbFile;
+
+  await writeDeviceChecked(hasAsyncInject && willInjectClassicDb);
 
   if (useKeyring) {
-    await writeKeyringSafe();
-    if (dbExists) {
-      try {
-        await injectDb(Boolean(account.deviceProfile && storagePath));
-      } catch (_) {}
+    const parallelTasks = [
+      writeKeyringChecked(true),
+      writeFilesChecked(),
+      writeOnboardingChecked()
+    ];
+    if (hasRealDbFile) {
+      parallelTasks.push(injectDbChecked(Boolean(account.deviceProfile && storagePath)));
+    } else {
+      outcomes.state_vscdb = { status: 'skipped' };
     }
+    await Promise.allSettled(parallelTasks);
   } else {
-    await injectDb(Boolean(account.deviceProfile && storagePath));
-    await writeKeyringSafe().catch(() => {});
+    await injectDbChecked(Boolean(account.deviceProfile && storagePath));
+    await Promise.allSettled([
+      writeKeyringChecked(false),
+      writeFilesChecked(),
+      writeOnboardingChecked()
+    ]);
   }
 
-  if (!hasAsyncInject && account.deviceProfile?.macMachineId && dbExists && typeof sdb.writeServiceMachineId === 'function') {
+  if (!hasAsyncInject && account.deviceProfile?.macMachineId && hasRealDbFile && typeof sdb.writeServiceMachineId === 'function') {
     try {
       sdb.writeServiceMachineId(dbPath, account.deviceProfile.macMachineId, deps);
-    } catch (_) {}
+      touchedTargets.add('state_vscdb');
+    } catch (err) {
+      recordFailure('state_vscdb', err);
+    }
   }
 
-  try {
-    if (typeof dp.syncClassicAppStorageOnboardingAsync === 'function') {
-      await dp.syncClassicAppStorageOnboardingAsync(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
-    } else if (typeof dp.syncClassicAppStorageOnboarding === 'function') {
-      dp.syncClassicAppStorageOnboarding(effectiveTarget, account.email, Boolean(tokenData.isGcpTos), deps);
-    }
-  } catch (_) {}
-
-  await writeFilesSafe();
-  return { filesSynced };
+  return finalizeWriteOutcome();
 }
 
 /**
@@ -885,6 +1031,222 @@ async function writeAndVerifyAgyCliCredentialsTransactional({
 }
 
 /**
+ * Read-only pre-switch target, executable, process-tree, version, and unified-session plan resolver.
+ * Executes ZERO side effects (no token refresh, no device profile generation, no process signals, no writes)
+ * so pre-switch identity verification and in-memory backup can abort cleanly before any mutation.
+ *
+ * @param {{
+ *   targetClient?: string | null,
+ *   forceRestart?: boolean,
+ *   deps?: Record<string, any>
+ * }} [params]
+ */
+async function resolveSwitchPlanAsync({ targetClient = 'auto', forceRestart = false, deps = {} } = {}) {
+  const pm = deps.processManager || processManager;
+  const normalizedTarget = String(targetClient || 'auto').trim().toLowerCase();
+
+  if (normalizedTarget === 'agy') {
+    return {
+      kind: /** @type {const} */ ('agy'),
+      normalizedTarget,
+      isIde: false,
+      effectiveTarget: /** @type {'classic' | 'ide' | null} */ (null),
+      activeSlot: /** @type {const} */ ('agy'),
+      activeExePath: null,
+      activeArgs: [],
+      runningUserDataDir: null,
+      running: false,
+      detectedVersion: null,
+      stdinBridgeLs: false,
+      unifiedMarkers: { markerExists: false, scopeExists: false },
+      unifiedClassicSession: false,
+      requiresUnifiedEntry: false,
+      willFullRestart: false,
+      preRestartInstances: [],
+      snapshotDeps: deps,
+      credDeps: deps
+    };
+  }
+
+  if (normalizedTarget === 'acp' || normalizedTarget === 'plugin' || normalizedTarget === 'ide-plugin') {
+    return {
+      kind: /** @type {const} */ ('acp'),
+      normalizedTarget,
+      isIde: false,
+      effectiveTarget: /** @type {'classic' | 'ide' | null} */ (null),
+      activeSlot: /** @type {const} */ ('acp'),
+      activeExePath: null,
+      activeArgs: [],
+      runningUserDataDir: null,
+      running: false,
+      detectedVersion: null,
+      stdinBridgeLs: false,
+      unifiedMarkers: { markerExists: false, scopeExists: false },
+      unifiedClassicSession: false,
+      requiresUnifiedEntry: false,
+      willFullRestart: false,
+      preRestartInstances: [],
+      snapshotDeps: deps,
+      credDeps: deps
+    };
+  }
+
+  const explicitTarget = normalizedTarget === 'ide' ? 'ide' : (normalizedTarget === 'classic' ? 'classic' : null);
+  const initialProcs = !deps.listProcesses
+    ? (typeof pm.listProcessesAsync === 'function'
+        ? await pm.listProcessesAsync(deps)
+        : (typeof pm.listProcesses === 'function' ? pm.listProcesses(deps) : null))
+    : null;
+  const snapshotDeps = initialProcs ? { ...deps, listProcesses: () => initialProcs } : deps;
+
+  /** @param {string | null} t */
+  const resolveExe = async (t) => (typeof pm.getAntigravityExecutablePathAsync === 'function'
+    ? await pm.getAntigravityExecutablePathAsync(t, snapshotDeps)
+    : pm.getAntigravityExecutablePath(t, snapshotDeps));
+
+  const classicRunning = pm.isAntigravityRunning(null, snapshotDeps);
+  const ideRunning = pm.isAntigravityRunning('ide', snapshotDeps);
+  if (
+    !explicitTarget
+    && !classicRunning
+    && !ideRunning
+    && typeof pm.isProcessRunningByName === 'function'
+    && pm.isProcessRunningByName('agy_acp_server', snapshotDeps)
+  ) {
+    return {
+      kind: /** @type {const} */ ('acp'),
+      normalizedTarget,
+      isIde: false,
+      effectiveTarget: /** @type {'classic' | 'ide' | null} */ (null),
+      activeSlot: /** @type {const} */ ('acp'),
+      activeExePath: null,
+      activeArgs: [],
+      runningUserDataDir: null,
+      running: false,
+      detectedVersion: null,
+      stdinBridgeLs: false,
+      unifiedMarkers: { markerExists: false, scopeExists: false },
+      unifiedClassicSession: false,
+      requiresUnifiedEntry: false,
+      willFullRestart: false,
+      preRestartInstances: [],
+      snapshotDeps,
+      credDeps: deps
+    };
+  }
+
+  /** @type {boolean} */
+  let isIde;
+  /** @type {'classic' | 'ide' | null} */
+  let effectiveTarget;
+  /** @type {string | null} */
+  let activeExePath;
+
+  if (explicitTarget === 'ide') {
+    isIde = true;
+    effectiveTarget = 'ide';
+    activeExePath = await resolveExe('ide');
+  } else if (explicitTarget === 'classic') {
+    isIde = false;
+    effectiveTarget = 'classic';
+    activeExePath = await resolveExe('classic');
+  } else if (classicRunning) {
+    isIde = false;
+    effectiveTarget = null;
+    activeExePath = await resolveExe(null);
+  } else if (ideRunning) {
+    isIde = true;
+    effectiveTarget = 'ide';
+    activeExePath = await resolveExe('ide');
+  } else {
+    const classicExe = await resolveExe('classic');
+    const ideExe = classicExe ? null : await resolveExe('ide');
+    ({ isIde, effectiveTarget } = resolveEffectiveTarget(null, {
+      classicRunning: false,
+      ideRunning: false,
+      hasClassicExe: Boolean(classicExe),
+      ideExePath: ideExe
+    }));
+    activeExePath = isIde ? ideExe : classicExe;
+  }
+
+  const activeArgs = pm.getArgsFromRunningProcess(effectiveTarget, snapshotDeps);
+  const runningUserDataDir = typeof pm.getUserDataDirFromProcess === 'function'
+    ? pm.getUserDataDirFromProcess(effectiveTarget, snapshotDeps)
+    : null;
+  const running = effectiveTarget === 'ide'
+    ? ideRunning
+    : (effectiveTarget === 'classic' ? classicRunning : pm.isAntigravityRunning(effectiveTarget, snapshotDeps));
+  const credDeps = {
+    ...deps,
+    ...(runningUserDataDir ? { userDataDir: runningUserDataDir } : {}),
+    ...(activeExePath ? { executablePath: activeExePath } : {})
+  };
+
+  let detectedVersion = null;
+  if (activeExePath) {
+    try {
+      detectedVersion = typeof pm.detectAntigravityVersionAsync === 'function'
+        ? await pm.detectAntigravityVersionAsync(activeExePath)
+        : (typeof pm.detectAntigravityVersion === 'function' ? pm.detectAntigravityVersion(activeExePath) : null);
+    } catch (_) {}
+  }
+
+  const stdinBridgeLs = typeof pm.hasStdinBridgeLanguageServer === 'function'
+    ? Boolean(pm.hasStdinBridgeLanguageServer(effectiveTarget, snapshotDeps))
+    : false;
+  const unifiedMarkers = !isIde
+    ? await detectUnifiedClassicSessionMarkersAsync(credDeps)
+    : { markerExists: false, scopeExists: false };
+  const compareVer = typeof pm.compareSemver === 'function' ? pm.compareSemver : processManager.compareSemver;
+  const requiresUnifiedEntry = Boolean(
+    !isIde
+    && (unifiedMarkers.markerExists || unifiedMarkers.scopeExists)
+    && (!detectedVersion || compareVer(detectedVersion, '2.40.0') >= 0)
+  );
+  const unifiedClassicSession = !isIde && requiresUnifiedClassicFullRestart(
+    effectiveTarget,
+    isIde,
+    detectedVersion,
+    unifiedMarkers.markerExists,
+    unifiedMarkers.scopeExists
+  );
+  const willFullRestart = Boolean(
+    !running
+    || forceRestart
+    || deps.forceRestart
+    || stdinBridgeLs
+    || unifiedClassicSession
+  );
+
+  const procsForDesc = initialProcs || (typeof deps.listProcesses === 'function' ? await deps.listProcesses() : []);
+  const preRestartInstances = typeof pm.describeDesktopInstances === 'function' && Array.isArray(procsForDesc)
+    ? pm.describeDesktopInstances(isIde ? 'ide' : 'classic', procsForDesc, { platform: deps.platform || process.platform }).instances
+    : [];
+
+  return {
+    kind: /** @type {const} */ ('desktop'),
+    normalizedTarget,
+    isIde,
+    effectiveTarget,
+    activeSlot: /** @type {'classic' | 'ide'} */ (isIde ? 'ide' : 'classic'),
+    activeExePath,
+    activeArgs,
+    runningUserDataDir,
+    running,
+    detectedVersion,
+    stdinBridgeLs,
+    unifiedMarkers,
+    unifiedClassicSession,
+    requiresUnifiedEntry,
+    willFullRestart,
+    preRestartInstances,
+    snapshotDeps,
+    credDeps
+  };
+}
+
+/**
  * Switch account for Classic, IDE, AGY CLI, ACP, or Auto.
  *
  * @param {{
@@ -892,6 +1254,7 @@ async function writeAndVerifyAgyCliCredentialsTransactional({
  *   tokenData: Record<string, any>,
  *   targetClient?: string | null,
  *   forceRestart?: boolean,
+ *   plan?: Awaited<ReturnType<typeof resolveSwitchPlanAsync>>,
  *   store: {
  *     upsertAccount: (meta: any, token?: any) => any,
  *     saveAccountToken: (id: string, token: any) => boolean,
@@ -901,14 +1264,42 @@ async function writeAndVerifyAgyCliCredentialsTransactional({
  *   deps?: Record<string, any>
  * }} params
  */
-async function switchAccount({ account, tokenData, targetClient = 'auto', forceRestart = false, store, deps = {} }) {
+async function switchAccount({ account, tokenData, targetClient = 'auto', forceRestart = false, plan: providedPlan, store, deps = {} }) {
   const oauthApi = deps.oauth || oauth;
   const pm = deps.processManager || processManager;
   const kr = deps.keyring || keyring;
   const fc = deps.fileCredentials || fileCredentials;
   const dp = deps.deviceProfile || deviceProfile;
 
-  // 1. Refresh token before switch
+  // 1. Read-only target, executable, process-tree, version, and unified-session plan resolution first
+  const plan = providedPlan || await resolveSwitchPlanAsync({ targetClient, forceRestart, deps });
+
+  // 1b. Pre-flight unified keyring check BEFORE token refresh / device profile / closing Antigravity!
+  if (plan.kind === 'desktop' && !plan.isIde && plan.requiresUnifiedEntry) {
+    if (typeof kr.readRawSystemKeyringDetailedAsync === 'function') {
+      const unifiedAccountName = kr.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT;
+      const unifiedPrecheck = await kr.readRawSystemKeyringDetailedAsync({
+        ...plan.credDeps,
+        account: unifiedAccountName
+      });
+      if (unifiedPrecheck.status === 'unavailable') {
+        const err = new Error(unifiedPrecheck.reason || 'Unable to read unified system keyring entry before switch');
+        /** @type {any} */ (err).code = 'KEYRING_UNAVAILABLE';
+        /** @type {any} */ (err).stage = 'precheck';
+        throw err;
+      }
+      if (unifiedPrecheck.status === 'not_found' || !unifiedPrecheck.raw) {
+        const err = new Error(
+          'Antigravity unified keyring credential is missing; please sign in once in Antigravity to establish the unified session before switching'
+        );
+        /** @type {any} */ (err).code = 'UNIFIED_KEYRING_NOT_FOUND';
+        /** @type {any} */ (err).stage = 'precheck';
+        throw err;
+      }
+    }
+  }
+
+  // 2. Refresh token after pre-flight checks succeed
   const freshToken = await oauthApi.ensureFreshToken(tokenData, {
     fetch: deps.fetch,
     env: deps.env,
@@ -948,13 +1339,8 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
     activeAccount = store.upsertAccount({ ...activeAccount, deviceProfile: generated }) || { ...activeAccount, deviceProfile: generated };
   };
 
-  const normalizedTarget = String(targetClient || 'auto').trim().toLowerCase();
-
   // 3a. AGY CLI target (Antigravity-Manager v5.0.7 PR #4251, Fixes #4240)
-  // Isolated write: updates system keyring + ~/.gemini/antigravity-cli/antigravity-oauth-token ONLY,
-  // never overwriting Classic/Hub shared files (jetski-standalone-oauth-token, antigravity/antigravity-oauth-token,
-  // oauth_creds.json, google_accounts.json).
-  if (normalizedTarget === 'agy') {
+  if (plan.kind === 'agy') {
     await ensureDeviceProfile('classic', deps);
     const credPayload = {
       accessToken: freshToken.accessToken,
@@ -1009,115 +1395,55 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
   };
 
   // 3b. ACP IDE Plugin target
-  if (normalizedTarget === 'acp' || normalizedTarget === 'plugin' || normalizedTarget === 'ide-plugin') {
+  if (plan.kind === 'acp') {
     return await runAcpSwitch();
   }
 
-  // 3c. Desktop Classic / IDE target (lazy executable lookup avoids scanning uninstalled variants)
-  const explicitTarget = normalizedTarget === 'ide' ? 'ide' : (normalizedTarget === 'classic' ? 'classic' : null);
-  const initialProcs = !deps.listProcesses
-    ? (typeof pm.listProcessesAsync === 'function'
-        ? await pm.listProcessesAsync(deps)
-        : (typeof pm.listProcesses === 'function' ? pm.listProcesses(deps) : null))
-    : null;
-  const snapshotDeps = initialProcs ? { ...deps, listProcesses: () => initialProcs } : deps;
-
-  /** @param {string | null} t */
-  const resolveExe = async (t) => (typeof pm.getAntigravityExecutablePathAsync === 'function'
-    ? await pm.getAntigravityExecutablePathAsync(t, snapshotDeps)
-    : pm.getAntigravityExecutablePath(t, snapshotDeps));
-
-  const classicRunning = pm.isAntigravityRunning(null, snapshotDeps);
-  const ideRunning = pm.isAntigravityRunning('ide', snapshotDeps);
-  if (
-    !explicitTarget
-    && !classicRunning
-    && !ideRunning
-    && typeof pm.isProcessRunningByName === 'function'
-    && pm.isProcessRunningByName('agy_acp_server', snapshotDeps)
-  ) {
-    return await runAcpSwitch();
-  }
-
-  /** @type {boolean} */
-  let isIde;
-  /** @type {'classic' | 'ide' | null} */
-  let effectiveTarget;
-  /** @type {string | null} */
-  let activeExePath;
-
-  if (explicitTarget === 'ide') {
-    isIde = true;
-    effectiveTarget = 'ide';
-    activeExePath = await resolveExe('ide');
-  } else if (explicitTarget === 'classic') {
-    isIde = false;
-    effectiveTarget = 'classic';
-    activeExePath = await resolveExe('classic');
-  } else if (classicRunning) {
-    isIde = false;
-    effectiveTarget = null;
-    activeExePath = await resolveExe(null);
-  } else if (ideRunning) {
-    isIde = true;
-    effectiveTarget = 'ide';
-    activeExePath = await resolveExe('ide');
-  } else {
-    const classicExe = await resolveExe('classic');
-    const ideExe = classicExe ? null : await resolveExe('ide');
-    ({ isIde, effectiveTarget } = resolveEffectiveTarget(null, {
-      classicRunning: false,
-      ideRunning: false,
-      hasClassicExe: Boolean(classicExe),
-      ideExePath: ideExe
-    }));
-    activeExePath = isIde ? ideExe : classicExe;
-  }
-
-  const activeArgs = pm.getArgsFromRunningProcess(effectiveTarget, snapshotDeps);
-  const runningUserDataDir = typeof pm.getUserDataDirFromProcess === 'function'
-    ? pm.getUserDataDirFromProcess(effectiveTarget, snapshotDeps)
-    : null;
-  const running = effectiveTarget === 'ide'
-    ? ideRunning
-    : (effectiveTarget === 'classic' ? classicRunning : pm.isAntigravityRunning(effectiveTarget, snapshotDeps));
+  // 3c. Desktop Classic / IDE target
+  const {
+    isIde,
+    effectiveTarget,
+    activeSlot,
+    activeExePath,
+    activeArgs,
+    runningUserDataDir,
+    running,
+    detectedVersion,
+    stdinBridgeLs,
+    unifiedClassicSession,
+    requiresUnifiedEntry,
+    preRestartInstances,
+    snapshotDeps,
+    credDeps: planCredDeps
+  } = plan;
   const credDeps = {
+    ...planCredDeps,
     ...deps,
     ...(runningUserDataDir ? { userDataDir: runningUserDataDir } : {}),
     ...(activeExePath ? { executablePath: activeExePath } : {})
   };
-  await ensureDeviceProfile(isIde ? 'ide' : 'classic', credDeps);
+
+  await ensureDeviceProfile(activeSlot, credDeps);
 
   let hotSwitched = false;
   let launched = false;
-  const stdinBridgeLs = typeof pm.hasStdinBridgeLanguageServer === 'function'
-    ? Boolean(pm.hasStdinBridgeLanguageServer(effectiveTarget, snapshotDeps))
-    : false;
-  let unifiedClassicSession = false;
-  if (running && !isIde && !forceRestart && !deps.forceRestart && !stdinBridgeLs) {
-    const markers = await detectUnifiedClassicSessionMarkersAsync(credDeps);
-    if (markers.markerExists || markers.scopeExists) {
-      let detectedVer = null;
-      try {
-        detectedVer = typeof pm.detectAntigravityVersionAsync === 'function'
-          ? await pm.detectAntigravityVersionAsync(activeExePath)
-          : (typeof pm.detectAntigravityVersion === 'function' ? pm.detectAntigravityVersion(activeExePath) : null);
-      } catch (_) {}
-      unifiedClassicSession = requiresUnifiedClassicFullRestart(
-        effectiveTarget,
-        isIde,
-        detectedVer,
-        markers.markerExists,
-        markers.scopeExists
-      );
-    }
-  }
-
+  /** @type {any} */
+  let launchHandle = null;
   let agyCliFilesSynced = false;
+  /** @type {string[]} */
+  let touchedTargets = [];
+
   if (running && !forceRestart && !deps.forceRestart && !stdinBridgeLs && !unifiedClassicSession) {
     try {
-      // Pre-write credentials once before killing language_server so supervisor respawns with new account
-      const hotApply = await applyAccountCredentialsAsync(activeAccount, freshToken, { isIde, effectiveTarget, activeExePath, deps: credDeps });
+      const hotApply = await applyAccountCredentialsAsync(activeAccount, freshToken, {
+        isIde,
+        effectiveTarget,
+        activeExePath,
+        detectedVersion,
+        requiresUnifiedEntry,
+        deps: credDeps
+      });
+      touchedTargets = Array.isArray(hotApply?.touchedTargets) ? hotApply.touchedTargets : [];
       const previousLsPids = typeof pm.getLanguageServerPids === 'function'
         ? pm.getLanguageServerPids(effectiveTarget, snapshotDeps)
         : [];
@@ -1143,25 +1469,70 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
 
   if (!hotSwitched) {
     if (running) {
-      await pm.closeAntigravity(20, effectiveTarget, deps);
+      const targetInstance = deps.targetInstance || (preRestartInstances.length === 1 ? preRestartInstances[0] : null);
+      await pm.closeAntigravity(20, effectiveTarget, {
+        ...deps,
+        ...(targetInstance ? { targetInstance } : {})
+      });
+      if (typeof deps.onAfterCloseVerifySnapshot === 'function') {
+        await deps.onAfterCloseVerifySnapshot();
+      }
     }
-    const restartApply = await applyAccountCredentialsAsync(activeAccount, freshToken, { isIde, effectiveTarget, activeExePath, deps: credDeps });
-    agyCliFilesSynced = Boolean(restartApply?.filesSynced);
+    try {
+      const restartApply = await applyAccountCredentialsAsync(activeAccount, freshToken, {
+        isIde,
+        effectiveTarget,
+        activeExePath,
+        detectedVersion,
+        requiresUnifiedEntry,
+        deps: credDeps
+      });
+      agyCliFilesSynced = Boolean(restartApply?.filesSynced);
+      touchedTargets = Array.isArray(restartApply?.touchedTargets) ? restartApply.touchedTargets : touchedTargets;
+    } catch (writeErr) {
+      if (Array.isArray(/** @type {any} */ (writeErr)?.touchedTargets)) {
+        touchedTargets = /** @type {any} */ (writeErr).touchedTargets;
+      }
+      if (typeof deps.onAfterWriteSettled === 'function') {
+        await deps.onAfterWriteSettled(touchedTargets, writeErr);
+      }
+      /** @type {any} */ (writeErr).stage = 'write';
+      /** @type {any} */ (writeErr).desktopClosed = Boolean(running);
+      throw writeErr;
+    }
+
+    if (typeof deps.onAfterWriteSettled === 'function') {
+      await deps.onAfterWriteSettled(touchedTargets, null);
+    }
 
     try {
-      pm.startAntigravity(effectiveTarget, activeExePath, activeArgs, deps);
+      launchHandle = pm.startAntigravity(effectiveTarget, activeExePath, activeArgs, deps) || null;
+      const immediateSpawnErr = launchHandle?.getSpawnError?.();
+      if (immediateSpawnErr) {
+        throw immediateSpawnErr;
+      }
       launched = true;
     } catch (error) {
       if (running || /** @type {any} */ (error)?.code !== 'EXECUTABLE_NOT_FOUND') {
+        /** @type {any} */ (error).stage = 'launch';
+        /** @type {any} */ (error).desktopClosed = Boolean(running);
+        /** @type {any} */ (error).touchedTargets = touchedTargets;
         throw error;
       }
     }
+  } else if (typeof deps.onAfterWriteSettled === 'function') {
+    await deps.onAfterWriteSettled(touchedTargets, null);
   }
 
-  const activeSlot = isIde ? 'ide' : 'classic';
-  store.setActiveAccount(activeSlot, activeAccount.id);
-  if (deps.syncAgyCli && agyCliFilesSynced) {
-    store.setActiveAccount('agy', activeAccount.id);
+  const mode = hotSwitched ? 'hot' : (running ? 'restart' : 'offline');
+  // Full desktop restarts (and service-managed switches setting `deferActiveCommit`) NEVER commit
+  // `setActiveAccount` inside `switcher.js`; commit happens in `index.js` only after live desktop identity verification!
+  const shouldCommitNow = !deps.deferActiveCommit && mode !== 'restart';
+  if (shouldCommitNow) {
+    store.setActiveAccount(activeSlot, activeAccount.id);
+    if (deps.syncAgyCli && agyCliFilesSynced) {
+      store.setActiveAccount('agy', activeAccount.id);
+    }
   }
   await syncWslFileCredentialsAsync({
     accessToken: freshToken.accessToken,
@@ -1176,8 +1547,14 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
   return {
     ok: true,
     target: activeSlot,
-    mode: hotSwitched ? 'hot' : (running ? 'restart' : 'offline'),
+    mode,
     launched,
+    launchHandle,
+    agyCliFilesSynced,
+    touchedTargets,
+    runningUserDataDir,
+    activeExePath,
+    preRestartInstances,
     accountId: activeAccount.id
   };
 }
@@ -1526,6 +1903,7 @@ module.exports = {
   pickBestAccount,
   requiresUnifiedClassicFullRestart,
   resolveEffectiveTarget,
+  resolveSwitchPlanAsync,
   resolveWslReloadDistros,
   switchAccount,
   syncWslFileCredentialsAsync

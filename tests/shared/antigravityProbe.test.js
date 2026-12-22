@@ -1689,3 +1689,23 @@ test('desktop RPC uses windowsTcpTable on win32 without spawning PowerShell', as
   assert.deepEqual(result, { native: true });
   assert.equal(ownershipChecks, 2);
 });
+
+test('detectProcessInfos classifies Jetski app, extension-hosted Classic/IDE, and agy CLI language servers consistently', async () => {
+  const jetskiBin = '/Applications/Antigravity.app/Contents/Resources/bin/language_server';
+  const classicExtBin = '/opt/Antigravity/resources/app/extensions/antigravity/bin/language_server_linux_x64';
+  const agyCliBin = '/usr/local/bin/agy';
+  const psOutput = [
+    `4101 ${jetskiBin} --csrf_token app-tok --override_ide_name antigravity --app_data_dir antigravity`,
+    `4102 ${agyCliBin} language-server --stdio`,
+    `4103 ${classicExtBin} --csrf_token ext-tok --override_ide_name antigravity --subclient_type hub`
+  ].join('\n') + '\n';
+  const infos = await probe.detectProcessInfos({
+    platform: 'linux',
+    homeDir: path.join(os.tmpdir(), 'ag-probe-no-daemon'),
+    spawn: fakeSpawn(psOutput)
+  });
+  const byPid = new Map(infos.map((i) => [i.pid, i]));
+  assert.equal(byPid.get(4101)?.kind, 'app');
+  assert.equal(byPid.get(4102)?.kind, 'cli');
+  assert.equal(byPid.get(4103)?.kind, 'ide');
+});

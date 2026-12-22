@@ -52,6 +52,7 @@ const workbuddyOAuth = require('../shared/providers/workbuddy/oauth');
 const { createWorkbuddyManagedAccounts } = require('./providers/workbuddy/managedAccounts');
 const { createWorkbuddyLocalAuth, isSupportedWorkbuddyLocalAppPlatform } = require('./providers/workbuddy/localAuth');
 const { createAntigravityManagerService } = require('./antigravityManager');
+const { createDesktopIdentityVerifier } = require('./antigravityManager/desktopIdentity');
 const { fetchAntigravityLimits } = require('../shared/providers/antigravity/limits');
 const antigravityProbe = require('../shared/providers/antigravity/probe');
 const { createElectronLimitsFetch } = require('./limits/fetch');
@@ -8103,6 +8104,7 @@ function ensureAntigravityManagerService() {
     getLatestLocalLimits: () => settingsLocalLimits?.limits || lastCollectedDevice?.limits || null,
     getLocalModelCatalog: () => latestLocalAntigravityModelCatalog,
     probeLocalLimits: (opts) => probeLocalAntigravityLimitsForManager(opts),
+    desktopIdentity: createDesktopIdentityVerifier({ probe: antigravityProbe }),
     onAutoSwitchCompleted: (result) => {
       if (result?.ok) {
         const delayMs = result.mode === 'restart' ? 5500 : 2500;
@@ -10763,8 +10765,56 @@ app.whenReady().then(() => {
   ipcMain.handle('antigravityManager:warmupAccounts', (_event, ids, opts) => ensureAntigravityManagerService().warmupAccounts(Array.isArray(ids) ? ids : [], opts || {}));
   ipcMain.handle('antigravityManager:warmupAll', (_event, opts) => ensureAntigravityManagerService().warmupAccounts([], opts || {}));
   ipcMain.handle('antigravityManager:cancelWarmup', () => ensureAntigravityManagerService().cancelWarmup());
+  const validateAntigravityManagerSwitchActionIpc = (event, rawOpId, extraArgsCount = 0) => {
+    if (
+      !antigravityManagerWindow
+      || antigravityManagerWindow.isDestroyed()
+      || !event
+      || event.sender !== antigravityManagerWindow.webContents
+      || (event.senderFrame && event.senderFrame !== event.sender.mainFrame)
+    ) {
+      return { ok: false, status: 'forbidden', reasonCode: 'invalid_ipc_sender', error: 'Unauthorized IPC sender' };
+    }
+    if (extraArgsCount > 0) {
+      return { ok: false, status: 'invalid_request', reasonCode: 'unexpected_arguments', error: 'Unexpected IPC arguments' };
+    }
+    if (rawOpId === undefined || rawOpId === null || rawOpId === '') {
+      return { ok: true, opId: '' };
+    }
+    if (typeof rawOpId !== 'string' || !/^sw-\d{1,12}$/.test(rawOpId.trim())) {
+      return { ok: false, status: 'invalid_request', reasonCode: 'invalid_op_id', error: 'Invalid operation ID' };
+    }
+    return { ok: true, opId: rawOpId.trim() };
+  };
   ipcMain.handle('antigravityManager:switchAccount', (_event, id, targetClient) => ensureAntigravityManagerService().switchAccountTo(id, targetClient));
   ipcMain.handle('antigravityManager:switchBestAccount', (_event, targetClient) => ensureAntigravityManagerService().switchBestAccount(targetClient));
+  ipcMain.handle('antigravityManager:reverifySwitch', (event, rawOpId, ...rest) => {
+    const check = validateAntigravityManagerSwitchActionIpc(event, rawOpId, rest.length);
+    if (!check.ok) return check;
+    return ensureAntigravityManagerService().reverifySwitch(check.opId);
+  });
+  ipcMain.handle('antigravityManager:restorePreviousAccount', (event, rawOpId, ...rest) => {
+    const check = validateAntigravityManagerSwitchActionIpc(event, rawOpId, rest.length);
+    if (!check.ok) return check;
+    return ensureAntigravityManagerService().restorePreviousAccount(check.opId);
+  });
+  ipcMain.handle('antigravityManager:dismissSwitchResult', (event, rawOpts, ...rest) => {
+    if (rawOpts !== undefined && rawOpts !== null && (typeof rawOpts !== 'object' || Array.isArray(rawOpts))) {
+      return { ok: false, status: 'invalid_request', reasonCode: 'invalid_payload', error: 'Invalid payload' };
+    }
+    if (rawOpts && typeof rawOpts === 'object') {
+      const unexpectedKey = Object.keys(rawOpts).find((k) => k !== 'opId' && k !== 'discardRestore');
+      if (unexpectedKey) {
+        return { ok: false, status: 'invalid_request', reasonCode: 'unexpected_arguments', error: 'Unexpected IPC payload fields' };
+      }
+    }
+    const check = validateAntigravityManagerSwitchActionIpc(event, rawOpts?.opId, rest.length);
+    if (!check.ok) return check;
+    return ensureAntigravityManagerService().dismissSwitchResult({
+      opId: check.opId,
+      discardRestore: rawOpts?.discardRestore === true
+    });
+  });
   ipcMain.handle('antigravityManager:detectActiveClients', () => ensureAntigravityManagerService().detectActiveClientsAsync());
   ipcMain.handle('antigravityManager:startOAuthLogin', (_event, clientKey) => ensureAntigravityManagerService().startOAuthLogin(clientKey));
   ipcMain.handle('antigravityManager:submitOAuthCode', (_event, codeInput, opts) => ensureAntigravityManagerService().submitOAuthCode(codeInput, opts || {}));

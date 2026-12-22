@@ -2356,3 +2356,598 @@ test('autoSwitch handles normalized Claude group and window labels alongside leg
   assert.deepEqual(res.exhaustedFamilies, ['claude']);
   assert.equal(res.triggerLabel, 'Claude 5-hour');
 });
+
+test('repro: pre-switch backup abort keeps exit, refresh, write, launch, commit, Hub sync, and resume counters at zero even across late quota callbacks and turn-end events', async (t) => {
+  const http = require('node:http');
+  const { EventEmitter } = require('node:events');
+  const { DatabaseSync } = require('node:sqlite');
+  const { setTimeout: delay } = require('node:timers/promises');
+  const { createAntigravityManagerStore } = require('../src/electron/antigravityManager/store');
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const stateDb = require('../src/electron/antigravityManager/stateDb');
+  const deviceProfile = require('../src/electron/antigravityManager/deviceProfile');
+  const processManager = require('../src/electron/antigravityManager/processManager');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-repro-backup-abort-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const homeDir = path.join(root, 'home');
+  const geminiDir = path.join(homeDir, '.gemini');
+  const xdgConfig = path.join(homeDir, '.config');
+  const agDataRoot = path.join(geminiDir, 'antigravity');
+  const daemonDir = path.join(agDataRoot, 'daemon');
+  const classicGlobalStorage = path.join(xdgConfig, 'Antigravity', 'User', 'globalStorage');
+  fs.mkdirSync(daemonDir, { recursive: true });
+  fs.mkdirSync(classicGlobalStorage, { recursive: true });
+  fs.writeFileSync(path.join(geminiDir, 'antigravity-unified-session'), '1', 'utf8');
+
+  let clockMs = Date.parse('2026-12-22T06:30:00.000Z');
+  const expSec = Math.floor(clockMs / 1000) + 7200;
+  const tokA = {
+    email: 'acct-a@example.test',
+    accessToken: 'ya29.abort-a',
+    refreshToken: '1//abort-rt-a',
+    expiryTimestamp: expSec
+  };
+  const tokB = {
+    email: 'acct-b@example.test',
+    accessToken: 'ya29.abort-b',
+    refreshToken: '1//abort-rt-b',
+    expiryTimestamp: expSec
+  };
+
+  await stateDb.injectTokenToDbAsync(path.join(classicGlobalStorage, 'state.vscdb'), {
+    accessToken: tokA.accessToken,
+    refreshToken: tokA.refreshToken,
+    expiry: tokA.expiryTimestamp,
+    email: tokA.email
+  }, { createBackup: false });
+  await fileCredentials.writeFileCredentialsAsync(tokA, { home: homeDir, geminiDir });
+
+  // Seed a running conversation so resumeCount would increment if switch ran
+  const convDb = new DatabaseSync(path.join(agDataRoot, 'conversation_summaries.db'));
+  convDb.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      status TEXT,
+      not_fully_idle INTEGER,
+      killed INTEGER,
+      parent_conversation_id TEXT,
+      nesting_depth INTEGER,
+      last_modified_time TEXT
+    );
+  `);
+  convDb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    'conv-abort-1',
+    'CASCADE_RUN_STATUS_RUNNING',
+    1,
+    0,
+    '',
+    0,
+    new Date(clockMs - 1000).toISOString().replace('T', ' ').replace('Z', '+00:00')
+  );
+  convDb.close();
+
+  const fakeMainBin = path.join(root, 'opt-agy', 'antigravity');
+  const fakeLsBin = path.join(root, 'opt-agy', 'resources', 'bin', 'language_server');
+  fs.mkdirSync(path.dirname(fakeLsBin), { recursive: true });
+  fs.writeFileSync(fakeMainBin, '', 'utf8');
+  fs.writeFileSync(fakeLsBin, '', 'utf8');
+
+  const csrfToken = 'fedcba98-7654-3210-fedc-ba9876543210';
+  const openClientPorts = new Set();
+  const rpcServer = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const url = String(req.url || '');
+      if (url.endsWith('/GetAuthStatus')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ authResult: { hasValidAuth: true, unified: true, sessionGeneration: '1' } }));
+        return;
+      }
+      if (url.endsWith('/GetUserStatus')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ userStatus: { email: tokA.email } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'conv-abort-1', state: { runState: 'RUN_STATE_IDLE' } }));
+    });
+  });
+  rpcServer.on('connection', (sock) => {
+    const rp = sock.remotePort;
+    if (rp) openClientPorts.add(rp);
+    sock.on('close', () => {
+      if (rp) openClientPorts.delete(rp);
+    });
+  });
+  await new Promise((resolve) => rpcServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => rpcServer.close(resolve)));
+  const rpcPort = /** @type {import('node:net').AddressInfo} */ (rpcServer.address()).port;
+  fs.writeFileSync(path.join(daemonDir, `hub_${rpcPort}.json`), JSON.stringify({
+    pid: 5101,
+    httpPort: rpcPort,
+    csrfToken
+  }), 'utf8');
+
+  const counters = {
+    exitCount: 0,
+    refreshCount: 0,
+    writeCount: 0,
+    launchCount: 0,
+    commitCount: 0,
+    hubSyncCount: 0,
+    resumeCount: 0
+  };
+
+  const procs = [
+    { pid: 5100, ppid: 1, startTime: 201000, name: 'antigravity', exePath: fakeMainBin, argv0: fakeMainBin, args: fakeMainBin },
+    {
+      pid: 5101,
+      ppid: 5100,
+      startTime: 201005,
+      name: 'language_server',
+      exePath: fakeLsBin,
+      argv0: fakeLsBin,
+      args: `${fakeLsBin} --standalone --override_ide_name antigravity --subclient_type hub --app_data_dir antigravity --read_host_bridge_token_from_stdin`
+    }
+  ];
+
+  // Locked Linux keyring: lookup returns exit code 1 with explicit lock error on stderr -> status: 'unavailable'
+  const lockedKeyringExecFile = (_cmd, args, opts, cb) => {
+    const done = typeof opts === 'function' ? opts : cb;
+    if (args[0] === 'store' || args[0] === 'clear') {
+      counters.writeCount += 1;
+    }
+    done(
+      Object.assign(new Error('Cannot unlock the login keyring'), { code: 1 }),
+      '',
+      'secret-tool: Cannot unlock the login keyring'
+    );
+  };
+
+  const fakeProbeSpawn = (cmd, args) => {
+    const child = new EventEmitter();
+    child.stdout = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+    child.stderr = Object.assign(new EventEmitter(), { setEncoding: () => {} });
+    child.stdin = {
+      on: () => {},
+      write: () => {},
+      end: () => {
+        if (cmd === 'secret-tool') {
+          counters.writeCount += 1;
+          process.nextTick(() => {
+            child.stderr.emit('data', Buffer.from('secret-tool: Cannot unlock the login keyring', 'utf8'));
+            child.emit('close', 1);
+          });
+        }
+      }
+    };
+    child.kill = () => {};
+    if (cmd === 'secret-tool') return child;
+    process.nextTick(() => {
+      let out = '';
+      if (cmd === 'ps') {
+        out = procs.map((p) => `${p.pid} ${p.args}`).join('\n') + '\n';
+      } else if (cmd === 'lsof') {
+        if (args.includes('-sTCP:LISTEN')) {
+          out = `language_ 5101 user 10u IPv4 0x1 0t0 TCP 127.0.0.1:${rpcPort} (LISTEN)\n`;
+        } else if (args.includes('-sTCP:ESTABLISHED')) {
+          const lines = ['p5101'];
+          for (const cp of openClientPorts) lines.push(`n127.0.0.1:${rpcPort}->127.0.0.1:${cp}`);
+          out = lines.join('\n') + '\n';
+        }
+      }
+      if (out) child.stdout.emit('data', Buffer.from(out, 'utf8'));
+      child.emit('close', out ? 0 : 1);
+    });
+    return child;
+  };
+
+  const baseDir = path.join(root, 'mgr');
+  const seedStore = createAntigravityManagerStore({ baseDir });
+  const accA = seedStore.upsertAccount({ email: tokA.email }, tokA);
+  // Give B stale quota (lastUpdatedAt: 0) so runAutoSwitchFlow would attempt pre-refresh unless backup check runs first!
+  const accB = seedStore.upsertAccount({
+    email: tokB.email,
+    subscriptionTier: 'PRO',
+    quota: {
+      lastUpdatedAt: 0,
+      groups: [{ displayName: 'Gemini Models', buckets: [{ window: '5h', remainingFraction: 0.95 }] }]
+    }
+  }, tokB);
+  seedStore.setActiveAccount('classic', accA.id);
+  seedStore.updateConfig({
+    autoSwitchEnabled: true,
+    syncToHub: true,
+    autoResumeEnabled: true,
+    refreshSlideDelaySecs: 0
+  });
+
+  const exhaustedAppLimits = () => ({
+    providers: [{
+      provider: 'antigravity',
+      source: 'rpc',
+      sourceDetail: 'app',
+      status: 'ok',
+      accountEmail: tokA.email,
+      updatedAt: new Date(clockMs).toISOString(),
+      windows: [{ kind: 'session', label: 'Gemini 5-hour', usedPercent: 100, windowMinutes: 300, showMeter: true }]
+    }]
+  });
+
+  const svc = createAntigravityManagerService({
+    baseDir,
+    nowMs: () => clockMs,
+    isLocalAntigravityBusy: () => false,
+    autoSwitchMonitorOptions: {
+      turnEndDelayMs: 25,
+      activityDebounceMs: 25
+    },
+    probeLocalLimits: async () => exhaustedAppLimits(),
+    onAutoSwitchCompleted: () => {
+      counters.commitCount += 1;
+    },
+    getHubSyncTarget: () => ({
+      mode: 'host',
+      embeddedHub: {
+        hub: {
+          setAntigravityManagerSnapshot: () => {
+            counters.hubSyncCount += 1;
+          }
+        }
+      }
+    }),
+    fetch: async (url) => {
+      counters.refreshCount += 1;
+      if (String(url).includes('loadCodeAssist')) {
+        return new Response(JSON.stringify({ paidTier: { id: 'g1-pro-tier' } }), { status: 200 });
+      }
+      if (String(url).includes('retrieveUserQuotaSummary')) {
+        return new Response(JSON.stringify({
+          groups: [{ displayName: 'Gemini Models', buckets: [{ window: '5h', remainingFraction: 0.95 }] }]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ models: {} }), { status: 200 });
+    },
+    switcherDeps: {
+      platform: 'linux',
+      home: homeDir,
+      geminiDir,
+      env: { HOME: homeDir, XDG_CONFIG_HOME: xdgConfig },
+      execFile: lockedKeyringExecFile,
+      spawn: fakeProbeSpawn,
+      oauth: {
+        ensureFreshToken: async (tok) => {
+          counters.refreshCount += 1;
+          return tok;
+        }
+      },
+      fileCredentials: {
+        ...fileCredentials,
+        writeFileCredentialsAsync: async (...args) => {
+          counters.writeCount += 1;
+          return await fileCredentials.writeFileCredentialsAsync(...args);
+        },
+        writeFileCredentials: (...args) => {
+          counters.writeCount += 1;
+          return fileCredentials.writeFileCredentials(...args);
+        }
+      },
+      deviceProfile: {
+        ...deviceProfile,
+        writeDeviceProfileAsync: async (...args) => {
+          counters.writeCount += 1;
+          return await deviceProfile.writeDeviceProfileAsync(...args);
+        },
+        syncClassicAppStorageOnboardingAsync: async (...args) => {
+          counters.writeCount += 1;
+          return await deviceProfile.syncClassicAppStorageOnboardingAsync(...args);
+        }
+      },
+      stateDb: {
+        ...stateDb,
+        injectTokenToDbAsync: async (...args) => {
+          counters.writeCount += 1;
+          return await stateDb.injectTokenToDbAsync(...args);
+        }
+      },
+      processManager: {
+        listProcessesAsync: async () => procs,
+        listProcesses: () => procs,
+        isAntigravityRunning: (target) => target !== 'ide',
+        getAntigravityExecutablePathAsync: async () => fakeMainBin,
+        detectAntigravityVersionAsync: async () => '2.42.0',
+        detectAntigravityVersion: () => '2.42.0',
+        compareSemver: processManager.compareSemver,
+        getArgsFromRunningProcess: () => [],
+        getUserDataDirFromProcess: () => null,
+        hasStdinBridgeLanguageServer: () => true,
+        killLanguageServerAsync: async () => {
+          counters.exitCount += 1;
+          return 1;
+        },
+        closeAntigravity: async () => {
+          counters.exitCount += 1;
+        },
+        startAntigravity: () => {
+          counters.launchCount += 1;
+          return { pid: 5200 };
+        }
+      }
+    },
+    taskResumeDeps: {
+      platform: 'linux',
+      homeDir,
+      env: { HOME: homeDir, XDG_CONFIG_HOME: xdgConfig },
+      listProcessesAsync: async () => procs,
+      execFile: (_bin, _args, _opts, cb) => {
+        counters.resumeCount += 1;
+        cb(null, '{}', '');
+      }
+    }
+  });
+  t.after(() => svc.stop());
+
+  // 1. Exhausted local quota triggers auto-switch, which MUST abort at pre-switch backup (locked keyring)
+  const firstAuto = await svc.onLocalLimitsUpdated(exhaustedAppLimits());
+  assert.equal(firstAuto.ok, false, 'locked keyring must abort auto-switch before any side effects');
+
+  // 2. Late quota callback + session turn-end event arrive after backup_blocked
+  clockMs += 5_000;
+  svc.onLocalActivityChanged({ busy: true, runningConversationIds: ['conv-abort-1'] });
+  const lateQuotaRes = await svc.onLocalLimitsUpdated(exhaustedAppLimits());
+  assert.notEqual(lateQuotaRes.ok, true, 'late quota callback after backup abort must not switch');
+  svc.onLocalActivityChanged({ busy: false, runningConversationIds: [] });
+  await delay(700);
+
+  const finalState = svc.getState();
+  if (finalState.activeAccounts.classic !== accA.id || finalState.autoSwitchHistory.length > 0) {
+    counters.commitCount += 1;
+  }
+  assert.equal(finalState.activeAccounts.classic, accA.id);
+  assert.notEqual(finalState.activeAccounts.classic, accB.id);
+  assert.deepEqual(counters, {
+    exitCount: 0,
+    refreshCount: 0,
+    writeCount: 0,
+    launchCount: 0,
+    commitCount: 0,
+    hubSyncCount: 0,
+    resumeCount: 0
+  });
+});
+
+test('auto-switch CLI trigger includes CLI credential file in pre-refresh backup check, and taskResume sends strictly to the verified desktop instance when enabled', async (t) => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { createAntigravityManagerStore } = require('../src/electron/antigravityManager/store');
+  const taskResume = require('../src/electron/antigravityManager/taskResume');
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+  const stateDb = require('../src/electron/antigravityManager/stateDb');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-auto-cli-resume-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const homeDir = path.join(root, 'home');
+  const geminiDir = path.join(homeDir, '.gemini');
+  const agDataRoot = path.join(geminiDir, 'antigravity');
+  const cliCredPath = path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+  const classicGlobalStorage = path.join(homeDir, '.config', 'antigravity', 'User', 'globalStorage');
+  fs.mkdirSync(path.dirname(cliCredPath), { recursive: true });
+  fs.mkdirSync(agDataRoot, { recursive: true });
+  fs.mkdirSync(classicGlobalStorage, { recursive: true });
+
+  // 1. Corrupt/unreadable linked CLI credential file when sourceDetail === 'cli' and Classic is running
+  // must block auto-switch BEFORE pre-refresh!
+  fs.writeFileSync(cliCredPath, '{corrupt-cli-json', 'utf8');
+  await stateDb.injectTokenToDbAsync(path.join(classicGlobalStorage, 'state.vscdb'), {
+    accessToken: 'ya29.a',
+    refreshToken: '1//a',
+    expiry: 1900000000,
+    email: 'a@example.test'
+  }, { createBackup: false });
+
+  const baseDir = path.join(root, 'mgr');
+  const seedStore = createAntigravityManagerStore({ baseDir });
+  const expSec = Math.floor(Date.now() / 1000) + 7200;
+  const accA = seedStore.upsertAccount({ email: 'a@example.test' }, {
+    email: 'a@example.test',
+    accessToken: 'ya29.a',
+    refreshToken: '1//a',
+    expiryTimestamp: expSec
+  });
+  seedStore.upsertAccount({
+    email: 'b@example.test',
+    subscriptionTier: 'PRO',
+    quota: {
+      lastUpdatedAt: 0,
+      groups: [{ displayName: 'Gemini Models', buckets: [{ window: '5h', remainingFraction: 0.9 }] }]
+    }
+  }, {
+    email: 'b@example.test',
+    accessToken: 'ya29.b',
+    refreshToken: '1//b',
+    expiryTimestamp: expSec
+  });
+  seedStore.setActiveAccount('classic', accA.id);
+  seedStore.updateConfig({
+    defaultSwitchTarget: 'auto',
+    autoSwitchEnabled: true,
+    refreshSlideDelaySecs: 0
+  });
+
+  let refreshFetches = 0;
+  const mainBin = '/opt/Antigravity/antigravity';
+  const svc = createAntigravityManagerService({
+    baseDir,
+    desktopIdentity: {
+      inspectCurrent: async () => ({
+        status: 'logged_in',
+        email: 'a@example.test',
+        instance: { mainPid: 3100, mainStartTime: 100, lsPid: 3101, lsStartTime: 102 }
+      }),
+      waitForTarget: async () => ({ status: 'verified', email: 'b@example.test', instance: null })
+    },
+    fetch: async () => {
+      refreshFetches += 1;
+      return new Response(JSON.stringify({ groups: [] }), { status: 200 });
+    },
+    switcherDeps: {
+      platform: 'linux',
+      home: homeDir,
+      geminiDir,
+      env: { HOME: homeDir },
+      fileCredentials,
+      stateDb,
+      keyring: {
+        readRawSystemKeyringDetailedAsync: async () => ({ status: 'not_found', raw: null })
+      },
+      processManager: {
+        listProcessesAsync: async () => [{ pid: 3100, ppid: 1, startTime: 100, name: 'antigravity', exePath: mainBin, argv0: mainBin, args: mainBin }],
+        listProcesses: () => [{ pid: 3100, ppid: 1, startTime: 100, name: 'antigravity', exePath: mainBin, argv0: mainBin, args: mainBin }],
+        isAntigravityRunning: (target) => target !== 'ide',
+        getAntigravityExecutablePathAsync: async () => mainBin,
+        detectAntigravityVersionAsync: async () => '2.39.0',
+        detectAntigravityVersion: () => '2.39.0',
+        getArgsFromRunningProcess: () => [],
+        getUserDataDirFromProcess: () => null,
+        hasStdinBridgeLanguageServer: () => true
+      }
+    }
+  });
+  t.after(() => svc.stop());
+
+  const cliTriggeredRes = await svc.onLocalLimitsUpdated({
+    providers: [{
+      provider: 'antigravity',
+      source: 'rpc',
+      sourceDetail: 'cli',
+      status: 'ok',
+      accountEmail: 'a@example.test',
+      windows: [{ kind: 'session', label: 'Gemini 5-hour', usedPercent: 100, windowMinutes: 300, showMeter: true }]
+    }]
+  });
+  assert.equal(cliTriggeredRes.ok, false);
+  assert.equal(cliTriggeredRes.status, 'backup_blocked');
+  assert.equal(refreshFetches, 0, 'corrupt linked CLI credential file must abort before pool quota pre-refresh');
+
+  // 2. Scoped taskResume: refuses CLI/other-instance language_server and aborts send if pre-send ownership check fails!
+  const convDbPath = path.join(agDataRoot, 'conversation_summaries.db');
+  const cdb = new DatabaseSync(convDbPath);
+  cdb.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, parent_conversation_id TEXT, last_modified_time TEXT);');
+  cdb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
+    'conv-scoped-1',
+    'CASCADE_RUN_STATUS_RUNNING',
+    1,
+    0,
+    '',
+    new Date().toISOString()
+  );
+  cdb.close();
+
+  const lsBin = path.join(root, 'Antigravity', 'resources', 'app', 'extensions', 'antigravity', 'bin', 'language_server_linux_x64');
+  fs.mkdirSync(path.dirname(lsBin), { recursive: true });
+  fs.writeFileSync(lsBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const daemonDir = path.join(agDataRoot, 'daemon');
+  fs.mkdirSync(daemonDir, { recursive: true });
+  // Daemon files exist for CLI (9001) and another Classic instance (9002), NOT for verified 9555 initially
+  fs.writeFileSync(path.join(daemonDir, 'ls_cli.json'), JSON.stringify({ pid: 9001, httpPort: 44101, csrfToken: 'cli-csrf' }), 'utf8');
+  fs.writeFileSync(path.join(daemonDir, 'hub_44102.json'), JSON.stringify({ pid: 9002, httpPort: 44102, csrfToken: 'other-csrf' }), 'utf8');
+
+  const procsOnlyCliAndOther = [
+    // CLI language_server
+    { pid: 9001, ppid: 1, startTime: 500, name: 'language_server_linux_x64', exePath: lsBin, argv0: lsBin, args: `${lsBin} --csrf_token cli-csrf --subclient_type cli` },
+    // Another Classic desktop instance (pid 9002 != verified lsPid 9555)
+    { pid: 9002, ppid: 9000, startTime: 600, name: 'language_server_linux_x64', exePath: lsBin, argv0: lsBin, args: `${lsBin} --csrf_token other-csrf --override_ide_name antigravity` }
+  ];
+
+  const sentAgentApiCalls = [];
+  const mismatchOutcome = await taskResume.resumeInterruptedConversations(
+    [{ conversationId: 'conv-scoped-1', reason: 'running' }],
+    {
+      platform: 'linux',
+      homeDir,
+      targetClient: 'classic',
+      verifiedInstance: { lsPid: 9555, lsStartTime: 950, mainPid: 9550, mainStartTime: 940 },
+      timeoutMs: 120,
+      pollIntervalMs: 30,
+      listProcessesAsync: async () => procsOnlyCliAndOther,
+      callConversationService: async () => ({ conversations: [] }),
+      execFile: (bin, args, _opts, cb) => {
+        sentAgentApiCalls.push({ bin, args });
+        cb(null, '{}', '');
+      }
+    }
+  );
+  assert.equal(mismatchOutcome.resumedIds.length, 0);
+  assert.equal(sentAgentApiCalls.length, 0, 'taskResume must never send prompts to CLI or unverified Classic instances');
+
+  // Matching verified lsPid (9555), but pre-send ownership re-check returns false -> must abort before sending!
+  const procsWithVerified = [
+    ...procsOnlyCliAndOther,
+    { pid: 9550, ppid: 1, startTime: 940, name: 'antigravity', exePath: path.join(root, 'Antigravity', 'antigravity'), argv0: 'antigravity', args: 'antigravity' },
+    { pid: 9555, ppid: 9550, startTime: 950, name: 'language_server_linux_x64', exePath: lsBin, argv0: lsBin, args: `${lsBin} --csrf_token verified-csrf --override_ide_name antigravity` }
+  ];
+  const ownershipLostOutcome = await taskResume.resumeInterruptedConversations(
+    [{ conversationId: 'conv-scoped-1', reason: 'running' }],
+    {
+      platform: 'linux',
+      homeDir,
+      targetClient: 'classic',
+      verifiedInstance: {
+        lsPid: 9555,
+        lsStartTime: 950,
+        mainPid: 9550,
+        mainStartTime: 940,
+        rpcPort: 44555,
+        rpcCsrfToken: 'verified-csrf'
+      },
+      verifyOwnershipBeforeSend: async () => false,
+      timeoutMs: 200,
+      pollIntervalMs: 30,
+      listProcessesAsync: async () => procsWithVerified,
+      callConversationService: async () => ({ conversation: { status: 'CASCADE_RUN_STATUS_IDLE' } }),
+      execFile: (bin, args, _opts, cb) => {
+        sentAgentApiCalls.push({ bin, args });
+        cb(null, '{}', '');
+      }
+    }
+  );
+  assert.equal(ownershipLostOutcome.resumedIds.length, 0);
+  assert.match(String(ownershipLostOutcome.error || ''), /ownership/i);
+  assert.equal(sentAgentApiCalls.length, 0, 'pre-send ownership failure must prevent sending continue prompt');
+
+  // Matching verified lsPid + passing ownership re-check -> sends ONLY to port 44555 (verified instance)!
+  const probedPorts = [];
+  const verifiedSendOutcome = await taskResume.resumeInterruptedConversations(
+    [{ conversationId: 'conv-scoped-1', reason: 'running' }],
+    {
+      platform: 'linux',
+      homeDir,
+      targetClient: 'classic',
+      verifiedInstance: {
+        lsPid: 9555,
+        lsStartTime: 950,
+        mainPid: 9550,
+        mainStartTime: 940,
+        rpcPort: 44555,
+        rpcCsrfToken: 'verified-csrf'
+      },
+      verifyOwnershipBeforeSend: async () => true,
+      timeoutMs: 200,
+      pollIntervalMs: 30,
+      listProcessesAsync: async () => procsWithVerified,
+      callConversationService: async ({ port }) => {
+        probedPorts.push(port);
+        return { conversation: { status: 'CASCADE_RUN_STATUS_IDLE' } };
+      },
+      execFile: (bin, args, _opts, cb) => {
+        sentAgentApiCalls.push({ bin, args });
+        cb(null, '{}', '');
+      }
+    }
+  );
+  assert.deepEqual(verifiedSendOutcome.resumedIds, ['conv-scoped-1']);
+  assert.equal(sentAgentApiCalls.length, 1);
+  assert.ok(probedPorts.every((p) => p === 44555), 'must only talk to verified desktop instance port 44555');
+});

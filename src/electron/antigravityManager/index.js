@@ -18,6 +18,8 @@ const autoSwitch = require('./autoSwitch');
 const taskResume = require('./taskResume');
 const activeModel = require('./activeModel');
 const agyWarmup = require('./agyWarmup');
+const desktopIdentityModule = require('./desktopIdentity');
+const desktopSwitchSnapshot = require('./desktopSwitchSnapshot');
 const {
   AG_MANAGER_SNAPSHOT_PATH,
   sanitizeAntigravityManagerSnapshot
@@ -40,6 +42,9 @@ const {
  *   getLocalModelCatalog?: () => any,
  *   probeLocalLimits?: (opts?: { signal?: AbortSignal }) => Promise<any>,
  *   getLatestLocalLimits?: () => any,
+ *   desktopIdentity?: ReturnType<typeof desktopIdentityModule.createDesktopIdentityVerifier>,
+ *   desktopVerifyTimeoutMs?: number,
+ *   desktopVerifyPollIntervalMs?: number,
  *   onAutoSwitchCompleted?: (result: any) => void,
  *   nowMs?: () => number,
  *   switcherDeps?: Record<string, any>,
@@ -87,6 +92,27 @@ function createAntigravityManagerService(options) {
   const HOT_SWITCH_VERIFY_ATTEMPTS = Math.max(1, Math.min(6, Math.round(Number(options.autoSwitchMonitorOptions?.hotSwitchVerifyAttempts || 3))));
   const AUTO_SWITCH_MAX_BUSY_DEFERRAL_MS = Math.max(200, Number(options.autoSwitchMonitorOptions?.maxBusyDeferralMs || 180_000));
   const AUTO_SWITCH_MAX_QUOTA_AGE_MS = Math.max(1000, Number(options.autoSwitchMonitorOptions?.maxQuotaAgeMs || 15 * 60_000));
+  const DESKTOP_COLD_START_VERIFY_TIMEOUT_MS = Math.max(
+    500,
+    Number(options.desktopVerifyTimeoutMs || desktopIdentityModule.DEFAULT_COLD_START_TIMEOUT_MS)
+  );
+  const DESKTOP_VERIFY_POLL_INTERVAL_MS = Math.max(
+    25,
+    Number(options.desktopVerifyPollIntervalMs || desktopIdentityModule.DEFAULT_POLL_INTERVAL_MS)
+  );
+  const hasDesktopProtectionScope = Boolean(
+    !options.switcherDeps
+    || options.desktopIdentity
+    || options.switcherDeps?.desktopIdentity
+    || options.switcherDeps?.home
+    || options.switcherDeps?.env
+    || options.switcherDeps?.geminiDir
+    || options.switcherDeps?.spawn
+    || options.switcherDeps?.execFile
+  );
+  const identityVerifier = options.desktopIdentity
+    || options.switcherDeps?.desktopIdentity
+    || desktopIdentityModule.createDesktopIdentityVerifier();
   const AUTO_SWITCH_CONFIG_KEYS = [
     'autoSwitchEnabled',
     'autoSwitchScope',
@@ -131,6 +157,82 @@ function createAntigravityManagerService(options) {
   /** @type {string | null} */
   let switchingAccountId = null;
   let autoSwitchInFlight = false;
+  let operationSeq = 0;
+  /**
+   * Shared single-flight operation lock covering manual switch, best-account switch,
+   * auto-switch (including pre-refresh & candidate selection), reverify, and restore.
+   * @type {{
+   *   opId: string,
+   *   kind: 'manual' | 'best' | 'auto' | 'reverify' | 'restore',
+   *   controller: AbortController
+   * } | null}
+   */
+  let currentOperation = null;
+  /** @type {Set<string>} */
+  const committedOperationIds = new Set();
+  /**
+   * Strictly main-process-only in-memory snapshot and context for an unresolved desktop switch.
+   * NEVER serialized into `getState()`, logs, `store`, or Hub snapshots.
+   * @type {{
+   *   opId: string,
+   *   targetAccountId: string,
+   *   targetEmail: string,
+   *   targetSlot: 'classic' | 'ide',
+   *   syncAgyCli: boolean,
+   *   agyCliFilesSynced: boolean,
+   *   wasRunningBeforeSwitch: boolean,
+   *   desktopLaunched: boolean,
+   *   exePath: string | null,
+   *   restartArgs: string[],
+   *   userDataDir: string | null,
+   *   credDeps: Record<string, any>,
+   *   originalIdentity: {
+   *     status: 'logged_in' | 'logged_out' | 'offline',
+   *     email: string,
+   *     importedAccountId: string | null,
+   *     instance: Record<string, any> | null
+   *   },
+   *   preRestartInstances: Array<Record<string, any>>,
+   *   launchedInstance: Record<string, any> | null,
+   *   snapshot: any,
+   *   writeSettled: boolean,
+   *   isAutoSwitch: boolean,
+   *   triggerLabel: string
+   * } | null}
+   */
+  let activeSwitchContext = null;
+  /**
+   * Latched when a desktop switch is blocked or awaiting user verification/restore (`backup_blocked`,
+   * `write_failed`, `launch_failed`, `needs_login`, `wrong_account`, `unconfirmed`, `restore_failed`).
+   * Pauses auto-switch triggers, timers, and task resume until resolved.
+   * @type {{ opId: string, status: string, reasonCode: string, at: number } | null}
+   */
+  let pausedSwitchState = null;
+  /**
+   * Sanitized, credential-free switch outcome DTO safe to expose to the Account Manager renderer via `getState()`.
+   * Contains ONLY operation ID, stage, sanitized status/reasonCode, account pool IDs (never raw unimported emails,
+   * tokens, or filesystem paths), and available user actions.
+   * @type {{
+   *   opId: string,
+   *   status: 'backup_blocked' | 'write_failed' | 'launch_failed' | 'needs_login' | 'wrong_account' | 'unconfirmed' | 'verified' | 'restored' | 'restore_failed',
+   *   stage: 'precheck' | 'close' | 'write' | 'launch' | 'verify' | 'restore',
+   *   target: string,
+   *   targetAccountId: string | null,
+   *   actualAccountId: string | null,
+   *   actualAccountUnimported: boolean,
+   *   restoredAccountId: string | null,
+   *   restoredUnimported: boolean,
+   *   reasonCode: string,
+   *   canReverify: boolean,
+   *   canRestore: boolean,
+   *   willRestartOnRestore: boolean,
+   *   desktopLaunched: boolean,
+   *   autoSwitchPaused: boolean,
+   *   isAutoSwitch: boolean,
+   *   updatedAtMs: number
+   * } | null}
+   */
+  let switchResultState = null;
   let localProbeInFlight = false;
   let lastLocalProbeAtMs = 0;
   let wasLocalAntigravityBusy = false;
@@ -927,7 +1029,7 @@ function createAntigravityManagerService(options) {
    * @param {{ force?: boolean }} [opts]
    */
   async function warmupAccount(accountId, opts = {}) {
-    if (switching || autoSwitchInFlight) {
+    if (isSwitchOperationBusy()) {
       return { ok: false, error: 'Account switch already in progress', attempted: 0, succeeded: 0, failed: 0, results: [] };
     }
     if (isWarmupInFlight()) {
@@ -993,7 +1095,7 @@ function createAntigravityManagerService(options) {
    * @param {{ force?: boolean }} [opts]
    */
   async function warmupAccounts(targetIds = [], opts = {}) {
-    if (switching || autoSwitchInFlight) {
+    if (isSwitchOperationBusy()) {
       return { ok: false, error: 'Account switch already in progress' };
     }
     if (isWarmupInFlight()) {
@@ -1181,6 +1283,74 @@ function createAntigravityManagerService(options) {
     startupDelayMs: options.schedulerOptions?.startupDelayMs
   });
 
+  function nextOperationId() {
+    operationSeq += 1;
+    return `sw-${operationSeq}`;
+  }
+
+  function isSwitchOperationBusy() {
+    return currentOperation !== null || switching || autoSwitchInFlight;
+  }
+
+  function isAutoSwitchPausedByPendingSwitch() {
+    return Boolean(pausedSwitchState || activeSwitchContext);
+  }
+
+  /**
+   * Pause auto-switch timers/probes and clear queued limits whenever a desktop switch blocks or enters
+   * an unconfirmed / failed state.
+   *
+   * @param {string} opId
+   * @param {string} status
+   * @param {string} reasonCode
+   */
+  function pauseAutoSwitchForSwitchOutcome(opId, status, reasonCode) {
+    pausedSwitchState = {
+      opId,
+      status,
+      reasonCode: String(reasonCode || status || ''),
+      at: nowMsFn()
+    };
+    pendingAutoSwitchLimits = null;
+    busyDeferralStartedAtMs = 0;
+    clearAutoSwitchMonitorTimers();
+  }
+
+  function clearPausedSwitchOutcome() {
+    const wasPaused = Boolean(pausedSwitchState);
+    pausedSwitchState = null;
+    if (wasPaused) {
+      reconcileAutoSwitchMonitor();
+    }
+  }
+
+  /**
+   * Update the credential-free `switchResultState` exposed via `getState()`.
+   *
+   * @param {NonNullable<typeof switchResultState>} nextResult
+   */
+  function setSanitizedSwitchResult(nextResult) {
+    switchResultState = {
+      opId: String(nextResult.opId || ''),
+      status: nextResult.status,
+      stage: nextResult.stage,
+      target: String(nextResult.target || 'classic'),
+      targetAccountId: nextResult.targetAccountId ? String(nextResult.targetAccountId) : null,
+      actualAccountId: nextResult.actualAccountId ? String(nextResult.actualAccountId) : null,
+      actualAccountUnimported: Boolean(nextResult.actualAccountUnimported),
+      restoredAccountId: nextResult.restoredAccountId ? String(nextResult.restoredAccountId) : null,
+      restoredUnimported: Boolean(nextResult.restoredUnimported),
+      reasonCode: String(nextResult.reasonCode || ''),
+      canReverify: Boolean(nextResult.canReverify),
+      canRestore: Boolean(nextResult.canRestore),
+      willRestartOnRestore: Boolean(nextResult.willRestartOnRestore),
+      desktopLaunched: Boolean(nextResult.desktopLaunched),
+      autoSwitchPaused: Boolean(nextResult.autoSwitchPaused),
+      isAutoSwitch: Boolean(nextResult.isAutoSwitch),
+      updatedAtMs: Number(nextResult.updatedAtMs || nowMsFn())
+    };
+  }
+
   function getState() {
     return {
       ...store.getStateForRenderer(),
@@ -1188,10 +1358,11 @@ function createAntigravityManagerService(options) {
       isWarming: warmingAccountIds.size > 0 || activeWarmupAbort !== null,
       warmingAccountIds: [...warmingAccountIds],
       lastRefreshAt: scheduler.getLastRefreshTimestamp(),
-      isSwitching: switching,
+      isSwitching: isSwitchOperationBusy(),
       switchingAccountId,
       isAutoSwitching: autoSwitchInFlight,
       lastAutoSwitch,
+      switchResult: switchResultState ? { ...switchResultState } : null,
       credentialInconsistency: credentialInconsistency
         ? {
             ...credentialInconsistency,
@@ -1223,8 +1394,8 @@ function createAntigravityManagerService(options) {
     if (stopped || typeof options.probeLocalLimits !== 'function') {
       return opts.fallbackLimits ? await onLocalLimitsUpdated(opts.fallbackLimits) : null;
     }
-    if (credentialInconsistency || !store.getConfig().autoSwitchEnabled) return null;
-    if (localProbeInFlight || autoSwitchInFlight || switching || isWarmupInFlight()) return null;
+    if (credentialInconsistency || isAutoSwitchPausedByPendingSwitch() || !store.getConfig().autoSwitchEnabled) return null;
+    if (localProbeInFlight || isSwitchOperationBusy() || isWarmupInFlight()) return null;
     const now = nowMsFn();
     if (!opts.bypassMinInterval && lastLocalProbeAtMs > 0 && now - lastLocalProbeAtMs < AUTO_SWITCH_ACTIVITY_MIN_INTERVAL_MS) {
       return null;
@@ -1261,7 +1432,7 @@ function createAntigravityManagerService(options) {
    * @param {boolean} [bypassMinInterval]
    */
   function scheduleLocalQuotaProbe(delayMs, reason, bypassMinInterval = false) {
-    if (stopped || credentialInconsistency || typeof options.probeLocalLimits !== 'function' || !store.getConfig().autoSwitchEnabled) return;
+    if (stopped || credentialInconsistency || isAutoSwitchPausedByPendingSwitch() || typeof options.probeLocalLimits !== 'function' || !store.getConfig().autoSwitchEnabled) return;
     if (localProbeDebounceTimer && !bypassMinInterval) return;
     clearLocalProbeDebounceTimer();
     localProbeDebounceTimer = setTimeout(() => {
@@ -1272,7 +1443,7 @@ function createAntigravityManagerService(options) {
   }
 
   function reconcileAutoSwitchMonitor() {
-    if (stopped || !started || credentialInconsistency || typeof options.probeLocalLimits !== 'function' || !store.getConfig().autoSwitchEnabled) {
+    if (stopped || !started || credentialInconsistency || isAutoSwitchPausedByPendingSwitch() || typeof options.probeLocalLimits !== 'function' || !store.getConfig().autoSwitchEnabled) {
       clearAutoSwitchMonitorTimers();
       return;
     }
@@ -1311,6 +1482,9 @@ function createAntigravityManagerService(options) {
     if (src.autoSwitchEnabled === true && credentialInconsistency) {
       credentialInconsistency = null;
     }
+    if (src.autoSwitchEnabled === true && pausedSwitchState && !activeSwitchContext) {
+      pausedSwitchState = null;
+    }
     const updated = store.updateConfig(src);
     resetEmptyPoolBackoff();
     if (touchedAutoSwitch) {
@@ -1318,7 +1492,7 @@ function createAntigravityManagerService(options) {
     }
     reconcileAutoSwitchMonitor();
     notifyStateChanged(true);
-    if (touchedAutoSwitch && updated.autoSwitchEnabled) {
+    if (touchedAutoSwitch && updated.autoSwitchEnabled && !isAutoSwitchPausedByPendingSwitch()) {
       const cachedLimits = options.getLatestLocalLimits?.();
       if (cachedLimits && hasFreshLocalRpcRow(cachedLimits, 15_000) && evaluateTrigger(cachedLimits, updated).triggered) {
         void Promise.resolve(onLocalLimitsUpdated(cachedLimits)).catch(() => {});
@@ -1689,6 +1863,299 @@ function createAntigravityManagerService(options) {
   }
 
   /**
+   * Build `desktopIdentity` options scoped to the current host or isolated test `switcherDeps`.
+   *
+   * @param {Record<string, any>} baseDeps
+   * @param {AbortSignal} [signal]
+   */
+  function buildIdentityVerifyBaseOpts(baseDeps, signal) {
+    const platform = baseDeps.platform || process.platform;
+    const homeDir = baseDeps.home || baseDeps.homeDir || os.homedir();
+    const env = baseDeps.env || process.env;
+    return {
+      platform,
+      homeDir,
+      env,
+      probeDeps: {
+        ...baseDeps,
+        platform,
+        homeDir,
+        env
+      },
+      processManager: baseDeps.processManager || processManager,
+      ...(signal ? { signal } : {})
+    };
+  }
+
+  /**
+   * Map a `reasonCode` to a clear, non-sensitive English fallback error string for programmatic callers.
+   *
+   * @param {string} status
+   * @param {string} reasonCode
+   * @returns {string}
+   */
+  function describeSwitchFailureMessage(status, reasonCode) {
+    if (status === 'backup_blocked') {
+      if (reasonCode === 'keyring_locked' || reasonCode === 'keyring_unavailable') {
+        return 'Unable to back up the current account completely because the system keyring is locked or unavailable; original login has been preserved.';
+      }
+      if (reasonCode === 'unified_login_required' || reasonCode === 'UNIFIED_KEYRING_NOT_FOUND') {
+        return 'Antigravity unified session requires signing in once via the official Antigravity window before switching; original login has been preserved.';
+      }
+      if (reasonCode === 'original_identity_unconfirmed') {
+        return 'Unable to confirm the currently logged-in Antigravity desktop account; original login has been preserved.';
+      }
+      return `Unable to complete pre-switch backup (${reasonCode || 'backup_blocked'}); original login has been preserved.`;
+    }
+    if (status === 'needs_login') {
+      return `Antigravity desktop requires official authorization (${reasonCode || 'auth_invalid'}). Complete sign-in in the open window and click Reverify, or restore the previous account.`;
+    }
+    if (status === 'wrong_account') {
+      return 'Antigravity desktop is signed into a different account than the selected target. Complete sign-in and click Reverify, or restore the previous account.';
+    }
+    if (status === 'unconfirmed') {
+      return `Antigravity desktop identity could not be confirmed yet (${reasonCode || 'timeout'}). Auto-switch and task resume are paused; click Reverify when ready.`;
+    }
+    if (status === 'launch_failed') {
+      return 'Antigravity desktop failed to start after updating credentials. You can restore the previous account.';
+    }
+    if (status === 'write_failed') {
+      return `Failed to write all local Antigravity credentials (${reasonCode || 'write_failed'}).`;
+    }
+    if (status === 'restore_failed') {
+      if (reasonCode === 'original_grant_expired_needs_official_login') {
+        return 'Original local credentials were restored, but the authorization has expired; please sign in through the official Antigravity window.';
+      }
+      if (reasonCode === 'external_modification_conflict' || reasonCode === 'external_account_active') {
+        return 'Local Antigravity credentials or signed-in account changed externally; automatic overwrite was skipped to protect the current session.';
+      }
+      return `Failed to restore previous account (${reasonCode || 'restore_failed'}).`;
+    }
+    return `Switch did not complete (${status})`;
+  }
+
+  /**
+   * Read-only pre-switch verification & full in-memory target snapshot executed BEFORE any token refresh,
+   * pool refresh, device profile mutation, process signal, or credential write.
+   *
+   * If a previous desktop switch in this main-process lifetime left the window in an unauthenticated
+   * state (`needs_login` / `write_failed` / `launch_failed`), preserves the original pre-switch account A
+   * snapshot rather than overwriting A's backup with B's failed state.
+   *
+   * @param {{
+   *   plan: Awaited<ReturnType<typeof switcher.resolveSwitchPlanAsync>>,
+   *   syncAgyCli: boolean,
+   *   signal?: AbortSignal
+   * }} params
+   * @returns {Promise<
+   *   | {
+   *       ok: true,
+   *       originalIdentity: { status: 'logged_in' | 'logged_out' | 'offline', email: string, importedAccountId: string | null, instance: Record<string, any> | null },
+   *       snapshot: any,
+   *       carriedForwardOriginal: boolean
+   *     }
+   *   | {
+   *       ok: false,
+   *       status: 'backup_blocked',
+   *       stage: 'precheck',
+   *       reasonCode: string,
+   *       failedTarget?: string,
+   *       error: string
+   *     }
+   * >}
+   */
+  async function prepareProtectedDesktopContextAsync({ plan, syncAgyCli, signal }) {
+    const idOpts = buildIdentityVerifyBaseOpts(plan.credDeps, signal);
+
+    /** @type {{ status: 'logged_in' | 'logged_out' | 'offline', email: string, importedAccountId: string | null, instance: Record<string, any> | null }} */
+    let liveIdentity = {
+      status: 'offline',
+      email: '',
+      importedAccountId: null,
+      instance: null
+    };
+
+    if (plan.running && !plan.isIde) {
+      const inspected = await identityVerifier.inspectCurrent({
+        ...idOpts,
+        expectedUserDataDir: plan.runningUserDataDir,
+        expectedExePath: plan.activeExePath
+      });
+      if (inspected.status === 'logged_in' && inspected.email) {
+        const matched = store.findAccountByEmail(inspected.email);
+        liveIdentity = {
+          status: 'logged_in',
+          email: inspected.email,
+          importedAccountId: matched?.id || null,
+          instance: inspected.instance || null
+        };
+      } else if (inspected.status === 'needs_login') {
+        liveIdentity = {
+          status: 'logged_out',
+          email: '',
+          importedAccountId: null,
+          instance: inspected.instance || null
+        };
+      } else {
+        return {
+          ok: false,
+          status: /** @type {const} */ ('backup_blocked'),
+          stage: /** @type {const} */ ('precheck'),
+          reasonCode: inspected.reasonCode === 'ambiguous_instances' ? 'ambiguous_instances' : 'original_identity_unconfirmed',
+          error: describeSwitchFailureMessage('backup_blocked', 'original_identity_unconfirmed')
+        };
+      }
+    }
+
+    const snapOutcome = await desktopSwitchSnapshot.captureDesktopSwitchSnapshotAsync({
+      effectiveTarget: plan.effectiveTarget,
+      syncAgyCli,
+      deps: plan.credDeps
+    });
+    if (!snapOutcome.ok || !snapOutcome.snapshot) {
+      return {
+        ok: false,
+        status: /** @type {const} */ ('backup_blocked'),
+        stage: /** @type {const} */ ('precheck'),
+        reasonCode: snapOutcome.reasonCode || 'backup_incomplete',
+        failedTarget: snapOutcome.failedTarget || '',
+        error: describeSwitchFailureMessage('backup_blocked', snapOutcome.reasonCode || 'backup_incomplete')
+      };
+    }
+
+    if (!plan.isIde && plan.requiresUnifiedEntry && snapOutcome.snapshot.keyring.unified.status === 'absent') {
+      return {
+        ok: false,
+        status: /** @type {const} */ ('backup_blocked'),
+        stage: /** @type {const} */ ('precheck'),
+        reasonCode: 'unified_login_required',
+        error: describeSwitchFailureMessage('backup_blocked', 'unified_login_required')
+      };
+    }
+
+    // Carry forward an existing valid original-account backup when retrying from an unauthenticated
+    // failed switch window so a second consecutive failure never loses A's original backup!
+    if (
+      activeSwitchContext
+      && activeSwitchContext.originalIdentity.status === 'logged_in'
+      && liveIdentity.status !== 'logged_in'
+    ) {
+      return {
+        ok: true,
+        originalIdentity: {
+          ...activeSwitchContext.originalIdentity,
+          instance: liveIdentity.instance || activeSwitchContext.originalIdentity.instance
+        },
+        snapshot: activeSwitchContext.snapshot,
+        carriedForwardOriginal: true
+      };
+    }
+
+    // When Classic is offline (not running), infer original account from unified/ordinary keyring or files if present
+    if (!plan.running && !plan.isIde) {
+      const snapEmail = String(
+        snapOutcome.snapshot.keyring.unified.parsed?.email
+        || snapOutcome.snapshot.keyring.primary.parsed?.email
+        || snapOutcome.snapshot.files.get('google_accounts')?.parsedJson?.active
+        || ''
+      ).trim().toLowerCase();
+      const hasAnyStoredCred = snapOutcome.snapshot.keyring.unified.status === 'present'
+        || snapOutcome.snapshot.keyring.primary.status === 'present'
+        || [...snapOutcome.snapshot.files.values()].some((f) => f.status === 'present' && f.id !== 'google_accounts');
+      if (snapEmail || hasAnyStoredCred) {
+        const matched = snapEmail ? store.findAccountByEmail(snapEmail) : null;
+        liveIdentity = {
+          status: 'logged_in',
+          email: snapEmail,
+          importedAccountId: matched?.id || null,
+          instance: null
+        };
+      } else {
+        liveIdentity = {
+          status: 'logged_out',
+          email: '',
+          importedAccountId: null,
+          instance: null
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      originalIdentity: liveIdentity,
+      snapshot: snapOutcome.snapshot,
+      carriedForwardOriginal: false
+    };
+  }
+
+  /**
+   * Commit a verified switch result exactly once per `opId`.
+   *
+   * @param {{
+   *   opId: string,
+   *   slot: 'classic' | 'ide' | 'agy' | 'acp',
+   *   account: Record<string, any>,
+   *   syncAgyCli: boolean,
+   *   agyCliFilesSynced: boolean,
+   *   isAutoSwitch: boolean
+   * }} params
+   */
+  function commitVerifiedSwitchOnce({ opId, slot, account, syncAgyCli, agyCliFilesSynced, isAutoSwitch }) {
+    if (committedOperationIds.has(opId)) {
+      return { alreadyCommitted: true };
+    }
+    store.commitActiveSwitch({
+      slot,
+      accountId: account.id,
+      syncAgyCli: Boolean(syncAgyCli && agyCliFilesSynced),
+      touchLastUsed: true,
+      nowSec: nowSecFn()
+    });
+    committedOperationIds.add(opId);
+    if (committedOperationIds.size > 64) {
+      const oldest = committedOperationIds.values().next().value;
+      if (oldest) committedOperationIds.delete(oldest);
+    }
+
+    lastSwitchCompletedAtMs = nowMsFn();
+    if (credentialInconsistency && (slot === 'agy' || Boolean(syncAgyCli && agyCliFilesSynced))) {
+      credentialInconsistency = null;
+    }
+    if (!isAutoSwitch && account.email) {
+      manualAck = {
+        email: String(account.email).trim().toLowerCase(),
+        sinceMs: nowMsFn(),
+        windowKeys: null
+      };
+    }
+    if (!isAutoSwitch && !autoSwitchInFlight) {
+      resetAutoSwitchCooldown();
+    }
+    activeSwitchContext = null;
+    clearPausedSwitchOutcome();
+    setSanitizedSwitchResult({
+      opId,
+      status: 'verified',
+      stage: 'verify',
+      target: slot,
+      targetAccountId: account.id,
+      actualAccountId: account.id,
+      actualAccountUnimported: false,
+      restoredAccountId: null,
+      restoredUnimported: false,
+      reasonCode: '',
+      canReverify: false,
+      canRestore: false,
+      willRestartOnRestore: false,
+      desktopLaunched: true,
+      autoSwitchPaused: false,
+      isAutoSwitch,
+      updatedAtMs: nowMsFn()
+    });
+    return { alreadyCommitted: false };
+  }
+
+  /**
    * @param {string} accountId
    * @param {string} [targetClient]
    * @param {{
@@ -1697,13 +2164,20 @@ function createAntigravityManagerService(options) {
    *   autoResume?: boolean,
    *   isAutoSwitch?: boolean,
    *   syncAgyCli?: boolean,
-   *   triggeredFromEmail?: string
+   *   triggeredFromEmail?: string,
+   *   triggerLabel?: string,
+   *   _sharedOp?: { opId: string, controller: AbortController },
+   *   _preparedPlan?: Awaited<ReturnType<typeof switcher.resolveSwitchPlanAsync>>,
+   *   _preparedDesktopCtx?: Awaited<ReturnType<typeof prepareProtectedDesktopContextAsync>>
    * }} [switchOpts]
    */
   async function switchAccountTo(accountId, targetClient, switchOpts = {}) {
-    if (switching) return { ok: false, error: 'Account switch already in progress' };
-    if (isWarmupInFlight()) {
-      return { ok: false, error: 'Quota kick is already in progress' };
+    const ownsOpLock = !switchOpts?._sharedOp;
+    if (ownsOpLock) {
+      if (isSwitchOperationBusy()) return { ok: false, status: 'busy', error: 'Account switch already in progress' };
+      if (isWarmupInFlight()) {
+        return { ok: false, status: 'busy', error: 'Quota kick is already in progress' };
+      }
     }
     const account = store.getAccount(accountId);
     if (!account) return { ok: false, error: 'Account not found' };
@@ -1711,13 +2185,29 @@ function createAntigravityManagerService(options) {
     if (!tokenData) return { ok: false, error: 'Account has no stored token' };
     const cfg = store.getConfig();
     const target = targetClient || cfg.defaultSwitchTarget || 'auto';
-    const switcherDepsObj = {
+
+    const op = switchOpts?._sharedOp || {
+      opId: nextOperationId(),
+      controller: new AbortController()
+    };
+    const opId = op.opId;
+    if (ownsOpLock) {
+      currentOperation = {
+        opId,
+        kind: switchOpts?.isAutoSwitch ? 'auto' : 'manual',
+        controller: op.controller
+      };
+    }
+
+    const baseSwitcherDeps = {
       nowSec: nowSecFn,
       ...(options.switcherDeps || {}),
       fetch: options.fetch,
+      signal: op.controller.signal,
       customExecutablePaths: cfg.customExecutablePaths,
       ...(switchOpts?.syncAgyCli ? { syncAgyCli: true } : {})
     };
+
     const shouldAutoResume = (
       cfg.autoResumeEnabled !== false
       && switchOpts?.autoResume !== false
@@ -1728,37 +2218,223 @@ function createAntigravityManagerService(options) {
       if (nowForRecent - seenAt > 5 * 60_000) recentRunningConversations.delete(cid);
     }
     const resumeApi = /** @type {typeof taskResume} */ (options.taskResumeDeps?.api || taskResume);
-    const interruptedBeforeSwitch = shouldAutoResume
-      ? resumeApi.snapshotInterruptedConversations({
-          ...(options.taskResumeDeps || {}),
-          recentlyRunningIds: recentRunningConversations.keys(),
-          nowMs: nowForRecent,
-          onlyActivelyRunning: !switchOpts?.isAutoSwitch,
-          allowRecentQuotaExhausted: !switchOpts?.isAutoSwitch,
-          targetClient: target
-        })
-      : [];
 
     pendingAutoSwitchLimits = null;
     busyDeferralStartedAtMs = 0;
     switching = true;
     switchingAccountId = account.id;
     notifyStateChanged(false);
-    let switchedOk = false;
-    let rollbackStateDirty = false;
+    let syncHubOnFinish = false;
+
     try {
+      // 1. Read-only target & process plan resolution
+      const plan = switchOpts?._preparedPlan || await switcher.resolveSwitchPlanAsync({
+        targetClient: target,
+        forceRestart: Boolean(switchOpts?.forceRestart),
+        deps: baseSwitcherDeps
+      });
+
+      const useDesktopProtection = Boolean(hasDesktopProtectionScope && plan.kind === 'desktop' && !plan.isIde);
+
+      // 2. Pre-switch current-account verification & in-memory backup BEFORE any refresh or mutation
+      /** @type {Awaited<ReturnType<typeof prepareProtectedDesktopContextAsync>> | null} */
+      let preparedDesktop = switchOpts?._preparedDesktopCtx || null;
+      if (useDesktopProtection && !preparedDesktop) {
+        preparedDesktop = await prepareProtectedDesktopContextAsync({
+          plan,
+          syncAgyCli: Boolean(switchOpts?.syncAgyCli),
+          signal: op.controller.signal
+        });
+      }
+
+      if (useDesktopProtection && (!preparedDesktop || !preparedDesktop.ok)) {
+        const reasonCode = preparedDesktop?.reasonCode || 'backup_blocked';
+        const errText = preparedDesktop?.error || describeSwitchFailureMessage('backup_blocked', reasonCode);
+        pauseAutoSwitchForSwitchOutcome(opId, 'backup_blocked', reasonCode);
+        setSanitizedSwitchResult({
+          opId,
+          status: 'backup_blocked',
+          stage: 'precheck',
+          target: plan.activeSlot,
+          targetAccountId: account.id,
+          actualAccountId: null,
+          actualAccountUnimported: false,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode,
+          canReverify: false,
+          canRestore: Boolean(activeSwitchContext && activeSwitchContext.originalIdentity.status === 'logged_in'),
+          willRestartOnRestore: Boolean(activeSwitchContext && plan.running),
+          desktopLaunched: Boolean(plan.running),
+          autoSwitchPaused: Boolean(cfg.autoSwitchEnabled),
+          isAutoSwitch: Boolean(switchOpts?.isAutoSwitch),
+          updatedAtMs: nowMsFn()
+        });
+        return {
+          ok: false,
+          opId,
+          status: 'backup_blocked',
+          stage: 'precheck',
+          target: plan.activeSlot,
+          reasonCode,
+          error: errText
+        };
+      }
+
+      const interruptedBeforeSwitch = shouldAutoResume
+        ? resumeApi.snapshotInterruptedConversations({
+            ...(options.taskResumeDeps || {}),
+            recentlyRunningIds: recentRunningConversations.keys(),
+            nowMs: nowForRecent,
+            onlyActivelyRunning: !switchOpts?.isAutoSwitch,
+            allowRecentQuotaExhausted: !switchOpts?.isAutoSwitch,
+            targetClient: target
+          })
+        : [];
+
+      // 3. Stage in-memory context for protected Classic desktop switch
+      const hadOriginalAccount = Boolean(
+        preparedDesktop?.ok && preparedDesktop.originalIdentity.status === 'logged_in'
+      );
+      if (useDesktopProtection && preparedDesktop?.ok) {
+        activeSwitchContext = {
+          opId,
+          targetAccountId: account.id,
+          targetEmail: String(account.email || '').trim().toLowerCase(),
+          targetSlot: 'classic',
+          syncAgyCli: Boolean(switchOpts?.syncAgyCli),
+          agyCliFilesSynced: false,
+          wasRunningBeforeSwitch: Boolean(plan.running),
+          desktopLaunched: Boolean(plan.running),
+          exePath: plan.activeExePath,
+          restartArgs: plan.activeArgs,
+          userDataDir: plan.runningUserDataDir,
+          credDeps: plan.credDeps,
+          originalIdentity: preparedDesktop.originalIdentity,
+          preRestartInstances: plan.preRestartInstances,
+          launchedInstance: null,
+          snapshot: preparedDesktop.snapshot,
+          writeSettled: false,
+          isAutoSwitch: Boolean(switchOpts?.isAutoSwitch),
+          triggerLabel: String(switchOpts?.triggerLabel || '')
+        };
+      }
+
+      const switcherDepsObj = {
+        ...baseSwitcherDeps,
+        ...(plan.kind === 'desktop'
+          ? {
+              deferActiveCommit: true,
+              ...(useDesktopProtection
+                ? {
+                    disableDbFileBackup: true,
+                    ...(preparedDesktop?.ok && preparedDesktop.originalIdentity.instance
+                      ? { targetInstance: preparedDesktop.originalIdentity.instance }
+                      : {}),
+                    onAfterCloseVerifySnapshot: async () => {
+                      if (!activeSwitchContext) return;
+                      activeSwitchContext.desktopLaunched = false;
+                      if (!(preparedDesktop?.ok && preparedDesktop.carriedForwardOriginal)) {
+                        const intact = await desktopSwitchSnapshot.verifySnapshotIntactAfterCloseAsync(
+                          activeSwitchContext.snapshot,
+                          plan.credDeps
+                        );
+                        if (!intact.intact) {
+                          const extErr = new Error(intact.error || 'Local credentials changed externally while closing Antigravity');
+                          /** @type {any} */ (extErr).code = 'EXTERNAL_CREDENTIAL_CHANGE_ON_CLOSE';
+                          /** @type {any} */ (extErr).reasonCode = intact.reasonCode || 'external_change_on_close';
+                          /** @type {any} */ (extErr).stage = 'close';
+                          /** @type {any} */ (extErr).beforeWrite = true;
+                          throw extErr;
+                        }
+                      }
+                    },
+                    onAfterWriteSettled: async (/** @type {string[]} */ touched) => {
+                      if (!activeSwitchContext) return;
+                      await desktopSwitchSnapshot.recordPostWriteFootprintAsync(
+                        activeSwitchContext.snapshot,
+                        touched,
+                        plan.credDeps
+                      );
+                      activeSwitchContext.writeSettled = true;
+                    }
+                  }
+                : {})
+            }
+          : {})
+      };
+
       /** @type {any} */
       let res = await switcher.switchAccount({
         account,
         tokenData,
         targetClient: target,
         forceRestart: Boolean(switchOpts?.forceRestart),
+        plan,
         store,
         deps: switcherDepsObj
       });
-      // On Windows / Electron builds where `Antigravity.exe` caches `state.vscdb` OAuth in memory
-      // and re-injects the previous account into a respawned language_server, verify the live RPC
-      // identity after a hot-switch and fall back to a clean full restart when still mismatched.
+
+      if (stopped || currentOperation?.opId !== opId) {
+        return { ok: false, opId, status: 'unconfirmed', reasonCode: 'stale_operation', error: 'Switch superseded or service stopped' };
+      }
+
+      if (activeSwitchContext) {
+        activeSwitchContext.agyCliFilesSynced = Boolean(res?.agyCliFilesSynced);
+        activeSwitchContext.desktopLaunched = Boolean(res?.launched);
+      }
+
+      // 4a. Non-desktop targets (`agy` CLI / `acp`) already verified and committed atomically inside `switcher`
+      if (plan.kind !== 'desktop') {
+        if (res?.ok) {
+          syncHubOnFinish = true;
+          lastSwitchCompletedAtMs = nowMsFn();
+          const normalizedTarget = String(res?.target || target || '').trim().toLowerCase();
+          if (credentialInconsistency && (normalizedTarget === 'agy' || Boolean(switchOpts?.syncAgyCli))) {
+            credentialInconsistency = null;
+            reconcileAutoSwitchMonitor();
+          }
+          if (!switchOpts?.isAutoSwitch && account.email) {
+            manualAck = {
+              email: String(account.email).trim().toLowerCase(),
+              sinceMs: nowMsFn(),
+              windowKeys: null
+            };
+          }
+          if (!autoSwitchInFlight) {
+            resetAutoSwitchCooldown();
+          }
+          if (shouldAutoResume && interruptedBeforeSwitch.length > 0 && !stopped) {
+            try {
+              const resumeOutcome = await resumeApi.resumeInterruptedConversations(interruptedBeforeSwitch, {
+                ...(options.taskResumeDeps || {}),
+                customExecutablePaths: cfg.customExecutablePaths,
+                prompt: cfg.autoResumePrompt,
+                targetClient: String(res?.target || target)
+              });
+              if (resumeOutcome.resumedIds.length > 0) {
+                for (const cid of resumeOutcome.resumedIds) recentRunningConversations.delete(cid);
+              }
+              res = {
+                ...res,
+                resumedConversations: resumeOutcome.resumedIds,
+                resumedCount: resumeOutcome.resumedIds.length,
+                ...(resumeOutcome.error ? { resumeError: resumeOutcome.error } : {})
+              };
+            } catch (resumeErr) {
+              res = {
+                ...res,
+                resumedConversations: [],
+                resumedCount: 0,
+                resumeError: resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
+              };
+            }
+          }
+        }
+        return res;
+      }
+
+      // 4b. Legacy hot-switch check (IDE or legacy <2.40 Classic without unified markers)
       if (
         res?.ok
         && res?.mode === 'hot'
@@ -1771,7 +2447,7 @@ function createAntigravityManagerService(options) {
         let verifiedLiveEmail = '';
         for (let attempt = 0; attempt < HOT_SWITCH_VERIFY_ATTEMPTS; attempt += 1) {
           await waitVerifyDelay(HOT_SWITCH_VERIFY_DELAY_MS);
-          if (stopped) break;
+          if (stopped || currentOperation?.opId !== opId) break;
           try {
             const verifySnapshot = await options.probeLocalLimits();
             verifiedLiveEmail = extractLocalRpcAccountEmail(verifySnapshot);
@@ -1782,21 +2458,31 @@ function createAntigravityManagerService(options) {
         }
         const effectivePlatform = options.switcherDeps?.platform || (!options.switcherDeps ? process.platform : '');
         const unverifiedOnWin32 = !verifiedLiveEmail && effectivePlatform === 'win32';
-        if (!stopped && expectedEmail && ((verifiedLiveEmail && verifiedLiveEmail !== expectedEmail) || unverifiedOnWin32)) {
+        if (!stopped && currentOperation?.opId === opId && expectedEmail && ((verifiedLiveEmail && verifiedLiveEmail !== expectedEmail) || unverifiedOnWin32)) {
           lastUnverifiedHotSwitch = null;
           logger.warn?.(
             verifiedLiveEmail
               ? `Hot-switch kept ${verifiedLiveEmail} instead of ${expectedEmail}; falling back to full restart`
               : `Hot-switch left live RPC account unverified on Windows for ${expectedEmail}; falling back to full restart`
           );
+          const restartPlan = await switcher.resolveSwitchPlanAsync({
+            targetClient: target,
+            forceRestart: true,
+            deps: baseSwitcherDeps
+          });
           res = await switcher.switchAccount({
             account,
             tokenData,
             targetClient: target,
             forceRestart: true,
+            plan: restartPlan,
             store,
             deps: switcherDepsObj
           });
+          if (activeSwitchContext) {
+            activeSwitchContext.agyCliFilesSynced = Boolean(res?.agyCliFilesSynced);
+            activeSwitchContext.desktopLaunched = Boolean(res?.launched);
+          }
         } else if (verifiedLiveEmail) {
           lastUnverifiedHotSwitch = null;
         } else if (switchOpts?.triggeredFromEmail) {
@@ -1808,33 +2494,136 @@ function createAntigravityManagerService(options) {
       } else if (res?.ok && res?.mode === 'restart') {
         lastUnverifiedHotSwitch = null;
       }
-      switchedOk = Boolean(res?.ok);
-      if (switchedOk) {
-        lastSwitchCompletedAtMs = nowMsFn();
-        const normalizedTarget = String(res?.target || target || '').trim().toLowerCase();
-        if (credentialInconsistency && (normalizedTarget === 'agy' || Boolean(switchOpts?.syncAgyCli))) {
-          credentialInconsistency = null;
-          reconcileAutoSwitchMonitor();
+
+      if (stopped || currentOperation?.opId !== opId) {
+        return { ok: false, opId, status: 'unconfirmed', reasonCode: 'stale_operation', error: 'Switch superseded or service stopped' };
+      }
+
+      // 5. Target Classic Desktop Instance Identity Verification (before committing active account or resuming tasks!)
+      /** @type {Record<string, any> | null} */
+      let verifiedDesktopInstance = null;
+      if (useDesktopProtection && res?.launched) {
+        const idVerifyOpts = buildIdentityVerifyBaseOpts(plan.credDeps, op.controller.signal);
+        const verifyOutcome = await identityVerifier.waitForTarget({
+          ...idVerifyOpts,
+          expectedEmail: account.email,
+          expectedUserDataDir: res.runningUserDataDir ?? plan.runningUserDataDir,
+          expectedExePath: res.activeExePath ?? plan.activeExePath,
+          excludedInstances: res.preRestartInstances ?? plan.preRestartInstances,
+          launchHandle: res.launchHandle || null,
+          timeoutMs: DESKTOP_COLD_START_VERIFY_TIMEOUT_MS,
+          pollIntervalMs: DESKTOP_VERIFY_POLL_INTERVAL_MS
+        });
+
+        if (stopped || currentOperation?.opId !== opId) {
+          return { ok: false, opId, status: 'unconfirmed', reasonCode: 'stale_operation', error: 'Switch superseded or service stopped' };
         }
+
+        if (verifyOutcome.status !== 'verified') {
+          if (activeSwitchContext) {
+            activeSwitchContext.launchedInstance = verifyOutcome.instance || null;
+            activeSwitchContext.desktopLaunched = verifyOutcome.status !== 'launch_failed';
+          }
+          const failStatus = verifyOutcome.status === 'launch_failed'
+            ? 'launch_failed'
+            : (verifyOutcome.status === 'needs_login'
+                ? 'needs_login'
+                : (verifyOutcome.status === 'wrong_account' ? 'wrong_account' : 'unconfirmed'));
+          const reasonCode = verifyOutcome.reasonCode || failStatus;
+          const actualPooled = failStatus === 'wrong_account' && verifyOutcome.actualEmail
+            ? store.findAccountByEmail(verifyOutcome.actualEmail)
+            : null;
+          const actualUnimported = Boolean(failStatus === 'wrong_account' && verifyOutcome.actualEmail && !actualPooled);
+          const desktopLaunched = failStatus !== 'launch_failed';
+          const canReverify = desktopLaunched && (failStatus === 'needs_login' || failStatus === 'wrong_account' || failStatus === 'unconfirmed');
+          const canRestore = Boolean(activeSwitchContext && hadOriginalAccount);
+
+          pauseAutoSwitchForSwitchOutcome(opId, failStatus, reasonCode);
+          setSanitizedSwitchResult({
+            opId,
+            status: failStatus,
+            stage: failStatus === 'launch_failed' ? 'launch' : 'verify',
+            target: 'classic',
+            targetAccountId: account.id,
+            actualAccountId: actualPooled?.id || null,
+            actualAccountUnimported: actualUnimported,
+            restoredAccountId: null,
+            restoredUnimported: false,
+            reasonCode,
+            canReverify,
+            canRestore,
+            willRestartOnRestore: Boolean(canRestore && (desktopLaunched || plan.running)),
+            desktopLaunched,
+            autoSwitchPaused: Boolean(cfg.autoSwitchEnabled),
+            isAutoSwitch: Boolean(switchOpts?.isAutoSwitch),
+            updatedAtMs: nowMsFn()
+          });
+
+          return {
+            ok: false,
+            opId,
+            status: failStatus,
+            stage: failStatus === 'launch_failed' ? 'launch' : 'verify',
+            target: 'classic',
+            mode: res.mode,
+            launched: desktopLaunched,
+            reasonCode,
+            canReverify,
+            canRestore,
+            error: describeSwitchFailureMessage(failStatus, reasonCode)
+          };
+        }
+
+        verifiedDesktopInstance = verifyOutcome.instance || null;
       }
-      if (switchedOk && !switchOpts?.isAutoSwitch && account.email) {
-        manualAck = {
-          email: String(account.email).trim().toLowerCase(),
-          sinceMs: nowMsFn(),
-          windowKeys: null
-        };
-      }
-      if (switchedOk && !autoSwitchInFlight) {
-        resetAutoSwitchCooldown();
-      }
-      if (switchedOk && shouldAutoResume && interruptedBeforeSwitch.length > 0 && !stopped) {
+
+      // 6. Commit active account + lastUsedAt atomically ONLY after verification passed!
+      const activeSlot = /** @type {'classic' | 'ide'} */ (res?.target === 'ide' ? 'ide' : 'classic');
+      commitVerifiedSwitchOnce({
+        opId,
+        slot: activeSlot,
+        account,
+        syncAgyCli: Boolean(switchOpts?.syncAgyCli),
+        agyCliFilesSynced: Boolean(res?.agyCliFilesSynced),
+        isAutoSwitch: Boolean(switchOpts?.isAutoSwitch)
+      });
+      syncHubOnFinish = true;
+
+      res = {
+        ...res,
+        ok: true,
+        opId,
+        status: 'verified'
+      };
+
+      // 7. Resume interrupted conversations ONLY against the verified target desktop instance!
+      if (shouldAutoResume && interruptedBeforeSwitch.length > 0 && !stopped && (res.launched || !useDesktopProtection)) {
         try {
           const resumeTimeoutMs = res?.mode === 'restart'
-            ? Math.max(30_000, Number(options.taskResumeDeps?.timeoutMs || 0))
+            ? Math.max(15_000, Number(options.taskResumeDeps?.timeoutMs || 0))
             : options.taskResumeDeps?.timeoutMs;
+          const idCheckOpts = useDesktopProtection ? buildIdentityVerifyBaseOpts(plan.credDeps, op.controller.signal) : null;
           const resumeOutcome = await resumeApi.resumeInterruptedConversations(interruptedBeforeSwitch, {
             ...(options.taskResumeDeps || {}),
             ...(resumeTimeoutMs ? { timeoutMs: resumeTimeoutMs } : {}),
+            ...(verifiedDesktopInstance ? { verifiedInstance: verifiedDesktopInstance } : {}),
+            ...(useDesktopProtection && verifiedDesktopInstance && idCheckOpts
+              ? {
+                  verifyOwnershipBeforeSend: async () => {
+                    const recheck = await identityVerifier.inspectCurrent({
+                      ...idCheckOpts,
+                      expectedEmail: account.email,
+                      expectedUserDataDir: res.runningUserDataDir ?? plan.runningUserDataDir,
+                      expectedExePath: res.activeExePath ?? plan.activeExePath,
+                      excludedInstances: res.preRestartInstances ?? plan.preRestartInstances
+                    });
+                    return Boolean(
+                      recheck.status === 'verified'
+                      && Number(recheck.instance?.lsPid || 0) === Number(verifiedDesktopInstance?.lsPid || 0)
+                    );
+                  }
+                }
+              : {}),
             customExecutablePaths: cfg.customExecutablePaths,
             prompt: cfg.autoResumePrompt,
             targetClient: String(res?.target || target)
@@ -1904,7 +2693,7 @@ function createAntigravityManagerService(options) {
             autoSwitchPaused: true
           });
         }
-        rollbackStateDirty = true;
+        syncHubOnFinish = true;
         (logger.error || console.error)(`[antigravity-manager] ${finalError}`);
         return {
           ok: false,
@@ -1916,11 +2705,122 @@ function createAntigravityManagerService(options) {
           autoSwitchPaused: wasAutoSwitchEnabled
         };
       }
-      return { ok: false, error: errMsg };
+
+      // Structured desktop precheck / close / write / launch failure handling
+      const errCode = String(errObj?.code || '');
+      const errStage = String(errObj?.stage || '');
+      if (errCode === 'STORE_SAVE_FAILED') {
+        pauseAutoSwitchForSwitchOutcome(opId, 'write_failed', 'store_save_failed');
+        setSanitizedSwitchResult({
+          opId,
+          status: 'write_failed',
+          stage: 'verify',
+          target: 'classic',
+          targetAccountId: account.id,
+          actualAccountId: null,
+          actualAccountUnimported: false,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode: 'store_save_failed',
+          canReverify: true,
+          canRestore: false,
+          willRestartOnRestore: false,
+          desktopLaunched: true,
+          autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+          isAutoSwitch: Boolean(switchOpts?.isAutoSwitch),
+          updatedAtMs: nowMsFn()
+        });
+        return { ok: false, opId, status: 'write_failed', stage: 'verify', reasonCode: 'store_save_failed', error: errMsg };
+      }
+
+      if (errStage === 'precheck' || errCode === 'UNIFIED_KEYRING_NOT_FOUND' || errCode === 'KEYRING_UNAVAILABLE') {
+        if (activeSwitchContext && !activeSwitchContext.writeSettled && activeSwitchContext.opId === opId) {
+          activeSwitchContext = null;
+        }
+        const reasonCode = errCode === 'UNIFIED_KEYRING_NOT_FOUND' ? 'unified_login_required' : 'keyring_unavailable';
+        pauseAutoSwitchForSwitchOutcome(opId, 'backup_blocked', reasonCode);
+        setSanitizedSwitchResult({
+          opId,
+          status: 'backup_blocked',
+          stage: 'precheck',
+          target: 'classic',
+          targetAccountId: account.id,
+          actualAccountId: null,
+          actualAccountUnimported: false,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode,
+          canReverify: false,
+          canRestore: Boolean(activeSwitchContext && activeSwitchContext.originalIdentity.status === 'logged_in'),
+          willRestartOnRestore: false,
+          desktopLaunched: true,
+          autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+          isAutoSwitch: Boolean(switchOpts?.isAutoSwitch),
+          updatedAtMs: nowMsFn()
+        });
+        return { ok: false, opId, status: 'backup_blocked', stage: 'precheck', reasonCode, error: errMsg };
+      }
+
+      if (errCode === 'PROCESS_CLOSE_UNCONFIRMED' || errCode === 'EXTERNAL_CREDENTIAL_CHANGE_ON_CLOSE' || errStage === 'write' || errStage === 'launch') {
+        const failStatus = errStage === 'launch' ? 'launch_failed' : 'write_failed';
+        const reasonCode = errCode === 'PROCESS_CLOSE_UNCONFIRMED'
+          ? 'close_unconfirmed'
+          : (errCode === 'EXTERNAL_CREDENTIAL_CHANGE_ON_CLOSE'
+              ? (String(errObj?.reasonCode || 'external_change_on_close'))
+              : (errStage === 'launch' ? 'spawn_error' : 'credential_write_failed'));
+        if (errCode === 'PROCESS_CLOSE_UNCONFIRMED' && activeSwitchContext?.opId === opId && !activeSwitchContext.writeSettled) {
+          // Old window is still running and zero writes occurred; clean incomplete snapshot
+          activeSwitchContext = null;
+        }
+        const desktopLaunched = errCode === 'PROCESS_CLOSE_UNCONFIRMED';
+        const canRestore = Boolean(
+          activeSwitchContext
+          && activeSwitchContext.writeSettled
+          && activeSwitchContext.originalIdentity.status === 'logged_in'
+        );
+        pauseAutoSwitchForSwitchOutcome(opId, failStatus, reasonCode);
+        setSanitizedSwitchResult({
+          opId,
+          status: failStatus,
+          stage: errStage === 'launch' ? 'launch' : (errCode === 'PROCESS_CLOSE_UNCONFIRMED' ? 'close' : 'write'),
+          target: 'classic',
+          targetAccountId: account.id,
+          actualAccountId: null,
+          actualAccountUnimported: false,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode,
+          canReverify: false,
+          canRestore,
+          willRestartOnRestore: Boolean(canRestore && (desktopLaunched || activeSwitchContext?.wasRunningBeforeSwitch)),
+          desktopLaunched,
+          autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+          isAutoSwitch: Boolean(switchOpts?.isAutoSwitch),
+          updatedAtMs: nowMsFn()
+        });
+        return {
+          ok: false,
+          opId,
+          status: failStatus,
+          stage: errStage === 'launch' ? 'launch' : 'write',
+          reasonCode,
+          canRestore,
+          desktopLaunched,
+          error: errMsg
+        };
+      }
+
+      if (activeSwitchContext?.opId === opId && !activeSwitchContext.writeSettled) {
+        activeSwitchContext = null;
+      }
+      return { ok: false, opId, error: errMsg };
     } finally {
       switching = false;
       switchingAccountId = null;
-      notifyStateChanged(switchedOk || rollbackStateDirty);
+      if (ownsOpLock && currentOperation?.opId === opId) {
+        currentOperation = null;
+      }
+      notifyStateChanged(syncHubOnFinish);
     }
   }
 
@@ -1928,6 +2828,9 @@ function createAntigravityManagerService(options) {
    * @param {string} [targetClient]
    */
   async function switchBestAccount(targetClient) {
+    if (isSwitchOperationBusy()) return { ok: false, status: 'busy', error: 'Account switch already in progress' };
+    if (isWarmupInFlight()) return { ok: false, status: 'busy', error: 'Quota kick is already in progress' };
+
     const cfg = store.getConfig();
     const target = targetClient || cfg.defaultSwitchTarget || 'auto';
     const active = store.getActiveAccounts();
@@ -1953,6 +2856,641 @@ function createAntigravityManagerService(options) {
     }
     if (!best) return { ok: false, error: 'No eligible active account found' };
     return await switchAccountTo(best.id, target);
+  }
+
+  /**
+   * Read-only re-verification of the retained Classic desktop window after the user completes
+   * browser OAuth or waits for slow cold-start readiness. Invalidates the old restore snapshot
+   * once target B (or a third account C) is confirmed active.
+   *
+   * @param {string} [requestedOpId]
+   */
+  async function reverifySwitch(requestedOpId) {
+    if (isSwitchOperationBusy()) return { ok: false, status: 'busy', error: 'Account switch already in progress' };
+    if (isWarmupInFlight()) return { ok: false, status: 'busy', error: 'Quota kick is already in progress' };
+
+    const ctx = activeSwitchContext;
+    const reqId = typeof requestedOpId === 'string' ? requestedOpId.trim() : '';
+    if (!ctx || (reqId && reqId !== ctx.opId)) {
+      return {
+        ok: false,
+        status: 'expired',
+        reasonCode: 'stale_operation',
+        error: 'The previous switch operation is no longer active'
+      };
+    }
+
+    const opController = new AbortController();
+    currentOperation = {
+      opId: ctx.opId,
+      kind: 'reverify',
+      controller: opController
+    };
+    notifyStateChanged(false);
+    let syncHubOnFinish = false;
+
+    try {
+      const account = store.getAccount(ctx.targetAccountId);
+      if (!account) {
+        activeSwitchContext = null;
+        clearPausedSwitchOutcome();
+        return { ok: false, status: 'expired', reasonCode: 'target_account_deleted', error: 'Target account no longer exists' };
+      }
+
+      const idOpts = buildIdentityVerifyBaseOpts(ctx.credDeps, opController.signal);
+      const outcome = await identityVerifier.inspectCurrent({
+        ...idOpts,
+        expectedEmail: ctx.targetEmail,
+        expectedUserDataDir: ctx.userDataDir,
+        expectedExePath: ctx.exePath,
+        excludedInstances: ctx.preRestartInstances
+      });
+
+      if (stopped) {
+        return { ok: false, opId: ctx.opId, status: 'unconfirmed', reasonCode: 'stopped', error: 'Service stopped' };
+      }
+
+      if (outcome.status === 'verified') {
+        commitVerifiedSwitchOnce({
+          opId: ctx.opId,
+          slot: ctx.targetSlot,
+          account,
+          syncAgyCli: ctx.syncAgyCli,
+          agyCliFilesSynced: ctx.agyCliFilesSynced,
+          isAutoSwitch: ctx.isAutoSwitch
+        });
+        syncHubOnFinish = true;
+        return {
+          ok: true,
+          opId: ctx.opId,
+          status: 'verified',
+          accountId: account.id
+        };
+      }
+
+      if (outcome.status === 'wrong_account' && outcome.actualEmail) {
+        ctx.launchedInstance = outcome.instance || ctx.launchedInstance;
+        ctx.desktopLaunched = true;
+        const matchedActual = store.findAccountByEmail(outcome.actualEmail);
+        const isOriginalA = Boolean(ctx.originalIdentity.email && outcome.actualEmail === ctx.originalIdentity.email);
+
+        if (!isOriginalA) {
+          // User signed into a third account C in the retained window: old restore to A is now superseded!
+          store.commitActiveSwitch({
+            slot: 'classic',
+            accountId: matchedActual?.id || null,
+            syncAgyCli: false,
+            touchLastUsed: Boolean(matchedActual?.id),
+            nowSec: nowSecFn()
+          });
+          activeSwitchContext = null;
+          clearPausedSwitchOutcome();
+          syncHubOnFinish = true;
+          setSanitizedSwitchResult({
+            opId: ctx.opId,
+            status: 'wrong_account',
+            stage: 'verify',
+            target: 'classic',
+            targetAccountId: account.id,
+            actualAccountId: matchedActual?.id || null,
+            actualAccountUnimported: !matchedActual,
+            restoredAccountId: null,
+            restoredUnimported: false,
+            reasonCode: 'signed_in_third_account',
+            canReverify: false,
+            canRestore: false,
+            willRestartOnRestore: false,
+            desktopLaunched: true,
+            autoSwitchPaused: false,
+            isAutoSwitch: ctx.isAutoSwitch,
+            updatedAtMs: nowMsFn()
+          });
+          return {
+            ok: false,
+            opId: ctx.opId,
+            status: 'wrong_account',
+            reasonCode: 'signed_in_third_account',
+            restoreInvalidated: true,
+            error: describeSwitchFailureMessage('wrong_account', 'signed_in_third_account')
+          };
+        }
+
+        const canRestore = ctx.originalIdentity.status === 'logged_in';
+        setSanitizedSwitchResult({
+          opId: ctx.opId,
+          status: 'wrong_account',
+          stage: 'verify',
+          target: 'classic',
+          targetAccountId: account.id,
+          actualAccountId: matchedActual?.id || null,
+          actualAccountUnimported: !matchedActual,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode: 'account_mismatch',
+          canReverify: true,
+          canRestore,
+          willRestartOnRestore: canRestore,
+          desktopLaunched: true,
+          autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+          isAutoSwitch: ctx.isAutoSwitch,
+          updatedAtMs: nowMsFn()
+        });
+        return {
+          ok: false,
+          opId: ctx.opId,
+          status: 'wrong_account',
+          reasonCode: 'account_mismatch',
+          canReverify: true,
+          canRestore,
+          error: describeSwitchFailureMessage('wrong_account', 'account_mismatch')
+        };
+      }
+
+      const nextStatus = outcome.status === 'needs_login' ? 'needs_login' : 'unconfirmed';
+      const desktopLaunched = outcome.status !== 'not_running';
+      ctx.desktopLaunched = desktopLaunched;
+      if (outcome.instance) ctx.launchedInstance = outcome.instance;
+      const canRestore = ctx.originalIdentity.status === 'logged_in';
+      const reasonCode = outcome.reasonCode || nextStatus;
+      setSanitizedSwitchResult({
+        opId: ctx.opId,
+        status: nextStatus,
+        stage: 'verify',
+        target: 'classic',
+        targetAccountId: account.id,
+        actualAccountId: null,
+        actualAccountUnimported: false,
+        restoredAccountId: null,
+        restoredUnimported: false,
+        reasonCode,
+        canReverify: true,
+        canRestore,
+        willRestartOnRestore: Boolean(canRestore && (desktopLaunched || ctx.wasRunningBeforeSwitch)),
+        desktopLaunched,
+        autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+        isAutoSwitch: ctx.isAutoSwitch,
+        updatedAtMs: nowMsFn()
+      });
+      return {
+        ok: false,
+        opId: ctx.opId,
+        status: nextStatus,
+        reasonCode,
+        canReverify: true,
+        canRestore,
+        error: describeSwitchFailureMessage(nextStatus, reasonCode)
+      };
+    } finally {
+      if (currentOperation?.opId === ctx.opId && currentOperation.kind === 'reverify') {
+        currentOperation = null;
+      }
+      notifyStateChanged(syncHubOnFinish);
+    }
+  }
+
+  /**
+   * User-triggered one-click restore of the pre-switch desktop account (including unimported accounts
+   * without adding them to the Token Monitor account pool). Re-verifies current desktop identity and
+   * checks for external credential changes before writing back, then verifies account A after restart.
+   *
+   * @param {string} [requestedOpId]
+   */
+  async function restorePreviousAccount(requestedOpId) {
+    if (isSwitchOperationBusy()) return { ok: false, status: 'busy', error: 'Account switch already in progress' };
+    if (isWarmupInFlight()) return { ok: false, status: 'busy', error: 'Quota kick is already in progress' };
+
+    const ctx = activeSwitchContext;
+    const reqId = typeof requestedOpId === 'string' ? requestedOpId.trim() : '';
+    if (!ctx || (reqId && reqId !== ctx.opId)) {
+      return {
+        ok: false,
+        status: 'expired',
+        reasonCode: 'stale_operation',
+        error: 'The restore snapshot is no longer active'
+      };
+    }
+    if (ctx.originalIdentity.status !== 'logged_in') {
+      return {
+        ok: false,
+        opId: ctx.opId,
+        status: 'restore_failed',
+        reasonCode: 'no_original_login',
+        error: 'No previous logged-in account existed before this switch'
+      };
+    }
+    if (!ctx.writeSettled) {
+      return {
+        ok: false,
+        opId: ctx.opId,
+        status: 'restore_failed',
+        reasonCode: 'writes_not_settled',
+        error: 'Previous credential writes have not settled yet'
+      };
+    }
+
+    const opController = new AbortController();
+    currentOperation = {
+      opId: ctx.opId,
+      kind: 'restore',
+      controller: opController
+    };
+    notifyStateChanged(false);
+    let syncHubOnFinish = false;
+
+    try {
+      const pmApi = ctx.credDeps.processManager || processManager;
+      const idOpts = buildIdentityVerifyBaseOpts(ctx.credDeps, opController.signal);
+      const liveNow = await identityVerifier.inspectCurrent({
+        ...idOpts,
+        expectedUserDataDir: ctx.userDataDir,
+        expectedExePath: ctx.exePath
+      });
+
+      if (liveNow.status === 'unconfirmed' && liveNow.reasonCode === 'ambiguous_instances') {
+        setSanitizedSwitchResult({
+          opId: ctx.opId,
+          status: 'restore_failed',
+          stage: 'restore',
+          target: 'classic',
+          targetAccountId: ctx.targetAccountId,
+          actualAccountId: null,
+          actualAccountUnimported: false,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode: 'ambiguous_instances',
+          canReverify: true,
+          canRestore: true,
+          willRestartOnRestore: true,
+          desktopLaunched: true,
+          autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+          isAutoSwitch: ctx.isAutoSwitch,
+          updatedAtMs: nowMsFn()
+        });
+        return {
+          ok: false,
+          opId: ctx.opId,
+          status: 'restore_failed',
+          reasonCode: 'ambiguous_instances',
+          error: describeSwitchFailureMessage('restore_failed', 'ambiguous_instances')
+        };
+      }
+
+      // If user already completed browser login to target B (or third account C), invalidate stale restore!
+      if (liveNow.status === 'logged_in' && liveNow.email) {
+        if (liveNow.email === ctx.targetEmail) {
+          const targetAcc = store.getAccount(ctx.targetAccountId);
+          if (targetAcc) {
+            commitVerifiedSwitchOnce({
+              opId: ctx.opId,
+              slot: ctx.targetSlot,
+              account: targetAcc,
+              syncAgyCli: ctx.syncAgyCli,
+              agyCliFilesSynced: ctx.agyCliFilesSynced,
+              isAutoSwitch: ctx.isAutoSwitch
+            });
+            syncHubOnFinish = true;
+          } else {
+            activeSwitchContext = null;
+            clearPausedSwitchOutcome();
+          }
+          return {
+            ok: false,
+            opId: ctx.opId,
+            status: 'verified',
+            restoreInvalidated: true,
+            reasonCode: 'already_logged_into_target',
+            error: 'Target account is already signed in; stale restore request was cancelled.'
+          };
+        }
+
+        if (ctx.originalIdentity.email && liveNow.email !== ctx.originalIdentity.email) {
+          const thirdPooled = store.findAccountByEmail(liveNow.email);
+          store.commitActiveSwitch({
+            slot: 'classic',
+            accountId: thirdPooled?.id || null,
+            syncAgyCli: false,
+            touchLastUsed: Boolean(thirdPooled?.id),
+            nowSec: nowSecFn()
+          });
+          activeSwitchContext = null;
+          clearPausedSwitchOutcome();
+          syncHubOnFinish = true;
+          setSanitizedSwitchResult({
+            opId: ctx.opId,
+            status: 'restore_failed',
+            stage: 'restore',
+            target: 'classic',
+            targetAccountId: ctx.targetAccountId,
+            actualAccountId: thirdPooled?.id || null,
+            actualAccountUnimported: !thirdPooled,
+            restoredAccountId: null,
+            restoredUnimported: false,
+            reasonCode: 'external_account_active',
+            canReverify: false,
+            canRestore: false,
+            willRestartOnRestore: false,
+            desktopLaunched: true,
+            autoSwitchPaused: false,
+            isAutoSwitch: ctx.isAutoSwitch,
+            updatedAtMs: nowMsFn()
+          });
+          return {
+            ok: false,
+            opId: ctx.opId,
+            status: 'restore_failed',
+            restoreInvalidated: true,
+            reasonCode: 'external_account_active',
+            error: describeSwitchFailureMessage('restore_failed', 'external_account_active')
+          };
+        }
+      }
+
+      const restoreInspection = await desktopSwitchSnapshot.inspectSnapshotForRestoreAsync(ctx.snapshot, ctx.credDeps);
+
+      // Fast path: A is ALREADY signed in validly and local credentials already match A -> confirm without restarting!
+      if (
+        liveNow.status === 'logged_in'
+        && ctx.originalIdentity.email
+        && liveNow.email === ctx.originalIdentity.email
+        && restoreInspection.alreadyMatchesOriginal
+      ) {
+        const importedA = store.findAccountByEmail(ctx.originalIdentity.email);
+        store.commitActiveSwitch({
+          slot: 'classic',
+          accountId: importedA?.id || null,
+          syncAgyCli: Boolean(ctx.syncAgyCli && importedA?.id),
+          touchLastUsed: false
+        });
+        activeSwitchContext = null;
+        clearPausedSwitchOutcome();
+        syncHubOnFinish = true;
+        setSanitizedSwitchResult({
+          opId: ctx.opId,
+          status: 'restored',
+          stage: 'restore',
+          target: 'classic',
+          targetAccountId: ctx.targetAccountId,
+          actualAccountId: importedA?.id || null,
+          actualAccountUnimported: !importedA,
+          restoredAccountId: importedA?.id || null,
+          restoredUnimported: !importedA,
+          reasonCode: '',
+          canReverify: false,
+          canRestore: false,
+          willRestartOnRestore: false,
+          desktopLaunched: true,
+          autoSwitchPaused: false,
+          isAutoSwitch: ctx.isAutoSwitch,
+          updatedAtMs: nowMsFn()
+        });
+        return {
+          ok: true,
+          opId: ctx.opId,
+          status: 'restored',
+          restoredAccountId: importedA?.id || null,
+          restoredUnimported: !importedA
+        };
+      }
+
+      if (!restoreInspection.canRestore) {
+        setSanitizedSwitchResult({
+          opId: ctx.opId,
+          status: 'restore_failed',
+          stage: 'restore',
+          target: 'classic',
+          targetAccountId: ctx.targetAccountId,
+          actualAccountId: null,
+          actualAccountUnimported: false,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode: 'external_modification_conflict',
+          canReverify: liveNow.status !== 'not_running',
+          canRestore: false,
+          willRestartOnRestore: false,
+          desktopLaunched: liveNow.status !== 'not_running',
+          autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+          isAutoSwitch: ctx.isAutoSwitch,
+          updatedAtMs: nowMsFn()
+        });
+        return {
+          ok: false,
+          opId: ctx.opId,
+          status: 'restore_failed',
+          reasonCode: 'external_modification_conflict',
+          conflicts: restoreInspection.conflicts,
+          error: describeSwitchFailureMessage('restore_failed', 'external_modification_conflict')
+        };
+      }
+
+      // Close running target Classic window cleanly before restoring credentials
+      const procsBeforeRestore = typeof pmApi.listProcessesAsync === 'function'
+        ? await pmApi.listProcessesAsync(ctx.credDeps)
+        : (typeof pmApi.listProcesses === 'function' ? pmApi.listProcesses(ctx.credDeps) : []);
+      const preRestoreInstances = typeof pmApi.describeDesktopInstances === 'function'
+        ? pmApi.describeDesktopInstances('classic', procsBeforeRestore, { platform: ctx.credDeps.platform || process.platform }).instances
+        : (liveNow.instance ? [liveNow.instance] : []);
+      const wasRunningForRestore = liveNow.status !== 'not_running' || preRestoreInstances.length > 0;
+      if (wasRunningForRestore) {
+        const instanceToClose = liveNow.instance || ctx.launchedInstance || (preRestoreInstances.length === 1 ? preRestoreInstances[0] : null);
+        await pmApi.closeAntigravity(20, 'classic', {
+          ...ctx.credDeps,
+          ...(instanceToClose ? { targetInstance: instanceToClose } : {})
+        });
+      }
+
+      const writeBack = await desktopSwitchSnapshot.restoreDesktopSwitchSnapshotAsync(ctx.snapshot, ctx.credDeps);
+      if (!writeBack.ok) {
+        setSanitizedSwitchResult({
+          opId: ctx.opId,
+          status: 'restore_failed',
+          stage: 'restore',
+          target: 'classic',
+          targetAccountId: ctx.targetAccountId,
+          actualAccountId: null,
+          actualAccountUnimported: false,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode: 'restore_write_failed',
+          canReverify: false,
+          canRestore: true,
+          willRestartOnRestore: Boolean(ctx.wasRunningBeforeSwitch || wasRunningForRestore),
+          desktopLaunched: false,
+          autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+          isAutoSwitch: ctx.isAutoSwitch,
+          updatedAtMs: nowMsFn()
+        });
+        return {
+          ok: false,
+          opId: ctx.opId,
+          status: 'restore_failed',
+          reasonCode: 'restore_write_failed',
+          error: writeBack.error || describeSwitchFailureMessage('restore_failed', 'restore_write_failed')
+        };
+      }
+
+      const shouldRelaunchAfterRestore = Boolean(ctx.wasRunningBeforeSwitch || wasRunningForRestore);
+      if (shouldRelaunchAfterRestore && ctx.exePath) {
+        const restoreLaunchHandle = pmApi.startAntigravity('classic', ctx.exePath, ctx.restartArgs, ctx.credDeps) || null;
+        if (ctx.originalIdentity.email) {
+          const verifyA = await identityVerifier.waitForTarget({
+            ...idOpts,
+            expectedEmail: ctx.originalIdentity.email,
+            expectedUserDataDir: ctx.userDataDir,
+            expectedExePath: ctx.exePath,
+            excludedInstances: preRestoreInstances,
+            launchHandle: restoreLaunchHandle,
+            timeoutMs: DESKTOP_COLD_START_VERIFY_TIMEOUT_MS,
+            pollIntervalMs: DESKTOP_VERIFY_POLL_INTERVAL_MS
+          });
+
+          if (verifyA.status !== 'verified') {
+            const reasonCode = verifyA.status === 'needs_login'
+              ? 'original_grant_expired_needs_official_login'
+              : (verifyA.reasonCode || verifyA.status);
+            if (verifyA.status === 'needs_login') {
+              // Local files/keyring/DB are now back on A, so wipe temporary snapshot and prompt official sign-in
+              const importedA = store.findAccountByEmail(ctx.originalIdentity.email);
+              store.commitActiveSwitch({
+                slot: 'classic',
+                accountId: importedA?.id || null,
+                syncAgyCli: false,
+                touchLastUsed: false
+              });
+              activeSwitchContext = null;
+              syncHubOnFinish = true;
+            }
+            setSanitizedSwitchResult({
+              opId: ctx.opId,
+              status: 'restore_failed',
+              stage: 'restore',
+              target: 'classic',
+              targetAccountId: ctx.targetAccountId,
+              actualAccountId: null,
+              actualAccountUnimported: false,
+              restoredAccountId: null,
+              restoredUnimported: false,
+              reasonCode,
+              canReverify: false,
+              canRestore: Boolean(activeSwitchContext),
+              willRestartOnRestore: Boolean(activeSwitchContext),
+              desktopLaunched: verifyA.status !== 'launch_failed',
+              autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+              isAutoSwitch: ctx.isAutoSwitch,
+              updatedAtMs: nowMsFn()
+            });
+            return {
+              ok: false,
+              opId: ctx.opId,
+              status: 'restore_failed',
+              reasonCode,
+              error: describeSwitchFailureMessage('restore_failed', reasonCode)
+            };
+          }
+        }
+      }
+
+      const importedA = ctx.originalIdentity.email
+        ? store.findAccountByEmail(ctx.originalIdentity.email)
+        : null;
+      store.commitActiveSwitch({
+        slot: 'classic',
+        accountId: importedA?.id || null,
+        syncAgyCli: Boolean(ctx.syncAgyCli && importedA?.id),
+        touchLastUsed: false
+      });
+      activeSwitchContext = null;
+      clearPausedSwitchOutcome();
+      syncHubOnFinish = true;
+      setSanitizedSwitchResult({
+        opId: ctx.opId,
+        status: 'restored',
+        stage: 'restore',
+        target: 'classic',
+        targetAccountId: ctx.targetAccountId,
+        actualAccountId: importedA?.id || null,
+        actualAccountUnimported: !importedA,
+        restoredAccountId: importedA?.id || null,
+        restoredUnimported: !importedA,
+        reasonCode: '',
+        canReverify: false,
+        canRestore: false,
+        willRestartOnRestore: false,
+        desktopLaunched: shouldRelaunchAfterRestore,
+        autoSwitchPaused: false,
+        isAutoSwitch: ctx.isAutoSwitch,
+        updatedAtMs: nowMsFn()
+      });
+      return {
+        ok: true,
+        opId: ctx.opId,
+        status: 'restored',
+        restoredAccountId: importedA?.id || null,
+        restoredUnimported: !importedA
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const reasonCode = /** @type {any} */ (err)?.code === 'PROCESS_CLOSE_UNCONFIRMED'
+        ? 'close_unconfirmed'
+        : 'restore_exception';
+      setSanitizedSwitchResult({
+        opId: ctx.opId,
+        status: 'restore_failed',
+        stage: 'restore',
+        target: 'classic',
+        targetAccountId: ctx.targetAccountId,
+        actualAccountId: null,
+        actualAccountUnimported: false,
+        restoredAccountId: null,
+        restoredUnimported: false,
+        reasonCode,
+        canReverify: false,
+        canRestore: Boolean(activeSwitchContext),
+        willRestartOnRestore: true,
+        desktopLaunched: reasonCode === 'close_unconfirmed',
+        autoSwitchPaused: Boolean(store.getConfig().autoSwitchEnabled),
+        isAutoSwitch: ctx.isAutoSwitch,
+        updatedAtMs: nowMsFn()
+      });
+      return {
+        ok: false,
+        opId: ctx.opId,
+        status: 'restore_failed',
+        reasonCode,
+        error: errMsg
+      };
+    } finally {
+      if (currentOperation?.opId === ctx.opId && currentOperation.kind === 'restore') {
+        currentOperation = null;
+      }
+      notifyStateChanged(syncHubOnFinish);
+    }
+  }
+
+  /**
+   * Explicitly dismiss a non-pending switch result banner (or abandon a retained restore snapshot
+   * when `discardRestore === true` is explicitly confirmed).
+   *
+   * @param {{ opId?: string, discardRestore?: boolean }} [opts]
+   */
+  function dismissSwitchResult(opts = {}) {
+    if (!switchResultState) return { ok: true };
+    const reqId = typeof opts?.opId === 'string' ? opts.opId.trim() : '';
+    if (reqId && switchResultState.opId && reqId !== switchResultState.opId) {
+      return { ok: false, status: 'expired', error: 'Operation ID mismatch' };
+    }
+    if (activeSwitchContext && !opts?.discardRestore) {
+      // Never wipe a restorable snapshot on passive UI close; require explicit discardRestore
+      return { ok: false, reasonCode: 'restore_still_available' };
+    }
+    if (opts?.discardRestore) {
+      activeSwitchContext = null;
+    }
+    switchResultState = null;
+    if (!activeSwitchContext) {
+      clearPausedSwitchOutcome();
+    }
+    notifyStateChanged(false);
+    return { ok: true };
   }
 
   /**
@@ -2030,9 +3568,25 @@ function createAntigravityManagerService(options) {
         inconsistentTargets: [...credentialInconsistency.inconsistentTargets]
       };
     }
-    if (stopped || autoSwitchInFlight || switching || isWarmupInFlight()) {
+    if (isAutoSwitchPausedByPendingSwitch()) {
+      return {
+        ok: false,
+        skipped: 'switch_paused',
+        status: pausedSwitchState?.status || 'unconfirmed'
+      };
+    }
+    if (stopped || isSwitchOperationBusy() || isWarmupInFlight()) {
       return { ok: false, skipped: 'busy' };
     }
+    const autoOp = {
+      opId: nextOperationId(),
+      controller: new AbortController()
+    };
+    currentOperation = {
+      opId: autoOp.opId,
+      kind: 'auto',
+      controller: autoOp.controller
+    };
     autoSwitchInFlight = true;
     pendingAutoSwitchLimits = null;
     busyDeferralStartedAtMs = 0;
@@ -2064,8 +3618,70 @@ function createAntigravityManagerService(options) {
       evalRes.sourceDetail,
       activeClients
     );
+    const syncAgyCliForAuto = evalRes.sourceDetail === 'cli';
 
     try {
+      // Pre-flight identity & backup check BEFORE refreshing pool quotas when targeting Classic desktop!
+      /** @type {Awaited<ReturnType<typeof switcher.resolveSwitchPlanAsync>> | null} */
+      let prePlan = null;
+      /** @type {Awaited<ReturnType<typeof prepareProtectedDesktopContextAsync>> | null} */
+      let preDesktopCtx = null;
+      if (hasDesktopProtectionScope) {
+        const preDeps = {
+          nowSec: nowSecFn,
+          ...(options.switcherDeps || {}),
+          fetch: options.fetch,
+          signal: autoOp.controller.signal,
+          customExecutablePaths: initialCfg.customExecutablePaths,
+          ...(syncAgyCliForAuto ? { syncAgyCli: true } : {})
+        };
+        prePlan = await switcher.resolveSwitchPlanAsync({
+          targetClient,
+          forceRestart: false,
+          deps: preDeps
+        });
+        if (prePlan.kind === 'desktop' && !prePlan.isIde) {
+          preDesktopCtx = await prepareProtectedDesktopContextAsync({
+            plan: prePlan,
+            syncAgyCli: syncAgyCliForAuto,
+            signal: autoOp.controller.signal
+          });
+          if (!preDesktopCtx.ok) {
+            const reasonCode = preDesktopCtx.reasonCode || 'backup_blocked';
+            pauseAutoSwitchForSwitchOutcome(autoOp.opId, 'backup_blocked', reasonCode);
+            setSanitizedSwitchResult({
+              opId: autoOp.opId,
+              status: 'backup_blocked',
+              stage: 'precheck',
+              target: prePlan.activeSlot,
+              targetAccountId: null,
+              actualAccountId: null,
+              actualAccountUnimported: false,
+              restoredAccountId: null,
+              restoredUnimported: false,
+              reasonCode,
+              canReverify: false,
+              canRestore: Boolean(activeSwitchContext && activeSwitchContext.originalIdentity.status === 'logged_in'),
+              willRestartOnRestore: Boolean(activeSwitchContext && prePlan.running),
+              desktopLaunched: Boolean(prePlan.running),
+              autoSwitchPaused: true,
+              isAutoSwitch: true,
+              updatedAtMs: nowMsFn()
+            });
+            // Per checklist Section V: on backup_blocked in runAutoSwitchFlow, update in-memory state ONLY
+            // and notifyStateChanged(false), skipping history writes, onAutoSwitchCompleted, and Hub sync!
+            return {
+              ok: false,
+              opId: autoOp.opId,
+              status: 'backup_blocked',
+              stage: 'precheck',
+              reasonCode,
+              error: preDesktopCtx.error
+            };
+          }
+        }
+      }
+
       if (scheduler.isRefreshing()) {
         await waitForActiveRefresh();
       } else {
@@ -2162,10 +3778,17 @@ function createAntigravityManagerService(options) {
       /** @type {any} */
       const switchRes = await switchAccountTo(best.id, targetClient, {
         isAutoSwitch: true,
-        syncAgyCli: evalRes.sourceDetail === 'cli',
+        syncAgyCli: syncAgyCliForAuto,
         forceRestart: shouldEscalateHotSwitch,
-        triggeredFromEmail: evalRes.accountEmail || ''
+        triggeredFromEmail: evalRes.accountEmail || '',
+        triggerLabel: evalRes.triggerLabel || '',
+        _sharedOp: autoOp,
+        ...(prePlan && !shouldEscalateHotSwitch ? { _preparedPlan: prePlan } : {}),
+        ...(preDesktopCtx?.ok ? { _preparedDesktopCtx: preDesktopCtx } : {})
       });
+      if (switchRes?.status === 'backup_blocked') {
+        return { ...switchRes, account: best };
+      }
       if (switchRes?.ok) {
         manualAck = null;
       }
@@ -2177,6 +3800,9 @@ function createAntigravityManagerService(options) {
         mode: String(switchRes?.mode || ''),
         triggerLabel: evalRes.triggerLabel,
         ok: Boolean(switchRes?.ok),
+        ...(typeof switchRes?.status === 'string' && switchRes.status ? { status: switchRes.status } : {}),
+        ...(typeof switchRes?.reasonCode === 'string' && switchRes.reasonCode ? { reasonCode: switchRes.reasonCode } : {}),
+        ...(switchRes?.autoSwitchPaused ? { autoSwitchPaused: true } : {}),
         resumedCount: Number(switchRes?.resumedCount || 0),
         resumedConversations: Array.isArray(switchRes?.resumedConversations) ? switchRes.resumedConversations : [],
         ...(switchRes?.resumeError ? { resumeError: String(switchRes.resumeError) } : {}),
@@ -2209,6 +3835,9 @@ function createAntigravityManagerService(options) {
       return { ok: false, error: errMsg, lastAutoSwitch: errRecord };
     } finally {
       autoSwitchInFlight = false;
+      if (currentOperation?.opId === autoOp.opId) {
+        currentOperation = null;
+      }
       notifyStateChanged(false);
     }
   }
@@ -2341,6 +3970,15 @@ function createAntigravityManagerService(options) {
         inconsistentTargets: [...credentialInconsistency.inconsistentTargets]
       };
     }
+    if (isAutoSwitchPausedByPendingSwitch()) {
+      pendingAutoSwitchLimits = null;
+      busyDeferralStartedAtMs = 0;
+      return {
+        triggered: false,
+        skipped: 'switch_paused',
+        status: pausedSwitchState?.status || 'unconfirmed'
+      };
+    }
     const cfg = store.getConfig();
     if (!cfg.autoSwitchEnabled) {
       pendingAutoSwitchLimits = null;
@@ -2354,7 +3992,7 @@ function createAntigravityManagerService(options) {
       busyDeferralStartedAtMs = 0;
       return { triggered: false, skipped: 'within_quota' };
     }
-    if (autoSwitchInFlight || switching || isWarmupInFlight()) {
+    if (isSwitchOperationBusy() || isWarmupInFlight()) {
       return { triggered: true, skipped: 'in_flight' };
     }
     const now = nowMsFn();
@@ -2417,6 +4055,12 @@ function createAntigravityManagerService(options) {
       : options.isLocalAntigravityBusy?.() === true;
     const previouslyBusy = wasLocalAntigravityBusy;
     wasLocalAntigravityBusy = isNowBusy;
+
+    if (isAutoSwitchPausedByPendingSwitch() || credentialInconsistency) {
+      pendingAutoSwitchLimits = null;
+      busyDeferralStartedAtMs = 0;
+      return null;
+    }
 
     if (!isNowBusy && pendingAutoSwitchLimits) {
       const queued = pendingAutoSwitchLimits;
@@ -2568,12 +4212,70 @@ function createAntigravityManagerService(options) {
     };
   }
 
+  async function verifyStartupDesktopReadinessAsync() {
+    if (stopped || !hasDesktopProtectionScope || !store.getConfig().autoSwitchEnabled) return;
+    if (isSwitchOperationBusy() || isAutoSwitchPausedByPendingSwitch()) return;
+    try {
+      const cfg = store.getConfig();
+      const preDeps = {
+        nowSec: nowSecFn,
+        ...(options.switcherDeps || {}),
+        fetch: options.fetch,
+        customExecutablePaths: cfg.customExecutablePaths
+      };
+      const plan = await switcher.resolveSwitchPlanAsync({
+        targetClient: cfg.defaultSwitchTarget || 'auto',
+        forceRestart: false,
+        deps: preDeps
+      });
+      if (stopped || plan.kind !== 'desktop' || plan.isIde) return;
+      const check = await prepareProtectedDesktopContextAsync({
+        plan,
+        syncAgyCli: false
+      });
+      if (stopped) return;
+      if (!check.ok) {
+        const startupOpId = nextOperationId();
+        const reasonCode = check.reasonCode || 'backup_blocked';
+        pauseAutoSwitchForSwitchOutcome(startupOpId, 'backup_blocked', reasonCode);
+        setSanitizedSwitchResult({
+          opId: startupOpId,
+          status: 'backup_blocked',
+          stage: 'precheck',
+          target: 'classic',
+          targetAccountId: null,
+          actualAccountId: null,
+          actualAccountUnimported: false,
+          restoredAccountId: null,
+          restoredUnimported: false,
+          reasonCode,
+          canReverify: false,
+          canRestore: false,
+          willRestartOnRestore: false,
+          desktopLaunched: Boolean(plan.running),
+          autoSwitchPaused: true,
+          isAutoSwitch: true,
+          updatedAtMs: nowMsFn()
+        });
+        notifyStateChanged(false);
+        return;
+      }
+      if (typeof options.probeLocalLimits === 'function') {
+        scheduleLocalQuotaProbe(AUTO_SWITCH_STARTUP_DELAY_MS, 'startup', true);
+      }
+    } catch (_) {}
+  }
+
   function start() {
     started = true;
     scheduler.start();
     reconcileAutoSwitchMonitor();
-    if (store.getConfig().autoSwitchEnabled && typeof options.probeLocalLimits === 'function') {
-      scheduleLocalQuotaProbe(AUTO_SWITCH_STARTUP_DELAY_MS, 'startup', true);
+    if (store.getConfig().autoSwitchEnabled) {
+      if (hasDesktopProtectionScope) {
+        void verifyStartupDesktopReadinessAsync();
+      } else if (typeof options.probeLocalLimits === 'function') {
+        scheduleLocalQuotaProbe(AUTO_SWITCH_STARTUP_DELAY_MS, 'startup', true);
+      }
     }
     scheduleHubSync();
   }
@@ -2585,6 +4287,13 @@ function createAntigravityManagerService(options) {
     busyDeferralStartedAtMs = 0;
     manualAck = null;
     lastSwitchCompletedAtMs = 0;
+    activeSwitchContext = null;
+    pausedSwitchState = null;
+    switchResultState = null;
+    if (currentOperation) {
+      currentOperation.controller.abort();
+      currentOperation = null;
+    }
     clearAutoSwitchMonitorTimers();
     scheduler.stop();
     resolveRefreshWaiters();
@@ -2628,6 +4337,9 @@ function createAntigravityManagerService(options) {
     exportJson,
     switchAccountTo,
     switchBestAccount,
+    reverifySwitch,
+    restorePreviousAccount,
+    dismissSwitchResult,
     onLocalLimitsUpdated,
     onLocalActivityChanged,
     deleteAccounts,

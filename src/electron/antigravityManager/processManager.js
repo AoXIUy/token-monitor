@@ -189,7 +189,7 @@ function sanitizeRestartArgs(args) {
 const WIN32_PS_LIST_SCRIPT = [
   '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
   '$OutputEncoding = [System.Text.Encoding]::UTF8',
-  'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress'
+  'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress'
 ].join('; ');
 
 const WIN32_PS_REGISTRY_SCRIPT = [
@@ -220,6 +220,26 @@ function execFileTextAsync(execAsyncFn, cmd, args, opts) {
 }
 
 /**
+ * Parse WMI / CIM `CreationDate` (ISO, `/Date(ms)/`, or DMTF `YYYYMMDDHHMMSS.mmmmmm+UUU`) into a numeric token.
+ * @param {unknown} raw
+ * @returns {number}
+ */
+function parseWin32CreationDate(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.trunc(raw);
+  const text = String(raw || '').trim();
+  if (!text) return 0;
+  const msSlash = /^\/Date\((\d+)(?:[+-]\d+)?\)\/$/.exec(text);
+  if (msSlash) return Number(msSlash[1]) || 0;
+  const dmtf = /^(\d{14})(?:\.(\d{1,6}))?/.exec(text);
+  if (dmtf) {
+    const frac = (dmtf[2] || '').padEnd(3, '0').slice(0, 3);
+    return Number(`${dmtf[1]}${frac}`) || 0;
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
  * @param {string} out
  */
 function parseWin32ProcessOutput(out) {
@@ -228,15 +248,69 @@ function parseWin32ProcessOutput(out) {
   const rows = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
   return rows.map((row) => {
     const cmd = String(row?.CommandLine || '');
+    const exePath = String(row?.ExecutablePath || '');
     return {
       pid: Number(row?.ProcessId || 0),
       ppid: Number(row?.ParentProcessId || 0),
+      startTime: parseWin32CreationDate(row?.CreationDate),
       name: String(row?.Name || ''),
-      exePath: String(row?.ExecutablePath || ''),
-      argv0: String(row?.ExecutablePath || row?.Name || ''),
-      args: cmd
+      exePath,
+      realExePath: exePath,
+      argv0: String(exePath || row?.Name || ''),
+      args: cmd,
+      userDataDir: chromiumUserDataDir(cmd)
     };
   }).filter((p) => p.pid > 0 && p.pid !== process.pid);
+}
+
+/**
+ * Parse Linux `/proc/<pid>/stat` for `ppid` (field 4) and `starttime` ticks (field 22).
+ * Handles process `comm` names containing spaces or nested parentheses by splitting at the last `)`.
+ *
+ * @param {string} statText
+ * @returns {{ ppid: number, startTime: number } | null}
+ */
+function parseLinuxProcStat(statText) {
+  const raw = String(statText || '').trim();
+  if (!raw) return null;
+  const closeParen = raw.lastIndexOf(')');
+  if (closeParen < 0) return null;
+  const rest = raw.slice(closeParen + 1).trim();
+  if (!rest) return null;
+  const fields = rest.split(/\s+/);
+  // fields[0] = state (field 3), fields[1] = ppid (field 4), ..., fields[19] = starttime (field 22)
+  if (fields.length < 20) return null;
+  const ppid = Number(fields[1]);
+  const startTime = Number(fields[19]);
+  return {
+    ppid: Number.isSafeInteger(ppid) && ppid >= 0 ? ppid : 0,
+    startTime: Number.isFinite(startTime) && startTime > 0 ? Math.trunc(startTime) : 0
+  };
+}
+
+/**
+ * Parse `ps -eo pid=,ppid=,lstart=` lines on macOS / non-procfs POSIX systems.
+ *
+ * @param {string} metaOut
+ * @returns {Map<number, { ppid: number, startTime: number }>}
+ */
+function parsePosixMetaMap(metaOut) {
+  /** @type {Map<number, { ppid: number, startTime: number }>} */
+  const map = new Map();
+  for (const line of String(metaOut || '').split('\n')) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)(?:\s+(.+))?$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    const lstartRaw = String(m[3] || '').trim();
+    const parsedStart = lstartRaw ? Date.parse(lstartRaw) : 0;
+    map.set(pid, {
+      ppid: Number.isSafeInteger(ppid) && ppid >= 0 ? ppid : 0,
+      startTime: Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : 0
+    });
+  }
+  return map;
 }
 
 /**
@@ -259,8 +333,9 @@ function parsePosixCommMap(commOut) {
  * @param {string} fullArgs
  * @param {string} comm
  * @param {string} procExePath
+ * @param {{ ppid?: number, startTime?: number, realExePath?: string }} [meta]
  */
-function buildPosixProcessRecord(pid, fullArgs, comm, procExePath) {
+function buildPosixProcessRecord(pid, fullArgs, comm, procExePath, meta = {}) {
   let exePath = procExePath ? procExePath.replace(/ \(deleted\)$/, '') : '';
   if (!exePath && comm.startsWith('/')) {
     exePath = comm;
@@ -285,19 +360,33 @@ function buildPosixProcessRecord(pid, fullArgs, comm, procExePath) {
   }
   const name = path.basename(comm || exePath);
   const argv0 = exePath || fullArgs.split(/\s+/)[0] || comm;
+  const ppid = Number.isSafeInteger(meta?.ppid) && Number(meta.ppid) >= 0 ? Number(meta.ppid) : 0;
+  const startTime = Number.isFinite(meta?.startTime) && Number(meta.startTime) > 0 ? Math.trunc(Number(meta.startTime)) : 0;
+  const realExePath = typeof meta?.realExePath === 'string' && meta.realExePath
+    ? meta.realExePath.replace(/ \(deleted\)$/, '')
+    : exePath;
   return {
     pid,
-    ppid: 0,
+    ppid,
+    startTime,
     name,
     exePath,
+    realExePath,
     argv0,
-    args: fullArgs
+    args: fullArgs,
+    userDataDir: chromiumUserDataDir(fullArgs)
   };
 }
 
 /**
- * @param {{ platform?: NodeJS.Platform, execFileSync?: typeof execFileSync, readlinkSync?: typeof fs.readlinkSync }} [deps]
- * @returns {Array<{ pid: number, ppid?: number, name: string, exePath: string, argv0: string, args: string }>}
+ * @param {{
+ *   platform?: NodeJS.Platform,
+ *   execFileSync?: typeof execFileSync,
+ *   readlinkSync?: typeof fs.readlinkSync,
+ *   realpathSync?: typeof fs.realpathSync,
+ *   readProcStatSync?: (statPath: string) => string
+ * }} [deps]
+ * @returns {Array<{ pid: number, ppid?: number, startTime?: number, name: string, exePath: string, realExePath?: string, argv0: string, args: string, userDataDir?: string | null }>}
  */
 function listProcesses(deps = {}) {
   const platform = deps.platform || process.platform;
@@ -328,9 +417,24 @@ function listProcesses(deps = {}) {
       maxBuffer: 8 * 1024 * 1024
     });
     const commByPid = parsePosixCommMap(String(commOut || ''));
+    let posixMetaByPid = null;
+    if (platform !== 'linux' && !deps.execFileSync) {
+      try {
+        const metaOut = execFn('ps', ['-eo', 'pid=,ppid=,lstart='], {
+          encoding: 'utf8',
+          timeout: 5000,
+          maxBuffer: 8 * 1024 * 1024
+        });
+        posixMetaByPid = parsePosixMetaMap(String(metaOut || ''));
+      } catch (_) {}
+    }
 
     const canReadProcExe = platform === 'linux' && (typeof deps.readlinkSync === 'function' || !deps.execFileSync);
+    const canReadProcStat = platform === 'linux' && (typeof deps.readProcStatSync === 'function' || !deps.execFileSync);
+    const canRealpath = platform === 'linux' && (typeof deps.realpathSync === 'function' || (!deps.execFileSync && !deps.readlinkSync));
     const readlinkFn = deps.readlinkSync || fs.readlinkSync;
+    const realpathFn = deps.realpathSync || fs.realpathSync;
+    const readStatFn = deps.readProcStatSync || ((/** @type {string} */ p) => fs.readFileSync(p, 'utf8'));
 
     return String(argsOut || '').split('\n').flatMap((line) => {
       const match = line.trim().match(/^(\d+)\s+(.+)$/);
@@ -339,13 +443,31 @@ function listProcesses(deps = {}) {
       if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) return [];
       const fullArgs = match[2].trim();
       const comm = commByPid.get(pid) || '';
+      const isKernelThread = fullArgs.startsWith('[') && fullArgs.endsWith(']');
       let procExe = '';
-      if (canReadProcExe && !(fullArgs.startsWith('[') && fullArgs.endsWith(']'))) {
+      let realExePath = '';
+      if (canReadProcExe && !isKernelThread) {
         try {
           procExe = String(readlinkFn(`/proc/${pid}/exe`) || '');
         } catch (_) {}
+        if (procExe && canRealpath) {
+          try {
+            realExePath = String(realpathFn(procExe.replace(/ \(deleted\)$/, '')) || '');
+          } catch (_) {}
+        }
       }
-      return [buildPosixProcessRecord(pid, fullArgs, comm, procExe)];
+      let statMeta = posixMetaByPid?.get(pid) || null;
+      if (canReadProcStat) {
+        try {
+          const parsedStat = parseLinuxProcStat(readStatFn(`/proc/${pid}/stat`));
+          if (parsedStat) statMeta = parsedStat;
+        } catch (_) {}
+      }
+      return [buildPosixProcessRecord(pid, fullArgs, comm, procExe, {
+        ppid: statMeta?.ppid,
+        startTime: statMeta?.startTime,
+        realExePath
+      })];
     });
   } catch (_) {
     return [];
@@ -361,9 +483,13 @@ function listProcesses(deps = {}) {
  *   execFileSync?: typeof execFileSync,
  *   readlink?: typeof fs.promises.readlink,
  *   readlinkSync?: typeof fs.readlinkSync,
+ *   realpath?: typeof fs.promises.realpath,
+ *   realpathSync?: typeof fs.realpathSync,
+ *   readProcStat?: (statPath: string) => Promise<string>,
+ *   readProcStatSync?: (statPath: string) => string,
  *   listProcesses?: () => ReturnType<typeof listProcesses> | Promise<ReturnType<typeof listProcesses>>
  * }} [deps]
- * @returns {Promise<Array<{ pid: number, ppid?: number, name: string, exePath: string, argv0: string, args: string }>>}
+ * @returns {Promise<Array<{ pid: number, ppid?: number, startTime?: number, name: string, exePath: string, realExePath?: string, argv0: string, args: string, userDataDir?: string | null }>>}
  */
 async function listProcessesAsync(deps = {}) {
   if (deps.listProcesses) {
@@ -390,7 +516,7 @@ async function listProcessesAsync(deps = {}) {
       return parseWin32ProcessOutput(out);
     }
 
-    const [commOut, argsOut] = await Promise.all([
+    const psQueries = [
       execFileTextAsync(execAsyncFn, 'ps', ['-eo', 'pid=,comm='], {
         timeout: 5000,
         maxBuffer: 8 * 1024 * 1024
@@ -399,10 +525,24 @@ async function listProcessesAsync(deps = {}) {
         timeout: 5000,
         maxBuffer: 8 * 1024 * 1024
       })
-    ]);
+    ];
+    if (platform !== 'linux' && !deps.execFile) {
+      psQueries.push(
+        execFileTextAsync(execAsyncFn, 'ps', ['-eo', 'pid=,ppid=,lstart='], {
+          timeout: 5000,
+          maxBuffer: 8 * 1024 * 1024
+        }).catch(() => '')
+      );
+    }
+    const [commOut, argsOut, metaOut] = await Promise.all(psQueries);
     const commByPid = parsePosixCommMap(commOut);
+    const posixMetaByPid = metaOut ? parsePosixMetaMap(metaOut) : null;
     const canReadProcExe = platform === 'linux' && (typeof deps.readlink === 'function' || !deps.execFile);
+    const canReadProcStat = platform === 'linux' && (typeof deps.readProcStat === 'function' || !deps.execFile);
+    const canRealpath = platform === 'linux' && (typeof deps.realpath === 'function' || (!deps.execFile && !deps.readlink));
     const readlinkAsyncFn = deps.readlink || fs.promises.readlink;
+    const realpathAsyncFn = deps.realpath || fs.promises.realpath;
+    const readStatAsyncFn = deps.readProcStat || ((/** @type {string} */ p) => fs.promises.readFile(p, 'utf8'));
 
     /** @type {Array<{ pid: number, fullArgs: string, comm: string }>} */
     const rawRows = [];
@@ -415,18 +555,43 @@ async function listProcessesAsync(deps = {}) {
       rawRows.push({ pid, fullArgs, comm: commByPid.get(pid) || '' });
     }
 
-    if (!canReadProcExe) {
-      return rawRows.map((r) => buildPosixProcessRecord(r.pid, r.fullArgs, r.comm, ''));
+    if (!canReadProcExe && !canReadProcStat) {
+      return rawRows.map((r) => {
+        const meta = posixMetaByPid?.get(r.pid);
+        return buildPosixProcessRecord(r.pid, r.fullArgs, r.comm, '', meta);
+      });
     }
 
     return await Promise.all(rawRows.map(async (r) => {
+      const isKernelThread = r.fullArgs.startsWith('[') && r.fullArgs.endsWith(']');
       let procExe = '';
-      if (!(r.fullArgs.startsWith('[') && r.fullArgs.endsWith(']'))) {
-        try {
-          procExe = String(await readlinkAsyncFn(`/proc/${r.pid}/exe`) || '');
-        } catch (_) {}
-      }
-      return buildPosixProcessRecord(r.pid, r.fullArgs, r.comm, procExe);
+      let realExePath = '';
+      let statMeta = posixMetaByPid?.get(r.pid) || null;
+      await Promise.all([
+        (async () => {
+          if (!canReadProcExe || isKernelThread) return;
+          try {
+            procExe = String(await readlinkAsyncFn(`/proc/${r.pid}/exe`) || '');
+          } catch (_) {}
+          if (procExe && canRealpath) {
+            try {
+              realExePath = String(await realpathAsyncFn(procExe.replace(/ \(deleted\)$/, '')) || '');
+            } catch (_) {}
+          }
+        })(),
+        (async () => {
+          if (!canReadProcStat) return;
+          try {
+            const parsedStat = parseLinuxProcStat(await readStatAsyncFn(`/proc/${r.pid}/stat`));
+            if (parsedStat) statMeta = parsedStat;
+          } catch (_) {}
+        })()
+      ]);
+      return buildPosixProcessRecord(r.pid, r.fullArgs, r.comm, procExe, {
+        ppid: statMeta?.ppid,
+        startTime: statMeta?.startTime,
+        realExePath
+      });
     }));
   } catch (_) {
     return [];
@@ -1369,6 +1534,233 @@ async function waitForLanguageServerRespawn(targetIde = null, timeoutMs = 15_000
 }
 
 /**
+ * Build a stable `(pid, startTime)` signature string for PID-reuse detection.
+ *
+ * @param {{ pid?: number, startTime?: number } | null | undefined} proc
+ * @returns {string}
+ */
+function processSignature(proc) {
+  const pid = Number(proc?.pid || 0);
+  const startTime = Number(proc?.startTime || 0);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return '';
+  return `${pid}:${Number.isFinite(startTime) && startTime > 0 ? Math.trunc(startTime) : 0}`;
+}
+
+/**
+ * Normalize an install or user-data directory path for comparison across platforms.
+ *
+ * @param {string | null | undefined} rawPath
+ * @param {NodeJS.Platform} [platform]
+ * @returns {string}
+ */
+function normalizeInstancePath(rawPath, platform = process.platform) {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed) return '';
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const normalized = pathApi.normalize(trimmed).replace(/[\\/]+$/, '');
+  return platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * Resolve the root install directory from an Antigravity or `language_server` executable path.
+ *
+ * @param {string | null | undefined} exePath
+ * @param {NodeJS.Platform} [platform]
+ * @returns {string}
+ */
+function deriveInstallRoot(exePath, platform = process.platform) {
+  const norm = normalizeInstancePath(exePath, platform);
+  if (!norm) return '';
+  const pathApi = platform === 'win32' ? path.win32 : path;
+  const lower = norm.toLowerCase();
+  for (const marker of [
+    `${pathApi.sep}resources${pathApi.sep}app${pathApi.sep}extensions${pathApi.sep}`,
+    `${pathApi.sep}resources${pathApi.sep}bin${pathApi.sep}`,
+    `${pathApi.sep}resources${pathApi.sep}`,
+    `${pathApi.sep}contents${pathApi.sep}resources${pathApi.sep}`,
+    `${pathApi.sep}contents${pathApi.sep}macos${pathApi.sep}`
+  ]) {
+    const idx = lower.indexOf(marker);
+    if (idx > 0) return norm.slice(0, idx);
+  }
+  return pathApi.dirname(norm);
+}
+
+/**
+ * Group running desktop processes into distinct desktop instances (`mainProc`, owned helpers,
+ * owned `language_server` processes, `userDataDir`, `exePath`, and `(pid, startTime)` signatures).
+ *
+ * @param {string | null} [targetIde]
+ * @param {ReturnType<typeof listProcesses>} [procs]
+ * @param {{ platform?: NodeJS.Platform }} [opts]
+ */
+function describeDesktopInstances(targetIde = null, procs = listProcesses(), opts = {}) {
+  const platform = opts.platform || process.platform;
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const mains = getMainRunningInstances(targetIde, procs);
+  const mainPidSet = new Set(mains.map((m) => m.pid));
+  const runningAppProcs = getRunningInstances(targetIde, procs);
+  const targetLsProcs = procs.filter((p) => matchesLanguageServerTarget(p, targetIde));
+
+  /**
+   * Walk `ppid` chain (bounded against cycles) to find the owning main GUI process PID.
+   * @param {{ pid: number, ppid?: number }} proc
+   * @returns {number}
+   */
+  const findOwningMainPid = (proc) => {
+    /** @type {{ pid: number, ppid?: number } | undefined} */
+    let cursor = proc;
+    const visited = new Set([proc.pid]);
+    for (let depth = 0; depth < 24 && cursor; depth += 1) {
+      const ppid = Number(cursor.ppid || 0);
+      if (!Number.isSafeInteger(ppid) || ppid <= 0) break;
+      if (mainPidSet.has(ppid)) return ppid;
+      if (visited.has(ppid)) break;
+      visited.add(ppid);
+      cursor = byPid.get(ppid);
+    }
+    return 0;
+  };
+
+  /** @type {Map<number, {
+   *   mainProc: ReturnType<typeof listProcesses>[number],
+   *   mainPid: number,
+   *   mainStartTime: number,
+   *   mainSignature: string,
+   *   exePath: string,
+   *   realExePath: string,
+   *   installRoot: string,
+   *   userDataDir: string | null,
+   *   normalizedUserDataDir: string,
+   *   helperProcs: ReturnType<typeof listProcesses>,
+   *   lsProcs: ReturnType<typeof listProcesses>,
+   *   allPids: Set<number>,
+   *   ownedSignatures: Map<number, number>
+   * }>} */
+  const instancesByMain = new Map();
+
+  for (const m of mains) {
+    const udir = chromiumUserDataDir(m.args) || null;
+    const realExe = String(m.realExePath || m.exePath || '');
+    const ownedSignatures = new Map([[m.pid, Number(m.startTime || 0)]]);
+    instancesByMain.set(m.pid, {
+      mainProc: m,
+      mainPid: m.pid,
+      mainStartTime: Number(m.startTime || 0),
+      mainSignature: processSignature(m),
+      exePath: m.exePath,
+      realExePath: realExe,
+      installRoot: deriveInstallRoot(realExe || m.exePath, platform),
+      userDataDir: udir,
+      normalizedUserDataDir: normalizeInstancePath(udir, platform),
+      helperProcs: [],
+      lsProcs: [],
+      allPids: new Set([m.pid]),
+      ownedSignatures
+    });
+  }
+
+  // Assign helper GUI processes to their owning main instance
+  for (const proc of runningAppProcs) {
+    if (mainPidSet.has(proc.pid)) continue;
+    let ownerPid = findOwningMainPid(proc);
+    if (!ownerPid && instancesByMain.size === 1) {
+      const only = [...instancesByMain.values()][0];
+      const procUdir = normalizeInstancePath(chromiumUserDataDir(proc.args), platform);
+      if (!procUdir || !only.normalizedUserDataDir || procUdir === only.normalizedUserDataDir) {
+        ownerPid = only.mainPid;
+      }
+    } else if (!ownerPid && instancesByMain.size > 1) {
+      const procUdir = normalizeInstancePath(chromiumUserDataDir(proc.args), platform);
+      if (procUdir) {
+        const matched = [...instancesByMain.values()].filter((inst) => inst.normalizedUserDataDir === procUdir);
+        if (matched.length === 1) ownerPid = matched[0].mainPid;
+      }
+    }
+    const inst = ownerPid ? instancesByMain.get(ownerPid) : null;
+    if (inst) {
+      inst.helperProcs.push(proc);
+      inst.allPids.add(proc.pid);
+      inst.ownedSignatures.set(proc.pid, Number(proc.startTime || 0));
+    }
+  }
+
+  // Assign target language_server processes to their owning main instance
+  /** @type {ReturnType<typeof listProcesses>} */
+  const orphanLsProcs = [];
+  for (const ls of targetLsProcs) {
+    let ownerPid = findOwningMainPid(ls);
+    if (!ownerPid && instancesByMain.size === 1) {
+      const only = [...instancesByMain.values()][0];
+      const lsInstall = deriveInstallRoot(ls.realExePath || ls.exePath || ls.args.split(/\s+/)[0], platform);
+      const lsUdir = normalizeInstancePath(chromiumUserDataDir(ls.args), platform);
+      const udirCompatible = !lsUdir || !only.normalizedUserDataDir || lsUdir === only.normalizedUserDataDir;
+      const installCompatible = !lsInstall || !only.installRoot || lsInstall === only.installRoot;
+      if (udirCompatible && installCompatible) {
+        ownerPid = only.mainPid;
+      }
+    } else if (!ownerPid && instancesByMain.size > 1) {
+      const lsInstall = deriveInstallRoot(ls.realExePath || ls.exePath || ls.args.split(/\s+/)[0], platform);
+      const lsUdir = normalizeInstancePath(chromiumUserDataDir(ls.args), platform);
+      const matched = [...instancesByMain.values()].filter((inst) => {
+        if (lsUdir && inst.normalizedUserDataDir) return lsUdir === inst.normalizedUserDataDir;
+        if (lsInstall && inst.installRoot) return lsInstall === inst.installRoot;
+        return false;
+      });
+      if (matched.length === 1) ownerPid = matched[0].mainPid;
+    }
+    const inst = ownerPid ? instancesByMain.get(ownerPid) : null;
+    if (inst) {
+      inst.lsProcs.push(ls);
+      inst.allPids.add(ls.pid);
+      inst.ownedSignatures.set(ls.pid, Number(ls.startTime || 0));
+    } else {
+      orphanLsProcs.push(ls);
+    }
+  }
+
+  return {
+    instances: [...instancesByMain.values()],
+    orphanLsProcs
+  };
+}
+
+/**
+ * Determine whether a live process still matches a previously captured instance ownership snapshot
+ * (guarding against PID reuse via `startTime` comparison and `ppid` ancestry).
+ *
+ * @param {ReturnType<typeof listProcesses>[number]} proc
+ * @param {{
+ *   ownedSignatures: Map<number, number>,
+ *   liveOwnedPids: Set<number>,
+ *   targetIde: string | null
+ * }} scope
+ * @returns {boolean}
+ */
+function belongsToCapturedInstance(proc, scope) {
+  const kind = classifyProcess(proc.name, proc.exePath, proc.argv0, proc.args);
+  const wantIde = scope.targetIde === 'ide';
+  const validKind = kind === (wantIde ? 'ide' : 'classic')
+    || (kind === 'language_server' && matchesLanguageServerTarget(proc, scope.targetIde));
+  if (!validKind) return false;
+
+  if (scope.ownedSignatures.has(proc.pid)) {
+    const expectedStart = scope.ownedSignatures.get(proc.pid) || 0;
+    const actualStart = Number(proc.startTime || 0);
+    if (expectedStart > 0 && actualStart > 0 && actualStart !== expectedStart) {
+      return false;
+    }
+    return true;
+  }
+
+  const ppid = Number(proc.ppid || 0);
+  if (ppid > 0 && scope.liveOwnedPids.has(ppid)) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * @param {number} timeoutSec
  * @param {string | null} targetIde
  * @param {{
@@ -1377,7 +1769,15 @@ async function waitForLanguageServerRespawn(targetIde = null, timeoutMs = 15_000
  *   execFileSync?: typeof execFileSync,
  *   listProcesses?: () => ReturnType<typeof listProcesses> | Promise<ReturnType<typeof listProcesses>>,
  *   terminatePid?: (pid: number, force?: boolean) => boolean | Promise<boolean>,
- *   sleep?: (ms: number) => Promise<void>
+ *   sleep?: (ms: number) => Promise<void>,
+ *   targetInstance?: {
+ *     mainPid?: number,
+ *     mainStartTime?: number,
+ *     userDataDir?: string | null,
+ *     ownedSignatures?: Map<number, number> | Array<[number, number]>
+ *   } | null,
+ *   gracefulTimeoutMs?: number,
+ *   strictVerifyExit?: boolean
  * }} [deps]
  */
 async function closeAntigravity(timeoutSec = 20, targetIde = null, deps = {}) {
@@ -1388,20 +1788,21 @@ async function closeAntigravity(timeoutSec = 20, targetIde = null, deps = {}) {
     : (/** @type {number} */ pid, /** @type {boolean | undefined} */ force) => terminatePidAsync(pid, force, deps);
   const sleepFn = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
 
-  const initial = getRunningInstances(targetIde, await listFn());
-  if (initial.length === 0) {
-    await killLanguageServerAsync(targetIde, deps);
-    const lsDeadline = Date.now() + 1500;
-    for (let attempt = 0; attempt < 4 && Date.now() < lsDeadline; attempt += 1) {
-      const remainingLs = (await listFn()).filter((p) => matchesLanguageServerTarget(p, targetIde));
-      if (remainingLs.length === 0) break;
-      await Promise.all(remainingLs.map((p) => killFn(p.pid, true)));
-      await sleepFn(200);
-    }
-    return;
-  }
+  const initialProcs = await listFn();
 
   if (platform === 'win32') {
+    const initial = getRunningInstances(targetIde, initialProcs);
+    if (initial.length === 0) {
+      await killLanguageServerAsync(targetIde, deps);
+      const lsDeadline = Date.now() + 1500;
+      for (let attempt = 0; attempt < 4 && Date.now() < lsDeadline; attempt += 1) {
+        const remainingLs = (await listFn()).filter((p) => matchesLanguageServerTarget(p, targetIde));
+        if (remainingLs.length === 0) break;
+        await Promise.all(remainingLs.map((p) => killFn(p.pid, true)));
+        await sleepFn(200);
+      }
+      return { closed: true, remainingPids: [] };
+    }
     // On Windows, Chromium tray/helper processes ignore WM_CLOSE; force-kill PID tree like Antigravity-Manager.
     await Promise.all(initial.map((proc) => killFn(proc.pid, true)));
     await sleepFn(300);
@@ -1420,33 +1821,155 @@ async function closeAntigravity(timeoutSec = 20, targetIde = null, deps = {}) {
       await Promise.all(remainingLs.map((p) => killFn(p.pid, true)));
       await sleepFn(200);
     }
-    return;
+    if (deps.strictVerifyExit) {
+      const finalWin = getRunningInstances(targetIde, await listFn());
+      if (finalWin.length > 0) {
+        const err = new Error(`Could not confirm previous Antigravity desktop instance exited (PIDs: ${finalWin.map((p) => p.pid).join(', ')})`);
+        /** @type {any} */ (err).code = 'PROCESS_CLOSE_UNCONFIRMED';
+        throw err;
+      }
+    }
+    return { closed: true, remainingPids: [] };
   }
 
-  for (const proc of initial) {
-    await killFn(proc.pid, false);
+  // POSIX / Linux: scope strictly to the selected target instance (never signaling unrelated userDataDir instances)
+  const described = describeDesktopInstances(targetIde, initialProcs, { platform });
+  let selectedInstances = described.instances;
+  if (deps.targetInstance) {
+    const wantedMainPid = Number(deps.targetInstance.mainPid || 0);
+    const wantedMainStart = Number(deps.targetInstance.mainStartTime || 0);
+    const wantedUdir = normalizeInstancePath(deps.targetInstance.userDataDir || null, platform);
+    selectedInstances = described.instances.filter((inst) => {
+      if (wantedMainPid > 0) {
+        if (inst.mainPid !== wantedMainPid) return false;
+        if (wantedMainStart > 0 && inst.mainStartTime > 0 && inst.mainStartTime !== wantedMainStart) return false;
+        return true;
+      }
+      return inst.normalizedUserDataDir === wantedUdir;
+    });
   }
-  const deadline = Date.now() + Math.max(2, timeoutSec) * 1000;
-  while (Date.now() < deadline) {
-    const remaining = getRunningInstances(targetIde, await listFn());
-    if (remaining.length === 0) {
-      await killLanguageServerAsync(targetIde, deps);
-      return;
+
+  /** @type {Map<number, number>} */
+  const ownedSignatures = new Map();
+  if (deps.targetInstance?.ownedSignatures) {
+    const entries = deps.targetInstance.ownedSignatures instanceof Map
+      ? deps.targetInstance.ownedSignatures.entries()
+      : deps.targetInstance.ownedSignatures;
+    for (const [pid, st] of entries) {
+      ownedSignatures.set(Number(pid), Number(st || 0));
     }
-    await sleepFn(400);
   }
-  const survivors = getRunningInstances(targetIde, await listFn());
+  for (const inst of selectedInstances) {
+    for (const [pid, st] of inst.ownedSignatures.entries()) {
+      ownedSignatures.set(pid, st);
+    }
+  }
+  if (!deps.targetInstance && selectedInstances.length === 0) {
+    for (const proc of getRunningInstances(targetIde, initialProcs)) {
+      ownedSignatures.set(proc.pid, Number(proc.startTime || 0));
+    }
+    for (const ls of described.orphanLsProcs) {
+      ownedSignatures.set(ls.pid, Number(ls.startTime || 0));
+    }
+  }
+
+  /**
+   * @param {ReturnType<typeof listProcesses>} currentProcs
+   */
+  const filterOwnedLiveProcs = (currentProcs) => {
+    const liveOwnedPids = new Set();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const p of currentProcs) {
+        if (liveOwnedPids.has(p.pid)) continue;
+        if (belongsToCapturedInstance(p, { ownedSignatures, liveOwnedPids, targetIde })) {
+          liveOwnedPids.add(p.pid);
+          if (!ownedSignatures.has(p.pid)) {
+            ownedSignatures.set(p.pid, Number(p.startTime || 0));
+          }
+          changed = true;
+        }
+      }
+    }
+    return currentProcs.filter((p) => liveOwnedPids.has(p.pid));
+  };
+
+  const initialOwned = filterOwnedLiveProcs(initialProcs);
+  if (initialOwned.length === 0) {
+    return { closed: true, remainingPids: [] };
+  }
+
+  const mainPidsToSignal = selectedInstances.length > 0
+    ? selectedInstances.map((inst) => inst.mainPid)
+    : getMainRunningInstances(targetIde, initialOwned).map((p) => p.pid);
+
+  if (platform === 'linux' && mainPidsToSignal.length > 0) {
+    // Round 1 on Linux: signal ONLY the target Electron main process(es) so Electron's
+    // `before-quit` handler cleanly stops `language_server` and GPU/zygote helpers without SIGTRAP.
+    for (const mainPid of mainPidsToSignal) {
+      await killFn(mainPid, false);
+    }
+  } else {
+    for (const proc of initialOwned) {
+      if (classifyProcess(proc.name, proc.exePath, proc.argv0, proc.args) !== 'language_server') {
+        await killFn(proc.pid, false);
+      }
+    }
+    if (mainPidsToSignal.length === 0) {
+      for (const proc of initialOwned) {
+        await killFn(proc.pid, false);
+      }
+    }
+  }
+
+  const gracefulMs = Number.isFinite(deps.gracefulTimeoutMs) && Number(deps.gracefulTimeoutMs) > 0
+    ? Number(deps.gracefulTimeoutMs)
+    : Math.max(2, timeoutSec) * 1000;
+  const deadline = Date.now() + gracefulMs;
+  const mainPidSet = new Set(mainPidsToSignal);
+  let mainExitedAt = 0;
+
+  while (Date.now() < deadline) {
+    const remainingOwned = filterOwnedLiveProcs(await listFn());
+    if (remainingOwned.length === 0) {
+      return { closed: true, remainingPids: [] };
+    }
+    const anyMainStillAlive = remainingOwned.some((p) => mainPidSet.has(p.pid));
+    if (!anyMainStillAlive) {
+      if (mainExitedAt === 0) {
+        mainExitedAt = Date.now();
+      } else if (Date.now() - mainExitedAt >= 1200) {
+        // Main process exited >1.2s ago; break out to reap only confirmed-owned lingering child survivors.
+        break;
+      }
+    }
+    await sleepFn(250);
+  }
+
+  const survivors = filterOwnedLiveProcs(await listFn());
   for (const proc of survivors) {
     await killFn(proc.pid, true);
   }
   if (survivors.length > 0) {
     const reapDeadline = Date.now() + 2000;
     while (Date.now() < reapDeadline) {
-      if (getRunningInstances(targetIde, await listFn()).length === 0) break;
+      if (filterOwnedLiveProcs(await listFn()).length === 0) break;
       await sleepFn(150);
     }
   }
-  await killLanguageServerAsync(targetIde, deps);
+
+  const unclosed = filterOwnedLiveProcs(await listFn());
+  if (unclosed.length > 0 && deps.strictVerifyExit !== false) {
+    const err = new Error(`Could not confirm previous Antigravity desktop instance exited (PIDs: ${unclosed.map((p) => p.pid).join(', ')})`);
+    /** @type {any} */ (err).code = 'PROCESS_CLOSE_UNCONFIRMED';
+    /** @type {any} */ (err).remainingPids = unclosed.map((p) => p.pid);
+    throw err;
+  }
+  return {
+    closed: unclosed.length === 0,
+    remainingPids: unclosed.map((p) => p.pid)
+  };
 }
 
 /**
@@ -1493,6 +2016,35 @@ function startAntigravity(targetIde = null, exePath = null, args = [], deps = {}
 
   const cleanArgs = sanitizeRestartArgs(args);
   const spawnEnv = cleanSpawnEnv(deps.env || process.env, platform);
+  const launchedAtMs = Date.now();
+  const launchUserDataDir = chromiumUserDataDir(cleanArgs.join(' ')) || null;
+
+  /**
+   * @param {any} child
+   * @param {string} launchedExe
+   */
+  const wrapLaunchHandle = (child, launchedExe) => {
+    /** @type {Error | null} */
+    let spawnError = null;
+    /** @type {{ code: number | null, signal: NodeJS.Signals | null, atMs: number } | null} */
+    let exitInfo = null;
+    child?.on?.('error', (/** @type {unknown} */ err) => {
+      spawnError = err instanceof Error ? err : new Error(String(err));
+    });
+    child?.on?.('exit', (/** @type {number | null} */ code, /** @type {NodeJS.Signals | null} */ signal) => {
+      exitInfo = { code, signal, atMs: Date.now() };
+    });
+    child?.unref?.();
+    return {
+      pid: Number(child?.pid || 0),
+      exePath: launchedExe,
+      args: cleanArgs,
+      userDataDir: launchUserDataDir,
+      launchedAtMs,
+      getSpawnError: () => spawnError,
+      getExitInfo: () => exitInfo
+    };
+  };
 
   if (platform === 'darwin' && resolved.includes('.app/Contents/MacOS/')) {
     const markerIdx = resolved.indexOf('.app/Contents/MacOS/');
@@ -1502,9 +2054,7 @@ function startAntigravity(targetIde = null, exePath = null, args = [], deps = {}
       stdio: 'ignore',
       env: spawnEnv
     });
-    child?.on?.('error', () => {});
-    child?.unref?.();
-    return;
+    return wrapLaunchHandle(child, resolved);
   }
 
   const pathApi = platform === 'win32' ? path.win32 : path;
@@ -1521,8 +2071,7 @@ function startAntigravity(targetIde = null, exePath = null, args = [], deps = {}
   }
 
   const child = spawnFn(resolved, cleanArgs, spawnOpts);
-  child?.on?.('error', () => {});
-  child?.unref?.();
+  return wrapLaunchHandle(child, resolved);
 }
 
 /**
@@ -1556,13 +2105,17 @@ function getArgsFromRunningProcess(targetIde = null, deps = {}) {
 }
 
 module.exports = {
+  belongsToCapturedInstance,
   buildAgyCliCandidates,
   buildExecutableCandidates,
+  buildPosixProcessRecord,
   chromiumUserDataDir,
   classifyProcess,
   cleanSpawnEnv,
   closeAntigravity,
   compareSemver,
+  deriveInstallRoot,
+  describeDesktopInstances,
   detectAntigravityVersion,
   detectAntigravityVersionAsync,
   detectWindowsRegistryExecutable,
@@ -1589,6 +2142,12 @@ module.exports = {
   killLanguageServerAsync,
   listProcesses,
   listProcessesAsync,
+  matchesLanguageServerTarget,
+  normalizeInstancePath,
+  parseLinuxProcStat,
+  parsePosixMetaMap,
+  parseWin32CreationDate,
+  processSignature,
   sanitizeRestartArgs,
   startAntigravity,
   terminatePidAsync,

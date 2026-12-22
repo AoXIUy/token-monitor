@@ -66,12 +66,18 @@ function classifyLinuxSecretToolError(err, stderrText = '') {
       reason: 'Linux Secret Service (secret-tool) timed out; keyring may be locked or D-Bus unavailable'
     };
   }
+  const numericCode = typeof err?.code === 'number' ? err.code : (typeof err?.status === 'number' ? err.status : null);
   if (
-    combined.includes('d-bus')
+    (stderr.length > 0 && !/\b(?:not found|no matching)\b/i.test(stderr))
+    || (numericCode !== null && numericCode !== 1)
+    || combined.includes('d-bus')
     || combined.includes('dbus')
+    || combined.includes('could not connect')
+    || combined.includes('cannot connect')
     || combined.includes('cannot autolaunch')
     || combined.includes('org.freedesktop.secrets')
     || combined.includes('collection is locked')
+    || combined.includes('cannot unlock')
     || combined.includes('dismissed')
     || combined.includes('permission denied')
     || combined.includes('no such interface')
@@ -393,7 +399,7 @@ function writeRawSystemKeyring(rawSecret, options = {}) {
   }
 
   const payloadText = toTextSecret(rawSecret);
-  const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env);
+  const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
   // Linux Secret Service (write both 'login' collection and default collection for agy compatibility)
   /** @param {string | null} collection */
   const store = (collection) => {
@@ -576,7 +582,7 @@ function readRawSystemKeyring(options = {}) {
       return null;
     }
 
-    const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env);
+    const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
     const attrKeys = account === ACP_ACCOUNT ? ['username', 'account'] : ['username'];
     for (const attrKey of attrKeys) {
       try {
@@ -657,7 +663,7 @@ function deleteFromSystemKeyring(options = {}) {
       return;
     }
 
-    const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env);
+    const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
     execFn('secret-tool', ['clear', 'service', service, 'username', account], {
       timeout: 10_000,
       stdio: 'pipe',
@@ -777,7 +783,7 @@ async function writeRawSystemKeyringAsync(rawSecret, options = {}) {
     return;
   }
 
-  const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env);
+  const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
   /** @param {string | null} collection */
   const storeAsync = (collection) => {
     const args = ['store'];
@@ -902,7 +908,7 @@ async function readRawSystemKeyringDetailedAsync(options = {}) {
     }
   }
 
-  const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env);
+  const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
   const attrKeys = account === ACP_ACCOUNT ? ['username', 'account'] : ['username'];
   for (const attrKey of attrKeys) {
     try {
@@ -1008,6 +1014,7 @@ function syncUnifiedAppKeyring(tokenData, options = {}) {
  *   platform?: NodeJS.Platform,
  *   env?: NodeJS.ProcessEnv,
  *   requireExisting?: boolean,
+ *   verifyReadBack?: boolean,
  *   execFile?: typeof execFile,
  *   spawn?: typeof spawn,
  *   execFileSync?: typeof execFileSync,
@@ -1015,7 +1022,7 @@ function syncUnifiedAppKeyring(tokenData, options = {}) {
  *   win32Cred?: { read?: (target: string) => Buffer | null, write?: (target: string, user: string, secretBuf: Buffer) => void },
  *   win32CredApi?: any
  * }} [options]
- * @returns {Promise<{ updated: boolean, reason?: string }>}
+ * @returns {Promise<{ updated: boolean, status?: string, reason?: string }>}
  */
 async function syncUnifiedAppKeyringAsync(tokenData, options = {}) {
   const unifiedOpts = {
@@ -1023,16 +1030,42 @@ async function syncUnifiedAppKeyringAsync(tokenData, options = {}) {
     service: options.service || DEFAULT_SERVICE,
     account: options.account || UNIFIED_ACCOUNT
   };
-  const existing = await readRawSystemKeyringAsync(unifiedOpts);
-  if (!existing) {
-    if (options.requireExisting) {
-      throw new Error('Antigravity unified keyring credential is missing; please sign in once in Antigravity to rebuild it');
-    }
-    return { updated: false, reason: 'not_found' };
+  const detail = await readRawSystemKeyringDetailedAsync(unifiedOpts);
+  if (detail.status === 'unavailable') {
+    const err = new Error(detail.reason || 'System keyring is unavailable while reading unified credential');
+    /** @type {any} */ (err).code = detail.code || 'KEYRING_UNAVAILABLE';
+    /** @type {any} */ (err).keyringStatus = 'unavailable';
+    throw err;
   }
-  const updatedPayload = buildUnifiedAppPayload(existing, tokenData, unifiedOpts);
+  if (detail.status === 'not_found' || !detail.raw) {
+    if (options.requireExisting) {
+      const err = new Error('Antigravity unified keyring credential is missing; please sign in once in Antigravity to rebuild it');
+      /** @type {any} */ (err).code = 'UNIFIED_KEYRING_NOT_FOUND';
+      /** @type {any} */ (err).keyringStatus = 'not_found';
+      throw err;
+    }
+    return { updated: false, status: 'not_found', reason: 'not_found' };
+  }
+  const updatedPayload = buildUnifiedAppPayload(detail.raw, tokenData, unifiedOpts);
   await writeRawSystemKeyringAsync(updatedPayload, unifiedOpts);
-  return { updated: true };
+
+  if (options.verifyReadBack !== false) {
+    const readBack = await readRawSystemKeyringDetailedAsync(unifiedOpts);
+    if (readBack.status !== 'found' || !readBack.raw) {
+      const err = new Error('Could not verify unified keyring credential after write');
+      /** @type {any} */ (err).code = 'UNIFIED_KEYRING_VERIFY_FAILED';
+      throw err;
+    }
+    const parsedBack = Buffer.isBuffer(readBack.raw)
+      ? parseWin32CredentialBuffer(readBack.raw)
+      : parseKeyringPayload(String(readBack.raw));
+    if (!parsedBack || parsedBack.refreshToken !== String(tokenData.refreshToken || '')) {
+      const err = new Error('Unified keyring credential read-back did not match written token');
+      /** @type {any} */ (err).code = 'UNIFIED_KEYRING_MISMATCH';
+      throw err;
+    }
+  }
+  return { updated: true, status: 'updated' };
 }
 
 /**
@@ -1084,7 +1117,7 @@ async function deleteFromSystemKeyringAsync(options = {}) {
       await execKeyringAsync(execAsyncFn, 'security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000 });
       return;
     }
-    const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env);
+    const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
     await execKeyringAsync(
       execAsyncFn,
       'secret-tool',

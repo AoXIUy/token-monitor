@@ -53,9 +53,26 @@ function sanitizeAutoSwitchRecord(raw) {
     ? src.resumedConversations.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 10)
     : [];
   const VALID_INCONSISTENT_TARGETS = new Set(['keyring', 'unified_keyring', 'cli_file']);
+  const VALID_SWITCH_RECORD_STATUSES = new Set([
+    'verified',
+    'backup_blocked',
+    'write_failed',
+    'launch_failed',
+    'needs_login',
+    'wrong_account',
+    'unconfirmed',
+    'restored',
+    'restore_failed'
+  ]);
   const inconsistentTargets = Array.isArray(src.inconsistentTargets)
     ? [...new Set(src.inconsistentTargets.map((item) => String(item || '').trim()).filter((item) => VALID_INCONSISTENT_TARGETS.has(item)))]
     : [];
+  const cleanStatus = typeof src.status === 'string' && VALID_SWITCH_RECORD_STATUSES.has(src.status.trim())
+    ? src.status.trim()
+    : '';
+  const cleanReasonCode = typeof src.reasonCode === 'string' && /^[a-z0-9_]{1,64}$/i.test(src.reasonCode.trim())
+    ? src.reasonCode.trim()
+    : '';
   return {
     at,
     fromEmail: typeof src.fromEmail === 'string' ? src.fromEmail.trim().toLowerCase().slice(0, 256) : '',
@@ -64,6 +81,9 @@ function sanitizeAutoSwitchRecord(raw) {
     mode: typeof src.mode === 'string' ? src.mode.trim().slice(0, 32) : '',
     triggerLabel: typeof src.triggerLabel === 'string' ? src.triggerLabel.trim().slice(0, 256) : '',
     ok: src.ok === true,
+    ...(cleanStatus ? { status: cleanStatus } : {}),
+    ...(cleanReasonCode ? { reasonCode: cleanReasonCode } : {}),
+    ...(src.autoSwitchPaused === true ? { autoSwitchPaused: true } : {}),
     ...(typeof src.resumedCount === 'number' && Number.isFinite(src.resumedCount)
       ? { resumedCount: Math.max(0, Math.round(src.resumedCount)), resumedConversations }
       : {}),
@@ -697,18 +717,62 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
   }
 
   /**
+   * Atomically update one or more active client slots (`classic`, optional `agy`) and `lastUsedAt`
+   * in a single `saveAccountsDoc()` write. Rolls back in-memory state if persistence throws so
+   * memory and disk never point to different accounts.
+   *
+   * @param {{
+   *   slot: 'classic' | 'ide' | 'agy' | 'acp',
+   *   accountId: string | null,
+   *   syncAgyCli?: boolean,
+   *   touchLastUsed?: boolean,
+   *   nowSec?: number
+   * }} params
+   */
+  function commitActiveSwitch({ slot, accountId, syncAgyCli = false, touchLastUsed = true, nowSec }) {
+    if (!['classic', 'ide', 'agy', 'acp'].includes(slot)) return getActiveAccounts();
+    const prevActive = { ...accountsDoc.activeAccounts };
+    const normalizedId = accountId ? String(accountId) : null;
+    const acc = normalizedId ? accountsDoc.accounts.find((a) => a.id === normalizedId) : null;
+    const prevLastUsedAt = acc ? acc.lastUsedAt : 0;
+
+    accountsDoc.activeAccounts[slot] = normalizedId;
+    if (syncAgyCli && slot !== 'agy') {
+      accountsDoc.activeAccounts.agy = normalizedId;
+    }
+    if (acc && touchLastUsed) {
+      const ts = Number.isFinite(nowSec) && Number(nowSec) > 0
+        ? Math.floor(Number(nowSec))
+        : Math.floor(Date.now() / 1000);
+      acc.lastUsedAt = ts;
+    }
+
+    try {
+      saveAccountsDoc();
+    } catch (error) {
+      accountsDoc.activeAccounts = prevActive;
+      if (acc) acc.lastUsedAt = prevLastUsedAt;
+      const saveErr = new Error(
+        `Verified switch state could not be saved to disk: ${error instanceof Error ? error.message : String(error)}`
+      );
+      /** @type {any} */ (saveErr).code = 'STORE_SAVE_FAILED';
+      /** @type {any} */ (saveErr).cause = error;
+      throw saveErr;
+    }
+    return getActiveAccounts();
+  }
+
+  /**
    * @param {'classic' | 'ide' | 'agy' | 'acp'} target
    * @param {string | null} accountId
    */
   function setActiveAccount(target, accountId) {
-    if (!['classic', 'ide', 'agy', 'acp'].includes(target)) return getActiveAccounts();
-    accountsDoc.activeAccounts[target] = accountId ? String(accountId) : null;
-    if (accountId) {
-      const acc = accountsDoc.accounts.find((a) => a.id === accountId);
-      if (acc) acc.lastUsedAt = Math.floor(Date.now() / 1000);
-    }
-    saveAccountsDoc();
-    return getActiveAccounts();
+    return commitActiveSwitch({
+      slot: target,
+      accountId,
+      syncAgyCli: false,
+      touchLastUsed: Boolean(accountId)
+    });
   }
 
 /**
@@ -847,6 +911,7 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
     deleteAccounts,
     reorderAccounts,
     setActiveAccount,
+    commitActiveSwitch,
     setAccountWeight,
     updateAccountQuota,
     recordAutoSwitch,

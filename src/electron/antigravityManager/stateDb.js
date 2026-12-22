@@ -688,6 +688,426 @@ async function injectTokenToDbAsync(dbPath, payload, deps = {}) {
   }
 }
 
+const MANAGED_ITEM_TABLE_KEYS = Object.freeze([
+  'antigravityUnifiedStateSync.oauthToken',
+  'antigravityUnifiedStateSync.userStatus',
+  'cloudcode.userState',
+  'antigravityUnifiedStateSync.enterprisePreferences',
+  'antigravityOnboarding',
+  'agy.onboarding.lastLoginUsername',
+  'agy.onboarding.lastLoginIsGcpTos',
+  'jetski.onboarding.lastLoginUsername',
+  'jetski.onboarding.lastLoginIsGcpTos',
+  'storage.serviceMachineId',
+  'telemetry.serviceMachineId',
+  'jetskiStateSync.agentManagerInitState'
+]);
+
+/**
+ * Clone a SQLite cell value while preserving its exact JS / SQLite storage representation.
+ *
+ * @param {string | null} valueType
+ * @param {unknown} rawValue
+ * @returns {string | Buffer | number | bigint | null}
+ */
+function cloneSqliteCellValue(valueType, rawValue) {
+  if (rawValue === null || rawValue === undefined || valueType === 'null') return null;
+  if (valueType === 'blob' || Buffer.isBuffer(rawValue) || rawValue instanceof Uint8Array) {
+    return Buffer.from(/** @type {Uint8Array} */ (rawValue));
+  }
+  if (valueType === 'integer') {
+    return typeof rawValue === 'bigint' ? rawValue : BigInt(Math.trunc(Number(rawValue)));
+  }
+  if (valueType === 'real') {
+    return Number(rawValue);
+  }
+  return String(rawValue);
+}
+
+/**
+ * Compare two SQLite cell snapshots for exact type + byte/value equality.
+ *
+ * @param {{ existed: boolean, valueType: string | null, value: unknown } | null | undefined} a
+ * @param {{ existed: boolean, valueType: string | null, value: unknown } | null | undefined} b
+ * @returns {boolean}
+ */
+function sqliteCellsEqual(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (Boolean(a.existed) !== Boolean(b.existed)) return false;
+  if (!a.existed) return true;
+  if ((a.valueType || '') !== (b.valueType || '')) return false;
+  if (Buffer.isBuffer(a.value) || a.value instanceof Uint8Array) {
+    if (!(Buffer.isBuffer(b.value) || b.value instanceof Uint8Array)) return false;
+    return Buffer.from(/** @type {Uint8Array} */ (a.value)).equals(Buffer.from(/** @type {Uint8Array} */ (b.value)));
+  }
+  return a.value === b.value;
+}
+
+/**
+ * Read an in-memory snapshot of every `ItemTable` row that `runInjectTokenTransaction`
+ * or `writeDeviceProfile` may insert, update, or delete. Fails closed (`status: 'unreadable'`)
+ * on permission errors, symlinks, `SQLITE_BUSY` / lock contention, or corrupt databases.
+ *
+ * @param {string} dbPath
+ * @param {{
+ *   sqlite?: any,
+ *   fs?: typeof fs,
+ *   keys?: readonly string[],
+ *   busyTimeoutMs?: number
+ * }} [deps]
+ * @returns {{
+ *   status: 'present' | 'absent' | 'unreadable',
+ *   dbPath: string,
+ *   parentDirExisted: boolean,
+ *   hadItemTable: boolean,
+ *   rows: Map<string, { existed: boolean, valueType: string | null, value: string | Buffer | number | bigint | null }>,
+ *   reasonCode?: string,
+ *   error?: string
+ * }}
+ */
+function snapshotManagedStateDbRows(dbPath, deps = {}) {
+  const fsApi = deps.fs || fs;
+  const keys = Array.isArray(deps.keys) && deps.keys.length > 0 ? deps.keys : MANAGED_ITEM_TABLE_KEYS;
+  /** @type {Map<string, { existed: boolean, valueType: string | null, value: string | Buffer | number | bigint | null }>} */
+  const rows = new Map();
+  for (const key of keys) {
+    rows.set(key, { existed: false, valueType: null, value: null });
+  }
+
+  if (!dbPath) {
+    return {
+      status: 'absent',
+      dbPath: '',
+      parentDirExisted: false,
+      hadItemTable: false,
+      rows
+    };
+  }
+
+  let parentDirExisted = false;
+  try {
+    parentDirExisted = fsApi.statSync(path.dirname(dbPath)).isDirectory();
+  } catch (_) {}
+
+  try {
+    const st = fsApi.lstatSync(dbPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return {
+        status: 'unreadable',
+        dbPath,
+        parentDirExisted,
+        hadItemTable: false,
+        rows,
+        reasonCode: 'statedb_not_regular_file',
+        error: 'state.vscdb is not a regular file'
+      };
+    }
+  } catch (err) {
+    if (/** @type {any} */ (err)?.code === 'ENOENT') {
+      return {
+        status: 'absent',
+        dbPath,
+        parentDirExisted,
+        hadItemTable: false,
+        rows
+      };
+    }
+    return {
+      status: 'unreadable',
+      dbPath,
+      parentDirExisted,
+      hadItemTable: false,
+      rows,
+      reasonCode: 'statedb_stat_failed',
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+
+  const sqlite = deps.sqlite || getSqlite();
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') {
+    return {
+      status: 'unreadable',
+      dbPath,
+      parentDirExisted,
+      hadItemTable: false,
+      rows,
+      reasonCode: 'sqlite_unavailable',
+      error: 'node:sqlite is unavailable in this runtime'
+    };
+  }
+
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    const busyMs = Math.max(50, Number(deps.busyTimeoutMs ?? 400));
+    db.exec(`PRAGMA busy_timeout = ${busyMs};`);
+    const tableRow = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ItemTable'").get();
+    if (!tableRow) {
+      return {
+        status: 'present',
+        dbPath,
+        parentDirExisted,
+        hadItemTable: false,
+        rows
+      };
+    }
+
+    const placeholders = keys.map(() => '?').join(', ');
+    const selectStmt = db.prepare(`SELECT key, typeof(value) AS valueType, value FROM ItemTable WHERE key IN (${placeholders})`);
+    selectStmt.setReadBigInts?.(true);
+    const foundRows = selectStmt.all(...keys);
+    for (const row of foundRows) {
+      const k = String(row?.key || '');
+      if (!rows.has(k)) continue;
+      const vType = row?.valueType ? String(row.valueType).toLowerCase() : null;
+      rows.set(k, {
+        existed: true,
+        valueType: vType,
+        value: cloneSqliteCellValue(vType, row?.value)
+      });
+    }
+    return {
+      status: 'present',
+      dbPath,
+      parentDirExisted,
+      hadItemTable: true,
+      rows
+    };
+  } catch (err) {
+    return {
+      status: 'unreadable',
+      dbPath,
+      parentDirExisted,
+      hadItemTable: false,
+      rows,
+      reasonCode: 'statedb_read_failed',
+      error: err instanceof Error ? err.message : String(err)
+    };
+  } finally {
+    try { db?.close(); } catch (_) {}
+  }
+}
+
+/**
+ * Restore managed `ItemTable` rows from an in-memory snapshot in a single `BEGIN IMMEDIATE` transaction,
+ * preserving exact original SQLite types, restoring deleted rows, removing rows newly inserted by this switch,
+ * leaving unrelated rows untouched, and verifying read-back of every restored key.
+ *
+ * When `postWriteRows` is provided, refuses to overwrite any key whose current DB value diverged from
+ * `postWriteRows` (external modification after our switch write), unless `allowExternalOverwrite` is set.
+ *
+ * @param {string} dbPath
+ * @param {ReturnType<typeof snapshotManagedStateDbRows>} preSnapshot
+ * @param {{
+ *   sqlite?: any,
+ *   fs?: typeof fs,
+ *   postWriteRows?: Map<string, { existed: boolean, valueType: string | null, value: unknown }> | null,
+ *   modifiedKeys?: Iterable<string> | null,
+ *   createdDbFile?: boolean
+ * }} [options]
+ * @returns {{ ok: boolean, restoredKeys: string[], conflictKeys: string[], removedDbFile?: boolean, error?: string }}
+ */
+function restoreManagedStateDbRows(dbPath, preSnapshot, options = {}) {
+  const fsApi = options.fs || fs;
+  if (!dbPath || !preSnapshot) {
+    return { ok: true, restoredKeys: [], conflictKeys: [] };
+  }
+
+  // If the DB file did not exist before the switch
+  if (preSnapshot.status === 'absent') {
+    if (!fsApi.existsSync(dbPath)) {
+      return { ok: true, restoredKeys: [], conflictKeys: [] };
+    }
+    if (!options.createdDbFile) {
+      return {
+        ok: false,
+        restoredKeys: [],
+        conflictKeys: ['__db_file__'],
+        error: 'state.vscdb was created externally after pre-switch snapshot'
+      };
+    }
+    const currentSnap = snapshotManagedStateDbRows(dbPath, { sqlite: options.sqlite, fs: fsApi });
+    if (currentSnap.status !== 'present') {
+      return {
+        ok: false,
+        restoredKeys: [],
+        conflictKeys: ['__db_file__'],
+        error: currentSnap.error || 'Could not inspect newly created state.vscdb before removal'
+      };
+    }
+    if (options.postWriteRows) {
+      const conflicts = [];
+      for (const [k, postCell] of options.postWriteRows.entries()) {
+        const curCell = currentSnap.rows.get(k);
+        if (!sqliteCellsEqual(curCell, postCell)) conflicts.push(k);
+      }
+      if (conflicts.length > 0) {
+        return {
+          ok: false,
+          restoredKeys: [],
+          conflictKeys: conflicts,
+          error: 'state.vscdb rows were modified externally after switch'
+        };
+      }
+    }
+    // Check if unrelated rows exist in ItemTable before deleting the whole file
+    const sqlite = options.sqlite || getSqlite();
+    let hasUnrelatedRows = false;
+    if (sqlite && typeof sqlite.DatabaseSync === 'function' && currentSnap.hadItemTable) {
+      let checkDb = null;
+      try {
+        checkDb = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+        const managedList = [...preSnapshot.rows.keys()];
+        const ph = managedList.map(() => '?').join(', ');
+        const extra = checkDb.prepare(`SELECT 1 AS hasExtra FROM ItemTable WHERE key NOT IN (${ph}) LIMIT 1`).get(...managedList);
+        hasUnrelatedRows = Boolean(extra);
+      } catch (err) {
+        return {
+          ok: false,
+          restoredKeys: [],
+          conflictKeys: ['__db_file__'],
+          error: err instanceof Error ? err.message : String(err)
+        };
+      } finally {
+        try { checkDb?.close(); } catch (_) {}
+      }
+    }
+    if (!hasUnrelatedRows) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        try { fsApi.unlinkSync(`${dbPath}${suffix}`); } catch (err) {
+          if (/** @type {any} */ (err)?.code !== 'ENOENT') {
+            return {
+              ok: false,
+              restoredKeys: [],
+              conflictKeys: [],
+              error: err instanceof Error ? err.message : String(err)
+            };
+          }
+        }
+      }
+      return { ok: true, restoredKeys: [...preSnapshot.rows.keys()], conflictKeys: [], removedDbFile: true };
+    }
+  }
+
+  const currentBeforeRestore = snapshotManagedStateDbRows(dbPath, { sqlite: options.sqlite, fs: fsApi });
+  if (currentBeforeRestore.status !== 'present') {
+    return {
+      ok: false,
+      restoredKeys: [],
+      conflictKeys: [],
+      error: currentBeforeRestore.error || 'state.vscdb is unavailable for restore'
+    };
+  }
+
+  const keysToProcess = options.modifiedKeys
+    ? [...new Set(Array.from(options.modifiedKeys))]
+    : [...preSnapshot.rows.keys()];
+
+  /** @type {string[]} */
+  const conflictKeys = [];
+  /** @type {string[]} */
+  const actionableKeys = [];
+  for (const key of keysToProcess) {
+    const preCell = preSnapshot.rows.get(key) || { existed: false, valueType: null, value: null };
+    const curCell = currentBeforeRestore.rows.get(key) || { existed: false, valueType: null, value: null };
+    if (sqliteCellsEqual(curCell, preCell)) {
+      continue;
+    }
+    if (options.postWriteRows && options.postWriteRows.has(key)) {
+      const postCell = options.postWriteRows.get(key);
+      if (!sqliteCellsEqual(curCell, postCell)) {
+        conflictKeys.push(key);
+        continue;
+      }
+    }
+    actionableKeys.push(key);
+  }
+
+  if (conflictKeys.length > 0) {
+    return {
+      ok: false,
+      restoredKeys: [],
+      conflictKeys,
+      error: `state.vscdb keys modified externally since switch: ${conflictKeys.join(', ')}`
+    };
+  }
+
+  if (actionableKeys.length === 0) {
+    return { ok: true, restoredKeys: [], conflictKeys: [] };
+  }
+
+  const sqlite = options.sqlite || getSqlite();
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') {
+    return { ok: false, restoredKeys: [], conflictKeys: [], error: 'node:sqlite is unavailable' };
+  }
+
+  let db = null;
+  let inTx = false;
+  try {
+    db = new sqlite.DatabaseSync(dbPath);
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('BEGIN IMMEDIATE TRANSACTION;');
+    inTx = true;
+    db.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
+    const upsertStmt = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
+    const deleteStmt = db.prepare('DELETE FROM ItemTable WHERE key = ?');
+
+    for (const key of actionableKeys) {
+      const preCell = preSnapshot.rows.get(key);
+      if (preCell?.existed) {
+        upsertStmt.run(key, cloneSqliteCellValue(preCell.valueType, preCell.value));
+      } else {
+        deleteStmt.run(key);
+      }
+    }
+
+    db.exec('COMMIT;');
+    inTx = false;
+  } catch (err) {
+    if (inTx) {
+      try { db?.exec('ROLLBACK;'); } catch (_) {}
+    }
+    return {
+      ok: false,
+      restoredKeys: [],
+      conflictKeys: [],
+      error: err instanceof Error ? err.message : String(err)
+    };
+  } finally {
+    try { db?.close(); } catch (_) {}
+  }
+
+  // Read-back verification of every restored key and its SQLite storage type
+  const verifiedSnap = snapshotManagedStateDbRows(dbPath, { sqlite: options.sqlite, fs: fsApi });
+  if (verifiedSnap.status !== 'present') {
+    return {
+      ok: false,
+      restoredKeys: [],
+      conflictKeys: [],
+      error: verifiedSnap.error || 'Could not verify state.vscdb after restore'
+    };
+  }
+  for (const key of actionableKeys) {
+    const expectedCell = preSnapshot.rows.get(key) || { existed: false, valueType: null, value: null };
+    const actualCell = verifiedSnap.rows.get(key) || { existed: false, valueType: null, value: null };
+    if (!sqliteCellsEqual(actualCell, expectedCell)) {
+      return {
+        ok: false,
+        restoredKeys: [],
+        conflictKeys: [],
+        error: `Read-back mismatch for state.vscdb key ${key}`
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    restoredKeys: actionableKeys,
+    conflictKeys: []
+  };
+}
+
 /**
  * @param {string} dbPath
  * @param {string} key
@@ -719,6 +1139,8 @@ function writeServiceMachineId(dbPath, serviceMachineId, deps = {}) {
 }
 
 module.exports = {
+  MANAGED_ITEM_TABLE_KEYS,
+  cloneSqliteCellValue,
   extractOAuthStateFromDb,
   extractOAuthStateFromDbAsync,
   getAllAntigravityDbPaths,
@@ -727,6 +1149,9 @@ module.exports = {
   injectTokenToDb,
   injectTokenToDbAsync,
   isRetryableSqliteReadError,
+  restoreManagedStateDbRows,
+  snapshotManagedStateDbRows,
+  sqliteCellsEqual,
   writeItemTableValue,
   writeServiceMachineId
 };

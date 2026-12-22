@@ -757,56 +757,168 @@ async function writeFileCredentialsAsync(tokenData, options = {}) {
   const geminiDir = options.geminiDir || resolveGeminiDir(options.env, options.home, options.platform);
   const agyToken = buildAgyTokenObject(tokenData);
   const expiryMs = safeExpiryMs(tokenData.expiryTimestamp);
+  const expectedRt = String(tokenData.refreshToken || '');
 
-  const writes = [
-    writePrivateJsonFileAsync(path.join(geminiDir, 'jetski-standalone-oauth-token'), agyToken),
-    writePrivateJsonFileAsync(path.join(geminiDir, 'oauth_creds.json'), {
-      access_token: String(tokenData.accessToken || ''),
-      refresh_token: String(tokenData.refreshToken || ''),
-      scope: DEFAULT_SCOPES.join(' '),
-      token_type: 'Bearer',
-      expiry_date: expiryMs,
-      ...(tokenData.idToken ? { id_token: String(tokenData.idToken) } : {})
-    })
-  ];
-  if (options.syncAgyCli) {
-    writes.push(writeAgyCliTokenToDirAsync(geminiDir, tokenData).then(() => {}));
-  }
-  const hubAppDir = path.join(geminiDir, 'antigravity');
-  writes.push((async () => {
+  /** @type {Record<string, { status: 'written' | 'skipped' | 'failed', filePath: string, error?: string }>} */
+  const results = {};
+  /** @type {string[]} */
+  const writtenTargets = [];
+
+  /**
+   * @param {string} id
+   * @param {string} filePath
+   * @param {() => Promise<void>} writeFn
+   * @param {(rawText: string) => boolean} verifyFn
+   */
+  const runTrackedWrite = async (id, filePath, writeFn, verifyFn) => {
     try {
-      const st = await fs.promises.stat(hubAppDir);
-      if (st.isDirectory()) {
-        await writePrivateJsonFileAsync(path.join(hubAppDir, 'antigravity-oauth-token'), agyToken);
+      await writeFn();
+      const rawBack = await fs.promises.readFile(filePath, 'utf8');
+      if (!verifyFn(rawBack)) {
+        throw new Error(`Read-back verification failed for ${path.basename(filePath)}`);
       }
-    } catch (_) {}
-  })());
-  await Promise.all(writes);
+      results[id] = { status: 'written', filePath };
+      writtenTargets.push(`file:${id}`);
+    } catch (err) {
+      results[id] = {
+        status: 'failed',
+        filePath,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  };
+
+  const jetskiPath = path.join(geminiDir, 'jetski-standalone-oauth-token');
+  const oauthCredsPath = path.join(geminiDir, 'oauth_creds.json');
+  const hubAppDir = path.join(geminiDir, 'antigravity');
+  const hubAppPath = path.join(hubAppDir, 'antigravity-oauth-token');
+  const agyCliPath = path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token');
+  const accountsPath = path.join(geminiDir, 'google_accounts.json');
+
+  let shouldWriteHubAppFile = false;
+  try {
+    const st = await fs.promises.stat(hubAppDir);
+    shouldWriteHubAppFile = st.isDirectory();
+  } catch (err) {
+    if (/** @type {any} */ (err)?.code !== 'ENOENT') {
+      results.hub_app_oauth = {
+        status: 'failed',
+        filePath: hubAppPath,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    } else {
+      results.hub_app_oauth = { status: 'skipped', filePath: hubAppPath };
+    }
+  }
+  if (!shouldWriteHubAppFile && !results.hub_app_oauth) {
+    results.hub_app_oauth = { status: 'skipped', filePath: hubAppPath };
+  }
+
+  /** @type {Array<Promise<void>>} */
+  const tasks = [
+    runTrackedWrite(
+      'jetski',
+      jetskiPath,
+      () => writePrivateJsonFileAsync(jetskiPath, agyToken),
+      (rawBack) => parseCredentialFileContent(rawBack)?.refreshToken === expectedRt
+    ),
+    runTrackedWrite(
+      'oauth_creds',
+      oauthCredsPath,
+      () => writePrivateJsonFileAsync(oauthCredsPath, {
+        access_token: String(tokenData.accessToken || ''),
+        refresh_token: expectedRt,
+        scope: DEFAULT_SCOPES.join(' '),
+        token_type: 'Bearer',
+        expiry_date: expiryMs,
+        ...(tokenData.idToken ? { id_token: String(tokenData.idToken) } : {})
+      }),
+      (rawBack) => parseCredentialFileContent(rawBack)?.refreshToken === expectedRt
+    )
+  ];
+
+  if (options.syncAgyCli) {
+    tasks.push(
+      runTrackedWrite(
+        'agy_cli_oauth',
+        agyCliPath,
+        async () => { await writeAgyCliTokenToDirAsync(geminiDir, tokenData); },
+        (rawBack) => parseCredentialFileContent(rawBack)?.refreshToken === expectedRt
+      )
+    );
+  } else {
+    results.agy_cli_oauth = { status: 'skipped', filePath: agyCliPath };
+  }
+
+  if (shouldWriteHubAppFile) {
+    tasks.push(
+      runTrackedWrite(
+        'hub_app_oauth',
+        hubAppPath,
+        () => writePrivateJsonFileAsync(hubAppPath, agyToken),
+        (rawBack) => parseCredentialFileContent(rawBack)?.refreshToken === expectedRt
+      )
+    );
+  }
 
   if (tokenData.email) {
-    const accountsPath = path.join(geminiDir, 'google_accounts.json');
     const nextActive = String(tokenData.email);
-    /** @type {string[]} */
-    const prevOld = [];
-    try {
-      const rawExisting = await fs.promises.readFile(accountsPath, 'utf8');
-      const existing = parseJsonWithBom(rawExisting);
-      if (typeof existing?.active === 'string' && existing.active && existing.active !== nextActive) {
-        prevOld.push(existing.active);
-      }
-      if (Array.isArray(existing?.old)) {
-        for (const item of existing.old) {
-          if (typeof item === 'string' && item && item !== nextActive && !prevOld.includes(item)) {
-            prevOld.push(item);
+    tasks.push(
+      runTrackedWrite(
+        'google_accounts',
+        accountsPath,
+        async () => {
+          /** @type {string[]} */
+          const prevOld = [];
+          try {
+            const rawExisting = await fs.promises.readFile(accountsPath, 'utf8');
+            const existing = parseJsonWithBom(rawExisting);
+            if (typeof existing?.active === 'string' && existing.active && existing.active !== nextActive) {
+              prevOld.push(existing.active);
+            }
+            if (Array.isArray(existing?.old)) {
+              for (const item of existing.old) {
+                if (typeof item === 'string' && item && item !== nextActive && !prevOld.includes(item)) {
+                  prevOld.push(item);
+                }
+              }
+            }
+          } catch (readErr) {
+            if (/** @type {any} */ (readErr)?.code !== 'ENOENT') throw readErr;
           }
+          await writePrivateJsonFileAsync(accountsPath, {
+            active: nextActive,
+            old: prevOld
+          });
+        },
+        (rawBack) => {
+          const parsed = parseJsonWithBom(rawBack);
+          return Boolean(parsed && parsed.active === nextActive);
         }
-      }
-    } catch (_) {}
-    await writePrivateJsonFileAsync(accountsPath, {
-      active: nextActive,
-      old: prevOld
-    });
+      )
+    );
+  } else {
+    results.google_accounts = { status: 'skipped', filePath: accountsPath };
   }
+
+  // Wait for ALL parallel file writes to settle completely before evaluating failures
+  await Promise.allSettled(tasks);
+
+  const failedEntries = Object.entries(results).filter(([, item]) => item.status === 'failed');
+  if (failedEntries.length > 0) {
+    const summary = failedEntries.map(([id, item]) => `${id}: ${item.error || 'write failed'}`).join('; ');
+    const err = new Error(`Failed to write local credential files (${summary})`);
+    /** @type {any} */ (err).code = 'FILE_CREDENTIALS_WRITE_FAILED';
+    /** @type {any} */ (err).fileResults = results;
+    /** @type {any} */ (err).writtenTargets = writtenTargets;
+    throw err;
+  }
+
+  return {
+    ok: true,
+    results,
+    writtenTargets
+  };
 }
 
 /**
