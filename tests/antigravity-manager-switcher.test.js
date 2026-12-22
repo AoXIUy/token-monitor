@@ -1545,7 +1545,15 @@ test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified 
   if (process.platform === 'linux') {
     let hasKeyringTools = false;
     try {
-      execFileSync('sh', ['-c', 'command -v dbus-run-session gnome-keyring-daemon secret-tool'], { stdio: 'ignore' });
+      // POSIX `command -v` in dash only checks its first operand; test each binary separately.
+      execFileSync(
+        'sh',
+        [
+          '-c',
+          'command -v dbus-run-session >/dev/null 2>&1 && command -v dbus-daemon >/dev/null 2>&1 && command -v gnome-keyring-daemon >/dev/null 2>&1 && command -v secret-tool >/dev/null 2>&1'
+        ],
+        { stdio: 'ignore' }
+      );
       hasKeyringTools = true;
     } catch (_) {}
     if (hasKeyringTools) {
