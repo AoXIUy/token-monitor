@@ -46,6 +46,30 @@ test('packaged updater loads without electron-builder stripped build metadata', 
   assert.equal(context.module.exports.RELEASES_LATEST_URL, 'https://github.com/AoXIUy/token-monitor/releases/latest');
 });
 
+test('ad-hoc macOS packages keep release checks but require manual installation', () => {
+  const { createBuilderConfig } = require('../../scripts/macos-packaging');
+  const { build, ...metadata } = require('../../package.json');
+  const env = { TOKEN_MONITOR_MAC_ADHOC: '1' };
+  const config = createBuilderConfig({ baseConfig: build, env });
+  assert.equal(config.mac.identity, '-');
+  assert.equal(config.mac.forceCodeSigning, true);
+  assert.equal(config.mac.notarize, false);
+  assert.equal(createBuilderConfig({ baseConfig: build, env: {} }).mac.identity, undefined);
+  assert.throws(() => createBuilderConfig({
+    baseConfig: build, env: { ...env, TOKEN_MONITOR_WIDGET_ENABLED: '1' }
+  }), /Widget extension/);
+  const context = {
+    module: { exports: {} }, URL,
+    require: (id) => id === '../../package.json' ? { ...metadata, ...config.extraMetadata } : require(id)
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../../src/shared/appUpdater.js'), 'utf8'), context);
+  const packaged = context.module.exports;
+  const support = packaged.appUpdateInstallSupport({ isPackaged: true, platform: 'darwin', env: {} });
+  assert.equal(support.supported, false);
+  assert.equal(support.reason, 'mac-adhoc');
+  assert.equal(packaged.RELEASES_LATEST_URL, RELEASES_LATEST_URL);
+});
+
 test('the automatic downloader stands down once an attempt is spent', () => {
   const base = {
     automaticAppUpdates: true,

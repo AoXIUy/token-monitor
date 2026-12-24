@@ -3,7 +3,8 @@
 const semver = require('semver');
 
 // electron-builder strips build.publish from the packaged package.json.
-const repositoryUrl = require('../../package.json').repository.url.replace(/^git\+/, '');
+const packageMetadata = require('../../package.json');
+const repositoryUrl = packageMetadata.repository.url.replace(/^git\+/, '');
 const GITHUB_REPO = new URL(repositoryUrl).pathname.slice(1).replace(/\.git$/, '');
 const RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
 const RELEASES_LATEST_URL = `${RELEASES_URL}/latest`;
@@ -59,7 +60,12 @@ function appUpdateInstallSupport({
   env = process.env
 } = {}) {
   if (!isPackaged) return { supported: false, reason: 'unpackaged' };
-  if (platform === 'darwin') return { supported: true, reason: '' };
+  if (platform === 'darwin') {
+    // Squirrel.Mac needs a stable signing identity across versions.
+    return packageMetadata.macSigning === 'ad-hoc'
+      ? { supported: false, reason: 'mac-adhoc' }
+      : { supported: true, reason: '' };
+  }
   if (platform === 'win32') {
     return env?.PORTABLE_EXECUTABLE_FILE
       ? { supported: false, reason: 'windows-portable' }

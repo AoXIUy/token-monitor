@@ -68,11 +68,11 @@ test('release body template carries every localized release-note section', () =>
   }
 });
 
-test('release publishes Windows x64 and separate Debian and AppImage packages', () => {
+test('release builds Windows x64, separate Debian and AppImage packages and Apple Silicon', () => {
   const { load } = require('js-yaml');
   const workflow = load(fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'release.yml'), 'utf8'));
   const matrix = workflow.jobs.build.strategy.matrix.include;
-  assert.deepEqual(matrix.map(({ target }) => target), ['win', 'linux', 'linux-appimage']);
+  assert.deepEqual(matrix.map(({ target }) => target), ['win', 'linux', 'linux-appimage', 'mac-arm64']);
   assert.deepEqual(rootPackage.build.linux.target, [{ target: 'deb', arch: ['x64'] }]);
   assert.deepEqual(rootPackage.build.win.target, [
     { target: 'nsis', arch: ['x64'] }, { target: 'portable', arch: ['x64'] }
@@ -80,7 +80,17 @@ test('release publishes Windows x64 and separate Debian and AppImage packages', 
   assert.match(matrix.find(({ target }) => target === 'linux').artifact_path, /dist\/\*\.deb/);
   assert.match(matrix.find(({ target }) => target === 'linux-appimage').artifact_path, /dist\/\*\.AppImage/);
   assert.match(rootPackage.scripts['dist:linux:appimage'], /--linux AppImage --x64 --publish never/);
-  assert.doesNotMatch(workflow.jobs.release.steps.find(step => step.name === 'Upload complete release assets to draft').with.files, /\.dmg|latest-mac/);
+  const mac = matrix.find(({ target }) => target === 'mac-arm64');
+  assert.match(mac.os, /^macos-/);
+  assert.equal(mac.dist_script, 'dist:mac');
+  assert.match(rootPackage.scripts[mac.dist_script], /--platform=darwin-arm64 .*--mac --arm64 --publish never/);
+  assert.deepEqual(mac.artifact_path.trim().split('\n'), [
+    'dist/*-arm64.dmg', 'dist/*-arm64.zip', 'dist/latest-mac.yml', 'dist/*-arm64.zip.blockmap'
+  ]);
+  const macBuild = workflow.jobs.build.steps.find(step => step.if === "matrix.target == 'mac-arm64'");
+  assert.equal(macBuild.env.TOKEN_MONITOR_MAC_ADHOC, '1');
+  assert.ok(macBuild.run.includes('bash scripts/verify-macos-arm64.sh'));
+  assert.equal(workflow.jobs.release.steps.find(step => step.name === 'Upload complete release assets to draft').with.files, 'release-artifacts/*');
 
   const releaseTemplate = fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'RELEASE_TEMPLATE.md'), 'utf8');
   const fullChangelogSummaries = releaseTemplate

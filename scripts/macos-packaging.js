@@ -144,6 +144,14 @@ function widgetMacBuildConfig(baseMac = {}, options = {}) {
 
 function createBuilderConfig({ baseConfig, env = process.env, root = path.resolve(__dirname, '..') } = {}) {
   const source = baseConfig || {};
+  if (env.TOKEN_MONITOR_MAC_ADHOC === '1') {
+    if (widgetEnabled(env)) throw new Error('Ad-hoc desktop releases cannot include the Widget extension');
+    return {
+      ...source,
+      mac: { ...source.mac, identity: '-', forceCodeSigning: true, notarize: false, preAutoEntitlements: false },
+      extraMetadata: { ...source.extraMetadata, macSigning: 'ad-hoc' }
+    };
+  }
   return {
     ...source,
     mac: widgetMacBuildConfig(source.mac, { env, root })

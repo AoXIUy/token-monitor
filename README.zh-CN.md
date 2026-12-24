@@ -34,7 +34,7 @@
 
 ## Token Monitor 是什么？
 
-一款桌面应用，实时显示 Claude Code、Codex、Cursor、GitHub Copilot、Cherry Studio 等 57+ 种 AI 编程工具的 Token 用量与 AI 工具额度，具备实时多设备同步与历史使用趋势功能，并支持按工具、设备、模型、会话或项目分项显示。它出现在你目光所及之处：主窗口、MacBook 刘海、菜单栏或系统托盘、屏幕边缘、悬浮小窗，以及原生 macOS 小部件。
+一款桌面应用，实时显示 Claude Code、Codex、Cursor、GitHub Copilot、Cherry Studio 等 57+ 种 AI 编程工具的 Token 用量与 AI 工具额度，具备实时多设备同步与历史使用趋势功能，并支持按工具、设备、模型、会话或项目分项显示。它出现在你目光所及之处：主窗口、MacBook 刘海、菜单栏或系统托盘、屏幕边缘、悬浮小窗，以及单独构建的原生 macOS 小部件。
 
 ## 支持的工具
 
@@ -172,13 +172,7 @@
 
 ## 快速安装
 
-macOS 可通过官方 [Homebrew Cask](https://formulae.brew.sh/cask/token-monitor) 安装：
-
-```bash
-brew install --cask token-monitor
-```
-
-也可从 [GitHub Releases](https://github.com/Javis603/token-monitor/releases) 下载 macOS、Windows 或 Linux 版 App。
+从[本分支的 GitHub Releases](https://github.com/AoXIUy/token-monitor/releases/latest) 下载 Windows、Linux 或 Apple Silicon 版。
 
 启动 App 即可开始追踪这台设备的本地用量，无需配置 hub。完整说明请见[安装](#安装)。
 
@@ -226,7 +220,7 @@ brew install --cask token-monitor
 - **菜单栏（macOS）与系统托盘（Windows）弹出窗口**：图标旁可显示成本、token 数，或最接近用完的提供方剩余额度百分比
 - **菜单栏排版自定义**：菜单栏与悬浮小窗的显示内容可以直接挑内置版式，也可以选“自定义…”自己排——加入 AI 工具图标、额度条、百分比、重置时间、成本、Token 速率或自定义文字等项目，拖动排序并实时预览，每个项目还能各自指定 AI 工具、账号、额度周期与字体
 - **悬浮小窗模式**：可将组件收成可拖动的紧凑小窗，支持点击或悬停预览展开，并可显示托盘同款内容
-- **原生 macOS 小部件**：在 macOS 14+ 上通过小号、中号和大号布局查看 Token 用量与成本、趋势、各 AI 工具的剩余额度与重置时间、活动热力图，以及按工具或模型分类的明细
+- **原生 macOS 小部件（需单独构建 WidgetKit 版本）**：在 macOS 14+ 上通过小号、中号和大号布局查看 Token 用量与成本、趋势、各 AI 工具的剩余额度与重置时间、活动热力图，以及按工具或模型分类的明细
 - **分组视图**：可按额度、订阅、会话、工具、项目、模型、设备、趋势或状态分组查看
 - **外观控制**：界面主题（含浅色模式）与自定义颜色、各工具厂商色、macOS 与 Windows 原生玻璃样式、背景图片、文字大小与字体
 - **工具列表自定义**：可隐藏、置顶和拖曳排序主列表中的工具，不影响实际追踪
@@ -353,20 +347,13 @@ Token Monitor 对 Token 用量、账户额度和会话明细分别支持：
 
 ## 安装
 
-macOS 可通过官方 [Homebrew Cask](https://formulae.brew.sh/cask/token-monitor) 安装：
+从[本分支的发布页](https://github.com/AoXIUy/token-monitor/releases/latest) 下载对应平台的文件。Homebrew Cask 提供的是上游版本。
 
-```bash
-brew install --cask token-monitor
-```
+- **macOS 13+（Apple Silicon）** — 打开 arm64 DMG，将应用拖入“应用程序”，或使用 ZIP。桌面版不含 WidgetKit 扩展。应用采用 ad-hoc 签名，未经 Apple 公证，首次启动可能受系统限制。请参阅[下载校验说明](docs/code-signing.md)。
+- **Windows 10/11 x64** — 安装版和便携版均未签名。
+- **Linux x64** — Debian 安装包和 AppImage。
 
-也可从 [GitHub Releases](https://github.com/Javis603/token-monitor/releases) 下载。
-
-- **macOS（Apple Silicon）** — `.dmg`，已签名并 notarize
-- **macOS（Intel）** — x64 `.dmg`，已签名并 notarize
-- **Windows 10/11** — 安装版 `.exe`，[已签名](docs/code-signing.md)
-- **Linux x64** — `.AppImage`
-
-打包版会自动检查 GitHub Releases。有新版本时，界面会显示更新提示；受支持的平台也可在 设置 → 常规 中安装更新。
+应用会自动检查此分支的更新。Windows 安装版和 Linux AppImage 可在“设置 → 常规”中安装更新。macOS、Windows 便携版和 Debian 用户可通过“查看 release”下载新版本。
 
 ### 首次启动
 
@@ -445,11 +432,12 @@ npm install
 npm run dist:mac     # macOS arm64 .dmg → dist/
 npm run dist:mac:x64 # macOS Intel x64 .dmg → dist/
 npm run dist:win     # Windows x64 安装包 .exe → dist/
-npm run dist:linux   # Linux x64 AppImage → dist/
+npm run dist:linux   # Linux amd64 Debian → dist/
+npm run dist:linux:appimage # Linux x64 AppImage → dist/
 npm run pack         # 未打包的 app 目录（无安装包），方便本机快速测试
 ```
 
-产物会放在 `dist/`。Windows 和 Linux 请在对应系统上使用上面的 `dist:*` 脚本。如果要打包 macOS 发布版，需要本机有 Developer ID Application 签名身份；本地开发或未列出的平台请用 `npm start` 运行。
+产物会放在 `dist/`。Windows 和 Linux 请在对应系统上使用上面的 `dist:*` 脚本。在 Apple Silicon 上运行 `TOKEN_MONITOR_MAC_ADHOC=1 npm run dist:mac` 可生成本分支的 ad-hoc 签名版。默认 macOS 打包流程需要 Developer ID Application 签名身份。
 
 运行和打包脚本会在每个有 vendored 构建的目标上明确确保使用 pinned tokscale binary。其他源码平台会保留 npm binary，并过滤它不支持的 clients；`npm install`、lint 和测试不会下载它。
 

@@ -15,6 +15,10 @@ The fork's Windows application executable, installer and portable wrapper are ex
 
 Windows installer updates use this fork's GitHub Releases over HTTPS and verify the SHA-512 hashes from update metadata. `build.win.verifyUpdateCodeSignature` is explicitly `false`; no signing publisher is embedded in `app-update.yml`. Portable builds update manually through View release. Never treat an unsigned package as a signed upstream build.
 
+## Apple Silicon downloads
+
+The arm64 DMG and ZIP include an ad-hoc signed desktop app. It has no Developer ID certificate or Apple notarization. macOS may prevent first launch. Review [Apple’s guidance](https://support.apple.com/102445) and check the download with `shasum -a 256 Token-Monitor-<version>-arm64.dmg` against the release checksums. The signature checks bundle integrity without identifying the publisher. Use View release for manual updates.
+
 ## Future signing setup
 
 Before enabling signed releases, configure a signing identity authorized for this fork and restore the expected publisher checks for both packaging and updates. Keystore files, passwords and API tokens belong only in ignored local files or encrypted Actions Secrets.

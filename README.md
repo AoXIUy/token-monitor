@@ -34,7 +34,7 @@
 
 ## What is Token Monitor?
 
-A desktop app that shows live token usage and AI Tool Limits across 57+ AI coding tools — Claude Code, Codex, Cursor, GitHub Copilot, Cherry Studio, and more — with real-time multi-device sync, historical usage trends, and breakdowns by tool, device, model, session, or project. It lives wherever you look: the main window, the MacBook notch, the menu bar or system tray, the edge of the screen, a floating bubble, and native macOS widgets.
+A desktop app that shows live token usage and AI Tool Limits across 57+ AI coding tools — Claude Code, Codex, Cursor, GitHub Copilot, Cherry Studio, and more — with real-time multi-device sync, historical usage trends, and breakdowns by tool, device, model, session, or project. It lives wherever you look: the main window, the MacBook notch, the menu bar or system tray, the edge of the screen, a floating bubble, and, in WidgetKit builds, native macOS widgets.
 
 ## Supported Tools
 
@@ -172,13 +172,7 @@ Most usage monitors are useful on the machine they run on. Token Monitor is buil
 
 ## Quick Install
 
-On macOS, install through the official [Homebrew Cask](https://formulae.brew.sh/cask/token-monitor):
-
-```bash
-brew install --cask token-monitor
-```
-
-Or download the Windows or Linux app from [GitHub Releases](https://github.com/AoXIUy/token-monitor/releases).
+Download the Windows, Linux or Apple Silicon app from [this fork’s GitHub Releases](https://github.com/AoXIUy/token-monitor/releases/latest).
 
 Launch the app to start tracking this device locally, with no hub setup required. See [Installation](#installation) for full details.
 
@@ -226,7 +220,7 @@ Launch the app to start tracking this device locally, with no hub setup required
 - **Menu bar (macOS) and system tray (Windows) popover** — live cost, tokens, or the closest-to-empty provider limit % next to the icon
 - **Menu bar layout composer** — the menu bar and the floating bubble can use a built-in preset or a layout you build yourself: pick "Custom…" to add AI tool icons, quota bars, percentages, reset times, cost, the live token rate, or custom text, drag to reorder against a live preview, and give each item its own AI tool, account, quota window, and typeface
 - **Floating Bubble mode** — collapses the widget into a draggable mini-window with click or hover preview and tray-style content
-- **Native macOS Widgets** — View token usage and cost, trends, AI tool quota remaining and reset times, activity heatmaps, and breakdowns by tool or model in Small, Medium, and Large layouts on macOS 14+
+- **Native macOS Widgets (separate WidgetKit builds)** — View token usage and cost, trends, AI tool quota remaining and reset times, activity heatmaps, and breakdowns by tool or model in Small, Medium, and Large layouts on macOS 14+
 - **Breakdown views** — grouped by limits, subscriptions, sessions, tools, projects, models, devices, trends, or status
 - **Appearance controls** — interface themes (incl. a light mode) with custom colours, per-tool vendor colours, native glass styles on macOS and Windows, a background image, and text size and fonts
 - **Customizable tool list** — hide, pin, and reorder tools in the main dashboard without changing what gets tracked
@@ -356,12 +350,13 @@ Reasonix Sessions and Session Detail are read on demand from local files. Reason
 
 Download this fork from [GitHub Releases](https://github.com/AoXIUy/token-monitor/releases).
 
+- **macOS 13+ on Apple Silicon** — open the arm64 DMG and drag Token Monitor to Applications, or extract the ZIP. The desktop package omits the WidgetKit extension.
 - **Windows 10/11 x64** — setup and portable `.exe`
 - **Linux amd64 / x86_64** — `.deb` and `.AppImage`; install the Debian package with `sudo apt install ./Token-Monitor-<version>-amd64.deb`, or mark the AppImage executable and run it.
 
-This fork publishes only these two platforms. The upstream Homebrew Cask installs the upstream application.
+The macOS app has an ad-hoc signature and no Apple notarization. macOS may block first launch. See [download verification](docs/code-signing.md). The upstream Homebrew Cask installs the upstream application.
 
-Packaged builds check this fork's GitHub Releases automatically. When an update is available, the app shows an update indicator; Windows setup and Linux AppImage builds can also install from Settings → General. Linux `.deb` and Windows portable users download updates through View release.
+Packaged builds check this fork's GitHub Releases automatically. When an update is available, the app shows an update indicator; Windows setup and Linux AppImage builds can also install from Settings → General. macOS, Linux `.deb` and Windows portable users download updates through View release.
 
 ### First run
 
@@ -445,7 +440,7 @@ npm run dist:linux:appimage # Linux x86_64 AppImage → dist/
 npm run pack         # unpacked app dir (no installer), for quick local testing
 ```
 
-Output lands in `dist/`. Windows and Linux use the matching `dist:*` script above on the target OS. Packaging the macOS release build requires a local Developer ID Application signing identity; use `npm start` for local development or unsupported platforms.
+Output lands in `dist/`. Windows and Linux use the matching `dist:*` script above on the target OS. For the fork’s ad-hoc build, run `TOKEN_MONITOR_MAC_ADHOC=1 npm run dist:mac` on Apple Silicon. The default macOS packaging path requires a Developer ID Application signing identity.
 
 Runtime and packaging scripts explicitly ensure the pinned tokscale binary on every target with a vendored build. Other source platforms keep the npm binary and filter clients it does not support; `npm install`, lint, and tests do not download it.
 

@@ -1,10 +1,10 @@
 # 此分支的正式桌面发布
 
-发布仓库和应用内更新源均为 `AoXIUy/token-monitor`。此分支仅发布 Windows x64 安装版 / 便携版和 Linux amd64 `.deb` / x86_64 AppImage。原作者与 MIT 版权保持不变。
+发布仓库和应用内更新源均为 `AoXIUy/token-monitor`。此分支发布 Windows x64 安装版和便携版、Linux amd64 `.deb` 和 x86_64 AppImage、macOS arm64 DMG 和 ZIP。原作者与 MIT 版权保持不变。
 
 发布源码必须通过 `npm run verify`，并有匹配的稳定版本 `package.json`、锁文件和 `docs/releases/<version>.md`。从 **Actions → Release → Run workflow → main** 手动发布，或推送 `v<version>` 标签，每次只选一种方式。手动发布按源码版本创建标签；已有标签必须指向当前源码提交。不要移动已发布标签或覆盖公开附件；新源码使用新版本。
 
-工作流先在 Node 22 / 24 执行完整校验，然后在 Windows / Ubuntu runner 打包。发布前检查 Windows 未签名状态、Debian 包名 / 版本 / amd64 架构、打包内的更新仓库和更新元数据引用。它生成 `SHA256SUMS` 与记录源码 SHA、平台和 Windows 签名状态的 `release-metadata.json`，先上传到草稿，确认所有附件上传完整后才公开并标记 latest。已公开的版本拒绝再次发布；仅允许相同源码的草稿恢复上传。
+工作流先在 Node 22 / 24 执行完整校验，然后在 Windows、Ubuntu 和 macOS runner 打包。发布前检查 Windows 未签名状态、Debian 包名 / 版本 / amd64 架构、打包内的更新仓库和更新元数据引用。它生成 `SHA256SUMS` 与记录源码 SHA、平台、Windows 和 macOS 签名状态及公证状态的 `release-metadata.json`，先上传到草稿，确认所有附件上传完整后才公开并标记 latest。已公开的版本拒绝再次发布；仅允许相同源码的草稿恢复上传。
 
 ## Windows 签名与更新
 
@@ -14,8 +14,16 @@
 
 ## Linux 安装包
 
-运行 `npm run dist:linux` 构建 `Token-Monitor-<version>-amd64.deb`；维护者字段使用仓库维护者的 GitHub noreply 地址。下载后用 `sudo apt install ./Token-Monitor-<version>-amd64.deb` 安装。应用检查本仓库的 `latest-linux.yml`，通过“查看 release”下载更新并重新安装。AppImage 使用 `npm run dist:linux:appimage` 单独构建，输出 `Token-Monitor-<version>-x86_64.AppImage`，赋予执行权限后运行，支持应用内下载更新。两种 Linux 包在独立 runner 构建，避免 Debian 的 `package-type` 文件进入 AppImage；发布时合并两份 `latest-linux.yml`，保留各自文件名、大小和 SHA-512。此流程不发布 macOS 或其他架构。
+运行 `npm run dist:linux` 构建 `Token-Monitor-<version>-amd64.deb`；维护者字段使用仓库维护者的 GitHub noreply 地址。下载后用 `sudo apt install ./Token-Monitor-<version>-amd64.deb` 安装。应用检查本仓库的 `latest-linux.yml`，通过“查看 release”下载更新并重新安装。AppImage 使用 `npm run dist:linux:appimage` 单独构建，输出 `Token-Monitor-<version>-x86_64.AppImage`，赋予执行权限后运行，支持应用内下载更新。两种 Linux 包在独立 runner 构建，避免 Debian 的 `package-type` 文件进入 AppImage；发布时合并两份 `latest-linux.yml`，保留各自文件名、大小和 SHA-512。
 
-发布后下载公开附件，核对标签、`release-metadata.json` 源码 SHA、`SHA256SUMS`、更新元数据中的 SHA-512 和 Debian 架构。下载和静态校验不代表已经在真实 Windows / Debian 桌面上完成交互验收。
+## macOS Apple Silicon
+
+在 Apple Silicon 上执行 `npm ci` 和 `TOKEN_MONITOR_MAC_ADHOC=1 npm run dist:mac`，然后运行 `bash scripts/verify-macos-arm64.sh`。工作流解开 ZIP 并挂载 DMG，分别校验应用版本、主程序和内置 tokscale 的 arm64 架构与签名，运行内置扫描器和 Electron 的 Node 模式。发布附件包含 `Token-Monitor-<version>-arm64.dmg`、`Token-Monitor-<version>-arm64.zip`、ZIP 的 blockmap 和 `latest-mac.yml`。
+
+此构建适用于 macOS 13 及以上版本，仅包含桌面应用，不含 WidgetKit 扩展。应用使用 ad-hoc 签名，未经 Apple 公证，首次启动可能受系统限制。请先核对校验值并参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。打包后的 `package.json` 通过 `macSigning` 标识此发行方式，客户端保留更新检查，通过“查看 release”手动下载安装。保留默认 Developer ID 构建及独立的 Widget 打包路径。
+
+## 发布后验证
+
+发布后下载公开附件，核对标签、`release-metadata.json` 源码 SHA、`SHA256SUMS`、更新元数据中的 SHA-512 和 Debian 架构。下载和静态校验不代表已经在真实 Windows、Linux 或 macOS 桌面上完成交互验收。
 
 Android 仓库的签名和发布流程独立。桌面对话查询通过「设置 → 多设备同步」控制，默认开启；独立 Hub / Agent 仍需按[部署指南](session-conversations.md)分别启用。

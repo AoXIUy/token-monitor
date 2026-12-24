@@ -74,6 +74,15 @@ jobs:
               dist/*.AppImage
               dist/latest-linux.yml
               dist/*.blockmap
+          - os: macos-15
+            target: mac-arm64
+            dist_script: dist:mac
+            artifact_name: token-monitor-mac-arm64
+            artifact_path: |
+              dist/*-arm64.dmg
+              dist/*-arm64.zip
+              dist/latest-mac.yml
+              dist/*-arm64.zip.blockmap
     runs-on: ${{ matrix.os }}
     permissions:
       actions: read
@@ -100,6 +109,16 @@ jobs:
       - name: Verify Electron packaging version
         run: |
           node -e "const config = require('./scripts/electron-builder.config.js'); const installed = require('electron/package.json').version; const effective = config.electronVersion || installed; const expected = process.env.TOKEN_MONITOR_LINUX_ELECTRON_VERSION || installed; console.log('Electron packaging version:', effective, '(installed:', installed + ')'); if (effective !== expected) throw new Error('Electron packaging version mismatch: expected ' + expected + ', got ' + effective);"
+      - name: Build Apple Silicon DMG and ZIP
+        if: matrix.target == 'mac-arm64'
+        env:
+          TOKEN_MONITOR_MAC_ADHOC: '1'
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.arch')" = arm64
+          npm run ${{ matrix.dist_script }}
+          bash scripts/verify-macos-arm64.sh
       - name: Build Linux package
         if: matrix.target == 'linux' || matrix.target == 'linux-appimage'
         run: npm run ${{ matrix.dist_script }}
@@ -136,7 +155,7 @@ jobs:
         shell: bash
         env:
           LINUX_PACKAGE_TYPE: ${{ matrix.target == 'linux' && 'deb' || matrix.target == 'linux-appimage' && 'AppImage' || '' }}
-          UPDATE_CONFIG: ${{ matrix.target == 'win' && 'dist/win-unpacked/resources/app-update.yml' || 'dist/linux-unpacked/resources/app-update.yml' }}
+          UPDATE_CONFIG: ${{ matrix.target == 'win' && 'dist/win-unpacked/resources/app-update.yml' || matrix.target == 'mac-arm64' && 'dist/mac-arm64/Token Monitor.app/Contents/Resources/app-update.yml' || 'dist/linux-unpacked/resources/app-update.yml' }}
         run: |
           node <<'NODE'
           const fs = require('node:fs');
@@ -167,6 +186,12 @@ jobs:
           if (context.module.exports.RELEASES_LATEST_URL !== 'https://github.com/AoXIUy/token-monitor/releases/latest') {
             throw Error('Packaged updater does not load or points to another repository');
           }
+          if (process.platform === 'darwin') {
+            const support = context.module.exports.appUpdateInstallSupport({ isPackaged: true, platform: 'darwin', env: {} });
+            if (metadata.macSigning !== 'ad-hoc' || support.supported || support.reason !== 'mac-adhoc') {
+              throw Error('Ad-hoc macOS builds must offer manual installation');
+            }
+          }
           NODE
       - name: Verify updater artifact names
         run: npm run verify:release-artifact-names
@@ -192,7 +217,7 @@ jobs:
         with:
           path: artifacts
           pattern: token-monitor-*
-      - name: Stage Windows and Linux release artifacts
+      - name: Stage Windows, Linux and macOS release artifacts
         shell: bash
         run: |
           set -euo pipefail
@@ -207,6 +232,11 @@ jobs:
           done < <(find artifacts -mindepth 2 -type f ! -name 'latest-linux.yml' -print0)
           node scripts/merge-linux-updater-metadata.js release-artifacts/latest-linux.yml artifacts/token-monitor-linux-appimage/latest-linux.yml artifacts/token-monitor-linux/latest-linux.yml
           node scripts/verify-updater-artifact-names.js release-artifacts
+          version=$(node -p "require('./package.json').version")
+          for suffix in dmg zip zip.blockmap; do
+            test -s "release-artifacts/Token-Monitor-$version-arm64.$suffix"
+          done
+          test -s release-artifacts/latest-mac.yml
       - name: Prepare reviewed release notes
         id: version
         run: node -e "const fs=require('node:fs'); const version=require('./package.json').version; fs.copyFileSync('docs/releases/'+version+'.md','release-notes.md'); fs.appendFileSync(process.env.GITHUB_OUTPUT,'tag=v'+version+'\n')"
@@ -222,7 +252,8 @@ jobs:
           fs.writeFileSync(path.join(dir, 'SHA256SUMS'), assets.map(a => a.sha256+'  '+a.name).join('\n')+'\n');
           fs.writeFileSync(path.join(dir, 'release-metadata.json'), JSON.stringify({version: require('./package.json').version,
             tag: 'v'+require('./package.json').version, commit: process.env.GITHUB_SHA,
-            platforms: ['windows-x64', 'linux-deb-amd64', 'linux-appimage-x86_64'], windowsSigning: 'unsigned', assets}, null, 2)+'\n');
+            platforms: ['windows-x64', 'linux-deb-amd64', 'linux-appimage-x86_64', 'macos-arm64'],
+            windowsSigning: 'unsigned', macSigning: 'ad-hoc', macNotarized: false, assets}, null, 2)+'\n');
           NODE
       - name: Create or resume source-matched draft
         id: draft
