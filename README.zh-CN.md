@@ -2,7 +2,7 @@
    <a href="./README.md">EN</a> | <strong>简</strong> | <a href="./README.zh-TW.md">繁</a> | <a href="./README.ko.md">KO</a> | <a href="./README.ja.md">JA</a> | <a href="./README.pt-BR.md">PT</a>
 </p>
 
-> **AI 辅助开发项目（AI-Assisted Project）：** 本维护分支（[AoXIUy/token-monitor](https://github.com/AoXIUy/token-monitor)）基于官方上游 [Javis603/token-monitor](https://github.com/Javis603/token-monitor)，由 AI 辅助设计与开发、并经人工审阅与自动化测试验证。本分支新增了独立 [Antigravity 账号管理](src/electron/antigravityManager/index.js) 与面向配套安卓只读客户端 [AoXIUy/token-monitor-For-Android](https://github.com/AoXIUy/token-monitor-For-Android) 的 Hub 脱敏快照同步、[安卓端在线 Antigravity / Codex 对话查询](docs/session-conversations.md)（仅在请求时读取且 Hub 不持久化）、[实时会话输出速率](docs/session-realtime.md)、可选非阻塞式 [Codex / Antigravity 审批提醒](docs/approval-alerts.md)、[日/周/月项目分析报告与 MCP 集成](docs/reports-mcp.md)，以及[第三方 AI API 报告分析与 OpenClaw 微信集成](docs/openclaw-wechat.md)（内置免外置 CLI 微信 ClawBot 双向问答运行时、事件主动推送、扩展数据查询、MCP 工具/资源/提示词与桌面端 `local` 模式回环桥接）。详见[分支发布说明](docs/releasing-fork.md)与 [0.121.3 更新日志](docs/releases/0.121.3.md)。
+> **AI 辅助开发项目（AI-Assisted Project）：** 本维护分支（[AoXIUy/token-monitor](https://github.com/AoXIUy/token-monitor)）基于官方上游 [Javis603/token-monitor](https://github.com/Javis603/token-monitor)，由 AI 辅助设计与开发、并经人工审阅与自动化测试验证。本分支新增了独立 [Antigravity 账号管理](src/electron/antigravityManager/index.js) 与面向配套安卓只读客户端 [AoXIUy/token-monitor-For-Android](https://github.com/AoXIUy/token-monitor-For-Android) 的 Hub 脱敏快照同步、[安卓端在线 Antigravity / Codex 对话查询](docs/session-conversations.md)（仅在请求时读取且 Hub 不持久化）、[实时会话输出速率](docs/session-realtime.md)、可选非阻塞式 [Codex / Antigravity 审批提醒](docs/approval-alerts.md)、[日/周/月项目分析报告与 MCP 集成](docs/reports-mcp.md)，以及[第三方 AI API 报告分析与 OpenClaw 微信集成](docs/openclaw-wechat.md)（内置免外置 CLI 微信 ClawBot 双向问答运行时、事件主动推送、扩展数据查询、MCP 工具/资源/提示词与桌面端 `local` 模式回环桥接）。详见[分支发布说明](docs/releasing-fork.md)与 [0.122.0 更新日志](docs/releases/0.122.0.md)。
 
 <div align="center">
     <img src=".github/assets/app.png" alt="Token Monitor logo" width="120">
@@ -220,7 +220,7 @@
 - **菜单栏（macOS）与系统托盘（Windows）弹出窗口**：图标旁可显示成本、token 数，或最接近用完的提供方剩余额度百分比
 - **菜单栏排版自定义**：菜单栏与悬浮小窗的显示内容可以直接挑内置版式，也可以选“自定义…”自己排——加入 AI 工具图标、额度条、百分比、重置时间、成本、Token 速率或自定义文字等项目，拖动排序并实时预览，每个项目还能各自指定 AI 工具、账号、额度周期与字体
 - **悬浮小窗模式**：可将组件收成可拖动的紧凑小窗，支持点击或悬停预览展开，并可显示托盘同款内容
-- **原生 macOS 小部件（需单独构建 WidgetKit 版本）**：在 macOS 14+ 上通过小号、中号和大号布局查看 Token 用量与成本、趋势、各 AI 工具的剩余额度与重置时间、活动热力图，以及按工具或模型分类的明细
+- **原生 macOS 小部件**：在 macOS 14+ 上通过小号、中号和大号布局查看 Token 用量与成本、趋势、各 AI 工具的剩余额度与重置时间、活动热力图，以及按工具或模型分类的明细。此功能需要单独构建 WidgetKit 版本。
 - **分组视图**：可按额度、订阅、会话、工具、项目、模型、设备、趋势或状态分组查看
 - **外观控制**：界面主题（含浅色模式）与自定义颜色、各工具厂商色、macOS 与 Windows 原生玻璃样式、背景图片、文字大小与字体
 - **工具列表自定义**：可隐藏、置顶和拖曳排序主列表中的工具，不影响实际追踪
