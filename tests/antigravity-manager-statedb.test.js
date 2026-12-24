@@ -219,7 +219,7 @@ test('stateDb injectTokenToDbAsync writes token and machine IDs in one transacti
     env: {}
   });
   assert.ok(idePaths.some((p) => p.includes('AntigravityIDE')));
-  assert.ok(classicPaths.some((p) => p.includes(path.join('.config', 'antigravity', 'User'))));
+  assert.ok(classicPaths.includes('/home/tester/.config/antigravity/User/globalStorage/state.vscdb'));
 });
 
 test('stateDb handles Windows APPDATA fallback, Linux XDG_CONFIG_HOME/servers, locked DB snapshot fallback, and authStateWithContext JSON', async (t) => {
