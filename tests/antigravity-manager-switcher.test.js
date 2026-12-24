@@ -1454,7 +1454,35 @@ test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified 
     ...extra
   });
 
-  // 2. Classic 2.42.0 unified session with missing gemini:antigravity-unified must NOT silently succeed on ordinary keyring alone
+  // 1b. Classic 2.43.1 with ONLY credential-user-scope (NO ~/.gemini/antigravity-unified-session)
+  // uses the legacy consumer slot and must NOT be blocked when gemini:antigravity-unified is absent
+  const storeScopeOnly = createAntigravityManagerStore({ baseDir: path.join(root, 'store-scope-only') });
+  storeScopeOnly.upsertAccount({ email: tokA.email }, tokA);
+  const savedBScopeOnly = storeScopeOnly.upsertAccount({ email: tokB.email }, tokB);
+  const secretsScopeOnly = new Map([
+    [keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tokA)]
+  ]);
+  const scopeOnlyDeps = makeClassicDeps('2.43.1', makeMockLinuxKeyring(secretsScopeOnly));
+  const scopeOnlyPlan = await switcher.resolveSwitchPlanAsync({
+    targetClient: 'classic',
+    deps: scopeOnlyDeps
+  });
+  assert.equal(scopeOnlyPlan.unifiedMarkers.scopeExists, true);
+  assert.equal(scopeOnlyPlan.unifiedMarkers.markerExists, false);
+  assert.equal(scopeOnlyPlan.requiresUnifiedEntry, false, 'credential-user-scope alone must not require gemini:antigravity-unified');
+  assert.equal(scopeOnlyPlan.unifiedClassicSession, true, 'Classic 2.40+ still uses full restart when credential-user-scope exists');
+  const scopeOnlyOutcome = await switcher.switchAccount({
+    account: savedBScopeOnly,
+    tokenData: storeScopeOnly.getAccountToken(savedBScopeOnly.id),
+    targetClient: 'classic',
+    store: storeScopeOnly,
+    deps: scopeOnlyDeps
+  });
+  assert.equal(scopeOnlyOutcome.ok, true, 'Classic 2.43.1 legacy slot switch must succeed when only credential-user-scope exists');
+
+  // 2. Classic 2.42.0 unified session (~/.gemini/antigravity-unified-session present) with missing
+  // gemini:antigravity-unified must NOT silently succeed on ordinary keyring alone
+  fs.writeFileSync(path.join(geminiDir, 'antigravity-unified-session'), '1', 'utf8');
   const storeMissingUnified = createAntigravityManagerStore({ baseDir: path.join(root, 'store-missing') });
   storeMissingUnified.upsertAccount({ email: tokA.email }, tokA);
   const savedBMissing = storeMissingUnified.upsertAccount({ email: tokB.email }, tokB);
@@ -1910,4 +1938,148 @@ test('keyring syncUnifiedAppKeyringAsync fails closed on read-back mismatch and 
   assert.equal(cleanLinuxSpawnEnv.ELECTRON_RUN_AS_NODE, undefined);
   assert.equal(cleanLinuxSpawnEnv.NODE_OPTIONS, undefined);
   assert.equal(cleanLinuxSpawnEnv.LD_LIBRARY_PATH, '/usr/local/lib');
+});
+
+test('processManager reads app.asar strictly via unpatched rawFs without leaking Electron ASAR handles and detects Antigravity updater', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-asar-rawfs-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const exePath = path.join(dir, 'Antigravity.exe');
+  const resourcesDir = path.join(dir, 'resources');
+  fs.mkdirSync(resourcesDir, { recursive: true });
+  fs.writeFileSync(exePath, '', 'utf8');
+
+  // Build a minimal valid Chromium Pickle app.asar containing package.json ("2.43.1")
+  const pkgContent = Buffer.from(JSON.stringify({ name: 'antigravity', version: '2.43.1' }), 'utf8');
+  const headerJson = Buffer.from(JSON.stringify({
+    files: {
+      'package.json': { size: pkgContent.length, offset: '0' }
+    }
+  }), 'utf8');
+  const paddedLen = Math.ceil(headerJson.length / 4) * 4;
+  const headerPickle = Buffer.alloc(16 + paddedLen);
+  headerPickle.writeUInt32LE(4, 0);
+  headerPickle.writeUInt32LE(8 + paddedLen, 4);
+  headerPickle.writeUInt32LE(4 + paddedLen, 8);
+  headerPickle.writeUInt32LE(headerJson.length, 12);
+  headerJson.copy(headerPickle, 16);
+  const asarPath = path.join(resourcesDir, 'app.asar');
+  fs.writeFileSync(asarPath, Buffer.concat([headerPickle, pkgContent]));
+
+  // Patched `fs` must NEVER be called with any `.asar` path (otherwise Electron caches a permanent OS lock)
+  const patchedFs = {
+    existsSync: (p) => {
+      assert.equal(String(p).toLowerCase().includes('.asar'), false, `patched fs.existsSync must not touch ${p}`);
+      return fs.existsSync(p);
+    },
+    readFileSync: (p, enc) => {
+      assert.equal(String(p).toLowerCase().includes('.asar'), false, `patched fs.readFileSync must not touch ${p}`);
+      return fs.readFileSync(p, enc);
+    },
+    promises: {
+      readFile: async (p, enc) => {
+        assert.equal(String(p).toLowerCase().includes('.asar'), false, `patched fs.promises.readFile must not touch ${p}`);
+        return fs.promises.readFile(p, enc);
+      }
+    }
+  };
+
+  let openSyncCount = 0;
+  let closeSyncCount = 0;
+  let openAsyncCount = 0;
+  let closeAsyncCount = 0;
+  const trackedRawFs = {
+    openSync: (...a) => {
+      const fd = fs.openSync(...a);
+      openSyncCount += 1;
+      return fd;
+    },
+    readSync: (...a) => fs.readSync(...a),
+    closeSync: (fd) => {
+      closeSyncCount += 1;
+      return fs.closeSync(fd);
+    },
+    existsSync: (...a) => fs.existsSync(...a),
+    readFileSync: (...a) => fs.readFileSync(...a),
+    promises: {
+      open: async (...a) => {
+        const h = await fs.promises.open(...a);
+        openAsyncCount += 1;
+        const origClose = h.close.bind(h);
+        h.close = async () => {
+          closeAsyncCount += 1;
+          return origClose();
+        };
+        return h;
+      },
+      readFile: (...a) => fs.promises.readFile(...a)
+    }
+  };
+
+  assert.equal(processManager.detectAntigravityVersion(exePath, { fs: patchedFs, rawFs: trackedRawFs }), '2.43.1');
+  assert.equal(openSyncCount, closeSyncCount, 'sync ASAR open/close counts must match exactly');
+  assert.ok(openSyncCount >= 1);
+
+  assert.equal(await processManager.detectAntigravityVersionAsync(exePath, { fs: patchedFs, rawFs: trackedRawFs }), '2.43.1');
+  assert.equal(openAsyncCount, closeAsyncCount, 'async ASAR open/close counts must match exactly');
+  assert.ok(openAsyncCount >= 1);
+
+  // Antigravity updater detection
+  assert.equal(processManager.isAntigravityUpdaterProcess({
+    name: 'Antigravity-x64.exe',
+    exePath: 'C:\\Users\\dev\\AppData\\Local\\antigravity-updater\\pending\\Antigravity-x64.exe',
+    args: '"C:\\Users\\dev\\AppData\\Local\\antigravity-updater\\pending\\Antigravity-x64.exe" --updated'
+  }), true);
+  assert.equal(processManager.isAntigravityUpdaterProcess({
+    name: 'Antigravity.exe',
+    exePath: 'C:\\Users\\dev\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+    args: '"C:\\Users\\dev\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe"'
+  }), false);
+  assert.equal(processManager.isAntigravityUpdaterProcess({
+    name: 'Token Monitor.exe',
+    exePath: 'F:\\Token Monitor\\Token Monitor.exe',
+    args: '"F:\\Token Monitor\\Token Monitor.exe"'
+  }), false);
+});
+
+test('keyring.buildUnifiedAppPayload aligns unified flag with explicit oauthClientKey while preserving unspecified payloads', () => {
+  const baseRaw = JSON.stringify({
+    token: { access_token: 'ya29.old', refresh_token: '1//old', token_type: 'Bearer', expiry: '2027-01-01T00:00:00Z' },
+    auth_method: 'consumer',
+    unified: true,
+    id_token_email: 'old@example.test',
+    writer_id: 'w-243'
+  });
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+
+  // Standard consumer OAuth client (1071006060591-...) clears unified flag so Antigravity refreshes via consumer client
+  const stdOut = JSON.parse(keyring.buildUnifiedAppPayload(baseRaw, {
+    accessToken: 'ya29.std',
+    refreshToken: '1//std',
+    expiryTimestamp: exp,
+    email: 'std@example.test',
+    oauthClientKey: 'antigravity_enterprise'
+  }));
+  assert.equal(stdOut.unified, false);
+  assert.equal(stdOut.writer_id, 'w-243');
+  assert.equal(stdOut.token.refresh_token, '1//std');
+
+  // Unified/GCP OAuth client (884354919052-...) keeps unified: true
+  const gcpOut = JSON.parse(keyring.buildUnifiedAppPayload(baseRaw, {
+    accessToken: 'ya29.gcp',
+    refreshToken: '1//gcp',
+    expiryTimestamp: exp,
+    email: 'gcp@example.test',
+    oauthClientKey: 'antigravity_gcp'
+  }));
+  assert.equal(gcpOut.unified, true);
+
+  // Unspecified oauthClientKey preserves existing unified flag verbatim
+  const unspecifiedOut = JSON.parse(keyring.buildUnifiedAppPayload(baseRaw, {
+    accessToken: 'ya29.unk',
+    refreshToken: '1//unk',
+    expiryTimestamp: exp,
+    email: 'unk@example.test'
+  }));
+  assert.equal(unspecifiedOut.unified, true);
 });

@@ -643,6 +643,37 @@ function isAntigravityRunning(targetIde = null, deps = {}) {
 }
 
 /**
+ * Detect whether Antigravity's own updater / NSIS installer is currently running so
+ * auto-switch does not interfere while Antigravity is restarting to install an update.
+ *
+ * @param {{ name?: string, exePath?: string, argv0?: string, args?: string } | null | undefined} proc
+ * @returns {boolean}
+ */
+function isAntigravityUpdaterProcess(proc) {
+  if (!proc) return false;
+  const nameL = String(proc.name || '').toLowerCase();
+  const exeL = String(proc.exePath || '').toLowerCase().replace(/\\/g, '/');
+  const argsL = String(proc.args || '').toLowerCase().replace(/\\/g, '/');
+  if (isManagerOrToolsProcess(nameL, exeL, argsL)) return false;
+  if (exeL.includes('/antigravity-updater/') || argsL.includes('/antigravity-updater/')) {
+    return true;
+  }
+  return (
+    /(?:^|\/)antigravity[-_. ]?(?:setup|installer|updater|update)(?:[-_.0-9a-z]*)?(?:\.exe)?$/i.test(exeL)
+    || /^antigravity[-_. ]?(?:setup|installer|updater|update)(?:[-_.0-9a-z]*)?(?:\.exe)?$/i.test(nameL)
+  );
+}
+
+/**
+ * @param {{ platform?: NodeJS.Platform, execFileSync?: typeof execFileSync, listProcesses?: () => ReturnType<typeof listProcesses> }} [deps]
+ * @returns {boolean}
+ */
+function isAntigravityUpdaterRunning(deps = {}) {
+  const procs = deps.listProcesses ? deps.listProcesses() : listProcesses(deps);
+  return Array.isArray(procs) && procs.some((p) => isAntigravityUpdaterProcess(p));
+}
+
+/**
  * @param {string} processName
  * @param {{ platform?: NodeJS.Platform, execFileSync?: typeof execFileSync, listProcesses?: () => ReturnType<typeof listProcesses> }} [deps]
  * @returns {boolean}
@@ -1133,34 +1164,55 @@ function extractManifestVersion(parsed, isProductJson) {
 }
 
 /**
+ * Return Electron's unpatched `original-fs` when running inside Electron so reading external
+ * `.asar` archives never registers a permanent handle inside Electron's `asar::GetOrCreateArchive`
+ * cache (which otherwise blocks Antigravity's Windows installer from overwriting `app.asar`).
+ *
+ * @returns {typeof fs}
+ */
+let cachedUnpatchedFs = /** @type {typeof fs | null} */ (null);
+function getUnpatchedFs() {
+  if (cachedUnpatchedFs) return cachedUnpatchedFs;
+  if (process.versions?.electron) {
+    try {
+      cachedUnpatchedFs = /** @type {typeof fs} */ (require('original-fs'));
+      return cachedUnpatchedFs;
+    } catch (_) {}
+  }
+  cachedUnpatchedFs = fs;
+  return cachedUnpatchedFs;
+}
+
+/**
  * Read a top-level JSON entry (`product.json` / `package.json`) directly from an Electron
- * `app.asar` Chromium Pickle header so version detection works both inside Electron and
- * under plain Node.js without external ASAR dependencies.
+ * `app.asar` Chromium Pickle header via unpatched raw file descriptors so version detection works
+ * both inside Electron and under plain Node.js without leaving an ASAR archive handle cached.
  *
  * @param {string} asarPath
  * @param {string} entryName
+ * @param {typeof fs} [rawFs]
  * @returns {any | null}
  */
-function readJsonFromAsarFileSync(asarPath, entryName) {
+function readJsonFromAsarFileSync(asarPath, entryName, rawFs = getUnpatchedFs()) {
   let fd = -1;
   try {
-    fd = fs.openSync(asarPath, 'r');
+    fd = rawFs.openSync(asarPath, 'r');
     const pre = Buffer.alloc(16);
-    if (fs.readSync(fd, pre, 0, 16, 0) < 16) return null;
+    if (rawFs.readSync(fd, pre, 0, 16, 0) < 16) return null;
     const headerSize = pre.readUInt32LE(4);
     const jsonByteLen = pre.readUInt32LE(12);
     if (headerSize <= 0 || jsonByteLen <= 0 || jsonByteLen > 16 * 1024 * 1024 || jsonByteLen > headerSize) {
       return null;
     }
     const headerBuf = Buffer.alloc(jsonByteLen);
-    if (fs.readSync(fd, headerBuf, 0, jsonByteLen, 16) < jsonByteLen) return null;
+    if (rawFs.readSync(fd, headerBuf, 0, jsonByteLen, 16) < jsonByteLen) return null;
     const index = JSON.parse(headerBuf.toString('utf8'));
     const entry = index?.files?.[entryName];
     if (!entry || typeof entry !== 'object') return null;
     if (entry.unpacked === true) {
       const unpackedPath = path.join(`${asarPath}.unpacked`, entryName);
-      if (!fs.existsSync(unpackedPath)) return null;
-      return JSON.parse(fs.readFileSync(unpackedPath, 'utf8'));
+      if (!rawFs.existsSync(unpackedPath)) return null;
+      return JSON.parse(rawFs.readFileSync(unpackedPath, 'utf8'));
     }
     const offset = Number(entry.offset);
     const size = Number(entry.size);
@@ -1169,13 +1221,13 @@ function readJsonFromAsarFileSync(asarPath, entryName) {
     }
     const contentBuf = Buffer.alloc(size);
     const dataOffset = 8 + headerSize + offset;
-    if (fs.readSync(fd, contentBuf, 0, size, dataOffset) < size) return null;
+    if (rawFs.readSync(fd, contentBuf, 0, size, dataOffset) < size) return null;
     return JSON.parse(contentBuf.toString('utf8'));
   } catch (_) {
     return null;
   } finally {
     if (fd >= 0) {
-      try { fs.closeSync(fd); } catch (_) {}
+      try { rawFs.closeSync(fd); } catch (_) {}
     }
   }
 }
@@ -1185,13 +1237,14 @@ function readJsonFromAsarFileSync(asarPath, entryName) {
  *
  * @param {string} asarPath
  * @param {string} entryName
+ * @param {typeof fs} [rawFs]
  * @returns {Promise<any | null>}
  */
-async function readJsonFromAsarFileAsync(asarPath, entryName) {
+async function readJsonFromAsarFileAsync(asarPath, entryName, rawFs = getUnpatchedFs()) {
   /** @type {import('node:fs').promises.FileHandle | null} */
   let handle = null;
   try {
-    handle = await fs.promises.open(asarPath, 'r');
+    handle = await rawFs.promises.open(asarPath, 'r');
     const pre = Buffer.alloc(16);
     const preRead = await handle.read(pre, 0, 16, 0);
     if (preRead.bytesRead < 16) return null;
@@ -1208,7 +1261,7 @@ async function readJsonFromAsarFileAsync(asarPath, entryName) {
     if (!entry || typeof entry !== 'object') return null;
     if (entry.unpacked === true) {
       const unpackedPath = path.join(`${asarPath}.unpacked`, entryName);
-      return JSON.parse(await fs.promises.readFile(unpackedPath, 'utf8'));
+      return JSON.parse(await rawFs.promises.readFile(unpackedPath, 'utf8'));
     }
     const offset = Number(entry.offset);
     const size = Number(entry.size);
@@ -1230,18 +1283,21 @@ async function readJsonFromAsarFileAsync(asarPath, entryName) {
 
 /**
  * @param {string | null} exePath
+ * @param {{ fs?: typeof fs, rawFs?: typeof fs }} [deps]
  * @returns {string | null}
  */
-function detectAntigravityVersion(exePath) {
+function detectAntigravityVersion(exePath, deps = {}) {
   if (!exePath) return null;
+  const fsApi = deps.fs || fs;
+  const rawFs = deps.rawFs || getUnpatchedFs();
   const baseDir = path.dirname(exePath);
+  // Keep plain directories strictly separate from `app.asar`: accessing `.../app.asar/package.json`
+  // through Electron's patched `node:fs` leaks a permanent OS file lock on Antigravity's `app.asar`.
   const dirs = [
     baseDir,
     path.resolve(baseDir, '..'),
     path.resolve(baseDir, '..', 'Resources', 'app'),
-    path.resolve(baseDir, 'resources', 'app'),
-    path.resolve(baseDir, '..', 'Resources', 'app.asar'),
-    path.resolve(baseDir, 'resources', 'app.asar')
+    path.resolve(baseDir, 'resources', 'app')
   ];
   const asarFiles = [
     path.resolve(baseDir, '..', 'Resources', 'app.asar'),
@@ -1250,28 +1306,28 @@ function detectAntigravityVersion(exePath) {
   for (const dir of dirs) {
     const productPath = path.join(dir, 'product.json');
     try {
-      if (fs.existsSync(productPath)) {
-        const ver = extractManifestVersion(JSON.parse(fs.readFileSync(productPath, 'utf8')), true);
+      if (fsApi.existsSync(productPath)) {
+        const ver = extractManifestVersion(JSON.parse(fsApi.readFileSync(productPath, 'utf8')), true);
         if (ver) return ver;
       }
     } catch (_) {}
   }
   for (const asarPath of asarFiles) {
-    const parsed = readJsonFromAsarFileSync(asarPath, 'product.json');
+    const parsed = readJsonFromAsarFileSync(asarPath, 'product.json', rawFs);
     const ver = parsed ? extractManifestVersion(parsed, true) : null;
     if (ver) return ver;
   }
   for (const dir of dirs) {
     const pkgPath = path.join(dir, 'package.json');
     try {
-      if (fs.existsSync(pkgPath)) {
-        const ver = extractManifestVersion(JSON.parse(fs.readFileSync(pkgPath, 'utf8')), false);
+      if (fsApi.existsSync(pkgPath)) {
+        const ver = extractManifestVersion(JSON.parse(fsApi.readFileSync(pkgPath, 'utf8')), false);
         if (ver) return ver;
       }
     } catch (_) {}
   }
   for (const asarPath of asarFiles) {
-    const parsed = readJsonFromAsarFileSync(asarPath, 'package.json');
+    const parsed = readJsonFromAsarFileSync(asarPath, 'package.json', rawFs);
     const ver = parsed ? extractManifestVersion(parsed, false) : null;
     if (ver) return ver;
   }
@@ -1280,18 +1336,19 @@ function detectAntigravityVersion(exePath) {
 
 /**
  * @param {string | null} exePath
+ * @param {{ fs?: typeof fs, rawFs?: typeof fs }} [deps]
  * @returns {Promise<string | null>}
  */
-async function detectAntigravityVersionAsync(exePath) {
+async function detectAntigravityVersionAsync(exePath, deps = {}) {
   if (!exePath) return null;
+  const fsApi = deps.fs || fs;
+  const rawFs = deps.rawFs || getUnpatchedFs();
   const baseDir = path.dirname(exePath);
   const dirs = [
     baseDir,
     path.resolve(baseDir, '..'),
     path.resolve(baseDir, '..', 'Resources', 'app'),
-    path.resolve(baseDir, 'resources', 'app'),
-    path.resolve(baseDir, '..', 'Resources', 'app.asar'),
-    path.resolve(baseDir, 'resources', 'app.asar')
+    path.resolve(baseDir, 'resources', 'app')
   ];
   const asarFiles = [
     path.resolve(baseDir, '..', 'Resources', 'app.asar'),
@@ -1300,24 +1357,24 @@ async function detectAntigravityVersionAsync(exePath) {
   for (const dir of dirs) {
     const productPath = path.join(dir, 'product.json');
     try {
-      const ver = extractManifestVersion(JSON.parse(await fs.promises.readFile(productPath, 'utf8')), true);
+      const ver = extractManifestVersion(JSON.parse(await fsApi.promises.readFile(productPath, 'utf8')), true);
       if (ver) return ver;
     } catch (_) {}
   }
   for (const asarPath of asarFiles) {
-    const parsed = await readJsonFromAsarFileAsync(asarPath, 'product.json');
+    const parsed = await readJsonFromAsarFileAsync(asarPath, 'product.json', rawFs);
     const ver = parsed ? extractManifestVersion(parsed, true) : null;
     if (ver) return ver;
   }
   for (const dir of dirs) {
     const pkgPath = path.join(dir, 'package.json');
     try {
-      const ver = extractManifestVersion(JSON.parse(await fs.promises.readFile(pkgPath, 'utf8')), false);
+      const ver = extractManifestVersion(JSON.parse(await fsApi.promises.readFile(pkgPath, 'utf8')), false);
       if (ver) return ver;
     } catch (_) {}
   }
   for (const asarPath of asarFiles) {
-    const parsed = await readJsonFromAsarFileAsync(asarPath, 'package.json');
+    const parsed = await readJsonFromAsarFileAsync(asarPath, 'package.json', rawFs);
     const ver = parsed ? extractManifestVersion(parsed, false) : null;
     if (ver) return ver;
   }
@@ -2212,11 +2269,14 @@ module.exports = {
   getLanguageServerPids,
   getMainRunningInstances,
   getRunningInstances,
+  getUnpatchedFs,
   getUserDataDirFromProcess,
   hasStdinBridgeLanguageServer,
   isAntigravityIdePath,
   isAntigravityIdeStr,
   isAntigravityRunning,
+  isAntigravityUpdaterProcess,
+  isAntigravityUpdaterRunning,
   isHelperProcess,
   isManagerOrToolsProcess,
   isProcessRunningByName,
@@ -2232,6 +2292,8 @@ module.exports = {
   parsePosixMetaMap,
   parseWin32CreationDate,
   processSignature,
+  readJsonFromAsarFileAsync,
+  readJsonFromAsarFileSync,
   sanitizeRestartArgs,
   startAntigravity,
   terminatePidAsync,

@@ -1681,3 +1681,61 @@ test('only accepted local RPC readings replace the remembered Antigravity email'
   assert.equal((await inFlight).superseded, true);
   assert.deepEqual(observed, ['first@example.com', 'second@example.com']);
 });
+
+test('Antigravity CLI suppresses host browser OAuth via ANTIGRAVITY_VSCODE_HOST=1 and terminates immediately on ANTIGRAVITY_OPEN_URL', async (t) => {
+  const { EventEmitter } = require('node:events');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-agy-no-browser-'));
+  fs.writeFileSync(path.join(dir, process.platform === 'win32' ? 'agy.exe' : 'agy'), '');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const seenEnvs = [];
+  let killedSignals = [];
+  let usageCalls = 0;
+  const retryEvents = [];
+  const runtime = createLimitsRuntime({ limitProviders: ['antigravity'], antigravityQuotaSource: 'cli' }, {
+    autoStart: false,
+    random: () => 0,
+    env: { PATH: dir },
+    onEvent(event) {
+      if (event.type === 'retry-scheduled') retryEvents.push(event);
+    },
+    execFile(_command, args, options, callback) {
+      seenEnvs.push(options.env);
+      if (args[0] === '--version') {
+        queueMicrotask(() => callback(null, '1.4.2'));
+        return { kill: () => {} };
+      }
+      usageCalls += 1;
+      const stdout = new EventEmitter();
+      const stderr = new EventEmitter();
+      const child = {
+        stdout,
+        stderr,
+        kill(sig) {
+          killedSignals.push(sig);
+          queueMicrotask(() => callback(Object.assign(new Error('killed'), { killed: true, signal: sig }), '', ''));
+        }
+      };
+      queueMicrotask(() => {
+        stdout.emit('data', 'ANTIGRAVITY_OPEN_URL: https://accounts.google.com/v3/signin/accountchooser?client_id=1071006060591\n');
+      });
+      return child;
+    }
+  });
+  t.after(() => runtime.stop());
+
+  await runtime.refresh({ provider: 'antigravity' }, 'startup');
+  assert.equal(usageCalls, 1);
+  assert.ok(seenEnvs.length >= 2);
+  for (const env of seenEnvs) {
+    assert.equal(env.ANTIGRAVITY_VSCODE_HOST, '1');
+    assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+  }
+  assert.deepEqual(killedSignals, ['SIGKILL']);
+  assert.equal(runtime.getSnapshot().providers[0].status, 'unauthorized');
+  // Background ticks during cooldown stay unauthorized without respawning legacy agy
+  await runtime.refresh({ provider: 'antigravity' }, 'interval');
+  assert.equal(usageCalls, 1);
+  assert.equal(runtime.getSnapshot().providers[0].status, 'unauthorized');
+  assert.equal(retryEvents.length <= 1, true);
+});

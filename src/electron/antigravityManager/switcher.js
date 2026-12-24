@@ -209,7 +209,8 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
         refreshToken: tokenData.refreshToken,
         expiryTimestamp: tokenData.expiryTimestamp,
         email: account.email,
-        idToken: tokenData.idToken
+        idToken: tokenData.idToken,
+        oauthClientKey: tokenData.oauthClientKey
       };
       if (typeof krApi.syncUnifiedAppKeyring === 'function') {
         try { krApi.syncUnifiedAppKeyring(krPayload, deps); } catch (_) {}
@@ -281,7 +282,8 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
         refreshToken: tokenData.refreshToken,
         expiryTimestamp: tokenData.expiryTimestamp,
         email: account.email,
-        idToken: tokenData.idToken
+        idToken: tokenData.idToken,
+        oauthClientKey: tokenData.oauthClientKey
       };
       if (typeof krApi.syncUnifiedAppKeyring === 'function') {
         try { krApi.syncUnifiedAppKeyring(krPayload, deps); } catch (_) {}
@@ -391,7 +393,8 @@ async function applyAccountCredentialsAsync(account, tokenData, {
       refreshToken: tokenData.refreshToken,
       expiryTimestamp: tokenData.expiryTimestamp,
       email: account.email,
-      idToken: tokenData.idToken
+      idToken: tokenData.idToken,
+      oauthClientKey: tokenData.oauthClientKey
     };
     const unifiedOpts = { ...deps, requireExisting: Boolean(!isTargetIde && requiresUnifiedEntry) };
     if (typeof kr.syncUnifiedAppKeyringAsync === 'function') {
@@ -465,7 +468,8 @@ async function applyAccountCredentialsAsync(account, tokenData, {
       refreshToken: tokenData.refreshToken,
       expiryTimestamp: tokenData.expiryTimestamp,
       email: account.email,
-      idToken: tokenData.idToken
+      idToken: tokenData.idToken,
+      oauthClientKey: tokenData.oauthClientKey
     };
     const fileOpts = { ...deps, syncAgyCli: Boolean(deps.syncAgyCli) };
     try {
@@ -1199,9 +1203,12 @@ async function resolveSwitchPlanAsync({ targetClient = 'auto', forceRestart = fa
     ? await detectUnifiedClassicSessionMarkersAsync(credDeps)
     : { markerExists: false, scopeExists: false };
   const compareVer = typeof pm.compareSemver === 'function' ? pm.compareSemver : processManager.compareSemver;
+  // Only `~/.gemini/antigravity-unified-session` (`markerExists`) tells Antigravity 2.40+'s
+  // `slottedTokenStorage` to read `gemini:antigravity-unified`; `<dataDir>/credential-user-scope`
+  // is created for all signed-in sessions (legacy and unified alike) via `authstore.UserScope`.
   const requiresUnifiedEntry = Boolean(
     !isIde
-    && (unifiedMarkers.markerExists || unifiedMarkers.scopeExists)
+    && unifiedMarkers.markerExists
     && (!detectedVersion || compareVer(detectedVersion, '2.40.0') >= 0)
   );
   const unifiedClassicSession = !isIde && requiresUnifiedClassicFullRestart(

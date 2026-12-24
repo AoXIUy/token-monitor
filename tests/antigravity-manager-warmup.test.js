@@ -308,6 +308,7 @@ test('agyWarmup builds isolated env/args, parses JSON, classifies all outcomes, 
   assert.equal(linuxEnv.XDG_RUNTIME_DIR, '/tmp/agy-iso/xdg');
   assert.equal(linuxEnv.ANTIGRAVITY_LS_ADDRESS, undefined);
   assert.equal(linuxEnv.ANTIGRAVITY_CSRF_TOKEN, undefined);
+  assert.equal(linuxEnv.ANTIGRAVITY_VSCODE_HOST, '1');
   assert.equal(linuxEnv.GEMINI_API_KEY, undefined);
   assert.equal(linuxEnv.AGY_ADC_AUTH, undefined);
   assert.equal(linuxEnv.GNOME_KEYRING_CONTROL, undefined);
@@ -335,6 +336,7 @@ test('agyWarmup builds isolated env/args, parses JSON, classifies all outcomes, 
   assert.equal('gemini_home' in winEnv, false);
   assert.equal('Antigravity_Csrf_Token' in winEnv, false);
   assert.equal(winEnv.ANTIGRAVITY_PROJECT_ID, undefined);
+  assert.equal(winEnv.ANTIGRAVITY_VSCODE_HOST, '1');
 
   // parseAgyPrintJsonOutput extracts pure JSON, trailing single-line JSON, ANSI-wrapped JSON, and trailing multi-line JSON
   assert.equal(agyWarmup.parseAgyPrintJsonOutput('noise line\n{"status":"SUCCESS","conversation_id":"c1"}\n')?.status, 'SUCCESS');
@@ -517,6 +519,21 @@ test('agyWarmup builds isolated env/args, parses JSON, classifies all outcomes, 
     }).authRequired,
     true
   );
+
+  // runAgyPrintCommand also kills immediately when ANTIGRAVITY_VSCODE_HOST=1 prints ANTIGRAVITY_OPEN_URL on stdout
+  let openUrlChild;
+  const openUrlRes = await agyWarmup.runAgyPrintCommand({
+    agyExePath: '/usr/local/bin/agy',
+    args: ['-p', 'hi'],
+    timeoutMs: 30_000,
+    spawnFn: () => {
+      openUrlChild = makeFakeChild();
+      setImmediate(() => openUrlChild.stdout.emit('data', Buffer.from('ANTIGRAVITY_OPEN_URL: https://accounts.google.com/v3/signin\n')));
+      return openUrlChild;
+    }
+  });
+  assert.equal(openUrlRes.authPromptDetected, true);
+  assert.deepEqual(openUrlChild.killedWith, ['SIGTERM']);
 
   // AbortSignal terminates spawned child and rejects with AbortError
   const abortController = new AbortController();

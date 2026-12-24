@@ -196,7 +196,10 @@ function parseKeyringPayload(raw) {
 
 /**
  * Update an existing Antigravity 2.40+ `gemini:antigravity-unified` keyring payload in-place,
- * preserving client-owned metadata (`unified`, `writer_id`, etc.) and original base64 wrapping.
+ * preserving client-owned metadata (`writer_id`, etc.) and original base64 wrapping while aligning
+ * the `unified` flag with `tokenData.oauthClientKey` when known so standard consumer refresh tokens
+ * (`1071006060591-...`) are refreshed via Antigravity's consumer OAuth client rather than failing
+ * with `unauthorized_client` against the unified/GCP client (`884354919052-...`).
  *
  * @param {Buffer | string} rawExisting
  * @param {{
@@ -204,7 +207,8 @@ function parseKeyringPayload(raw) {
  *   refreshToken: string,
  *   expiryTimestamp: number,
  *   email?: string,
- *   idToken?: string | null
+ *   idToken?: string | null,
+ *   oauthClientKey?: string | null
  * }} tokenData
  * @param {{ platform?: NodeJS.Platform }} [options]
  * @returns {string}
@@ -236,6 +240,11 @@ function buildUnifiedAppPayload(rawExisting, tokenData, options = {}) {
   const iso = (expiryMs > 0 ? new Date(expiryMs) : new Date()).toISOString();
   const microIso = iso.replace(/\.(\d{3})Z$/, '.$1000Z');
 
+  const clientKey = String(tokenData.oauthClientKey || '').trim().toLowerCase();
+  const hasExplicitClientKey = Boolean(clientKey);
+  const isUnifiedOAuthClient = hasExplicitClientKey
+    && (clientKey === 'antigravity_gcp' || clientKey.includes('gcp') || clientKey.includes('vertex'));
+
   const nextObj = {
     ...parsed,
     token: {
@@ -246,6 +255,7 @@ function buildUnifiedAppPayload(rawExisting, tokenData, options = {}) {
       expiry: microIso,
       expires_in: 3599
     },
+    ...(hasExplicitClientKey ? { unified: isUnifiedOAuthClient } : {}),
     ...(tokenData.email ? { id_token_email: String(tokenData.email) } : {})
   };
   if (tokenData.idToken) {
@@ -965,7 +975,8 @@ async function readRawSystemKeyringAsync(options = {}) {
  *   refreshToken: string,
  *   expiryTimestamp: number,
  *   email?: string,
- *   idToken?: string | null
+ *   idToken?: string | null,
+ *   oauthClientKey?: string | null
  * }} tokenData
  * @param {{
  *   service?: string,
@@ -1006,7 +1017,8 @@ function syncUnifiedAppKeyring(tokenData, options = {}) {
  *   refreshToken: string,
  *   expiryTimestamp: number,
  *   email?: string,
- *   idToken?: string | null
+ *   idToken?: string | null,
+ *   oauthClientKey?: string | null
  * }} tokenData
  * @param {{
  *   service?: string,

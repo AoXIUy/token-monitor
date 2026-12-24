@@ -149,7 +149,8 @@ function recordCliTimeoutCooldown(error, nowMs, deps) {
     deps.providerRuntimeState.set(CLI_TIMEOUT_COOLDOWN_STATE_KEY, {
       consecutiveTimeouts: count,
       until: nowMs + delayMs,
-      legacyPrintMode: Boolean(error?.cliLegacyPrintMode)
+      legacyPrintMode: Boolean(error?.cliLegacyPrintMode),
+      status: error?.cliAuthRequired ? 'unauthorized' : 'unavailable'
     });
   }
   return delayMs;
@@ -240,7 +241,7 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
       ? activeCooldown.until - nowMs
       : 0;
     if (cooldownRemainingMs > 0) {
-      cliStatus = 'unavailable';
+      cliStatus = activeCooldown?.status === 'unauthorized' ? 'unauthorized' : 'unavailable';
       deps.noteLimitRetryAfter?.(cooldownRemainingMs);
     } else {
       try {
@@ -255,7 +256,7 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
         if (deps.signal?.aborted) throw error;
         deps.noteLimitFailure?.(error, { source: 'cli' });
         cliStatus = providerStatusFromError(error);
-        if (error?.cliTimedOut) {
+        if (error?.cliTimedOut || error?.cliAuthRequired) {
           const failureNowMs = (deps.now || Date.now)();
           const delayMs = recordCliTimeoutCooldown(error, failureNowMs, deps);
           deps.noteLimitRetryAfter?.(delayMs);

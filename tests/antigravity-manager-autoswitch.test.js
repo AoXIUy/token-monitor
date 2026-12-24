@@ -2951,3 +2951,180 @@ test('auto-switch CLI trigger includes CLI credential file in pre-refresh backup
   assert.equal(sentAgentApiCalls.length, 1);
   assert.ok(probedPorts.every((p) => p === 44555), 'must only talk to verified desktop instance port 44555');
 });
+
+test('auto-switch auto-recovers from unified_login_required pause once unified keyring appears and skips while Antigravity updater runs', async (t) => {
+  const keyring = require('../src/electron/antigravityManager/keyring');
+  const processManager = require('../src/electron/antigravityManager/processManager');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-recover-updater-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const baseDir = path.join(root, 'mgr');
+  const homeDir = path.join(root, 'home');
+  const geminiDir = path.join(homeDir, '.gemini');
+  fs.mkdirSync(geminiDir, { recursive: true });
+  fs.writeFileSync(path.join(geminiDir, 'antigravity-unified-session'), '1', 'utf8');
+
+  const store = createAntigravityManagerStore({ baseDir });
+  store.updateConfig({ autoSwitchEnabled: true, autoSwitchCooldownSeconds: 30 });
+  const exp = Math.floor(Date.now() / 1000) + 7200;
+  const accA = store.upsertAccount({
+    email: 'a@example.test',
+    quota: {
+      subscriptionTier: 'PRO',
+      models: [{ name: 'gemini-3-pro-high', percentage: 0, resetTime: '2026-12-25T05:00:00Z' }]
+    }
+  }, { email: 'a@example.test', accessToken: 'ya29.a', refreshToken: '1//rt-a', expiryTimestamp: exp });
+  const accB = store.upsertAccount({
+    email: 'b@example.test',
+    quota: {
+      subscriptionTier: 'PRO',
+      models: [{ name: 'gemini-3-pro-high', percentage: 100, resetTime: '2026-12-25T05:00:00Z' }]
+    }
+  }, { email: 'b@example.test', accessToken: 'ya29.b', refreshToken: '1//rt-b', expiryTimestamp: exp });
+  store.setActiveAccount('classic', accA.id);
+
+  let unifiedRaw = null;
+  let updaterActive = false;
+  let currentLiveEmail = 'a@example.test';
+  const mainBin = 'C:\\Users\\dev\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe';
+  const updaterBin = 'C:\\Users\\dev\\AppData\\Local\\antigravity-updater\\pending\\Antigravity-x64.exe';
+  const keyringStore = new Map([
+    [keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload({
+      email: 'a@example.test', accessToken: 'ya29.a', refreshToken: '1//rt-a', expiryTimestamp: exp
+    })]
+  ]);
+
+  const makeProcs = () => ([
+    { pid: 4100, ppid: 1, startTime: 100, name: 'Antigravity.exe', exePath: mainBin, argv0: mainBin, args: mainBin },
+    ...(updaterActive ? [{ pid: 4999, ppid: 1, startTime: 200, name: 'Antigravity-x64.exe', exePath: updaterBin, argv0: updaterBin, args: `"${updaterBin}" --updated` }] : [])
+  ]);
+
+  const svc = createAntigravityManagerService({
+    baseDir,
+    fetch: async (_url, init) => {
+      const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+      const remaining = auth.includes('ya29.b') ? 1.0 : 0.0;
+      return new Response(JSON.stringify({
+        models: {
+          'gemini-3-pro-high': {
+            quotaInfo: { remainingFraction: remaining, resetTime: '2026-12-25T05:00:00Z' }
+          }
+        }
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+    desktopIdentity: {
+      inspectCurrent: async () => ({
+        status: 'logged_in',
+        email: currentLiveEmail,
+        instance: { mainPid: 4100, mainStartTime: 100, lsPid: 4101, lsStartTime: 101 }
+      }),
+      waitForTarget: async () => {
+        currentLiveEmail = 'b@example.test';
+        return { status: 'verified', email: 'b@example.test', instance: { mainPid: 4200, mainStartTime: 300, lsPid: 4201, lsStartTime: 301 } };
+      }
+    },
+    switcherDeps: {
+      platform: 'win32',
+      home: homeDir,
+      geminiDir,
+      env: { USERPROFILE: homeDir, APPDATA: path.join(homeDir, 'AppData', 'Roaming') },
+      oauth: { ensureFreshToken: async (tok) => tok },
+      fileCredentials: {
+        resolveGeminiDir: () => geminiDir,
+        hasUnifiedSessionMarkerAsync: async () => fs.existsSync(path.join(geminiDir, 'antigravity-unified-session')),
+        writeFileCredentialsAsync: async () => ({ writtenTargets: [] })
+      },
+      deviceProfile: {
+        getStoragePath: () => '',
+        getAppStorageCandidatePaths: () => [],
+        readDeviceProfileAsync: async () => null,
+        writeDeviceProfileAsync: async () => {},
+        syncClassicAppStorageOnboardingAsync: async () => 0,
+        generateDeviceProfile: () => ({ machineId: 'm', macMachineId: 'mm', devDeviceId: 'd', sqmId: '{S}' })
+      },
+      stateDb: {
+        getDbPath: () => '',
+        snapshotManagedStateDbRows: () => ({ status: 'absent', rows: new Map() }),
+        injectTokenToDbAsync: async () => {}
+      },
+      keyring: {
+        DEFAULT_ACCOUNT: keyring.DEFAULT_ACCOUNT,
+        UNIFIED_ACCOUNT: keyring.UNIFIED_ACCOUNT,
+        parseKeyringPayload: keyring.parseKeyringPayload,
+        parseWin32CredentialBuffer: keyring.parseWin32CredentialBuffer,
+        readRawSystemKeyringDetailedAsync: async (opts) => {
+          const acct = opts?.account || keyring.DEFAULT_ACCOUNT;
+          if (acct === keyring.UNIFIED_ACCOUNT) {
+            return unifiedRaw ? { status: 'found', raw: unifiedRaw } : { status: 'not_found', raw: null };
+          }
+          const raw = keyringStore.get(acct);
+          return raw ? { status: 'found', raw } : { status: 'not_found', raw: null };
+        },
+        syncUnifiedAppKeyringAsync: async (tok) => {
+          unifiedRaw = keyring.buildUnifiedAppPayload(unifiedRaw, tok);
+          return { updated: true, status: 'updated' };
+        },
+        writeToSystemKeyringAsync: async (tok) => {
+          keyringStore.set(keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tok));
+        },
+        readFromSystemKeyringAsync: async () => keyring.parseKeyringPayload(keyringStore.get(keyring.DEFAULT_ACCOUNT))
+      },
+      processManager: {
+        listProcessesAsync: async () => makeProcs(),
+        listProcesses: () => makeProcs(),
+        isAntigravityRunning: (target) => target !== 'ide',
+        isAntigravityUpdaterRunning: (deps) => processManager.isAntigravityUpdaterRunning(deps),
+        getAntigravityExecutablePathAsync: async () => mainBin,
+        detectAntigravityVersionAsync: async () => '2.43.1',
+        detectAntigravityVersion: () => '2.43.1',
+        compareSemver: processManager.compareSemver,
+        getArgsFromRunningProcess: () => [],
+        getUserDataDirFromProcess: () => null,
+        hasStdinBridgeLanguageServer: () => true,
+        describeDesktopInstances: processManager.describeDesktopInstances,
+        closeAntigravity: async () => {},
+        startAntigravity: () => ({ pid: 4200, getSpawnError: () => null })
+      }
+    }
+  });
+  t.after(() => svc.stop());
+
+  const exhaustedLimits = {
+    providers: [{
+      provider: 'antigravity',
+      source: 'rpc',
+      sourceDetail: 'app',
+      status: 'ok',
+      accountEmail: 'a@example.test',
+      windows: [{ kind: 'session', label: 'Gemini 5-hour', usedPercent: 100, windowMinutes: 300, showMeter: true }]
+    }]
+  };
+
+  // 1. Missing unified keyring -> backup_blocked + paused
+  const firstRes = await svc.onLocalLimitsUpdated(exhaustedLimits);
+  assert.equal(firstRes.status, 'backup_blocked');
+  assert.equal(firstRes.reasonCode, 'unified_login_required');
+  assert.equal(svc.getState().switchResult?.status, 'backup_blocked');
+
+  // 2. While unified keyring is still absent, subsequent tick stays paused
+  const stillPaused = await svc.onLocalLimitsUpdated(exhaustedLimits);
+  assert.equal(stillPaused.skipped, 'switch_paused');
+
+  // 3. User signs in via official Antigravity -> unified keyring appears, BUT updater is running -> skips cleanly without leaking lock
+  unifiedRaw = JSON.stringify({
+    token: { access_token: 'ya29.a', refresh_token: '1//rt-a', token_type: 'Bearer', expiry: '2027-01-01T00:00:00Z' },
+    unified: true,
+    id_token_email: 'a@example.test'
+  });
+  updaterActive = true;
+  const skippedUpdater = await svc.onLocalLimitsUpdated(exhaustedLimits);
+  assert.equal(skippedUpdater.skipped, 'updater_running');
+  assert.equal(svc.getState().isSwitching, false, 'updater_running skip must release operation lock');
+  assert.equal(svc.getState().switchResult, null, 'resolved unified_login_required banner must clear automatically');
+
+  // 4. Updater finishes -> next tick proceeds cleanly and switches to accB!
+  updaterActive = false;
+  const recoveredRes = await svc.onLocalLimitsUpdated(exhaustedLimits);
+  assert.equal(recoveredRes.ok, true);
+  assert.equal(svc.getState().activeAccounts.classic, accB.id);
+});

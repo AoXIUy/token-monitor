@@ -1325,6 +1325,58 @@ function createAntigravityManagerService(options) {
   }
 
   /**
+   * When auto-switch was paused strictly by a pre-flight `unified_login_required` blocker
+   * (no active switch snapshot pending restore), re-check whether the user has since
+   * completed official Antigravity sign-in or returned to the legacy slot and resume cleanly.
+   *
+   * @returns {Promise<boolean>}
+   */
+  async function tryAutoRecoverUnifiedLoginPauseAsync() {
+    if (
+      activeSwitchContext
+      || pausedSwitchState?.status !== 'backup_blocked'
+      || pausedSwitchState?.reasonCode !== 'unified_login_required'
+    ) {
+      return false;
+    }
+    try {
+      const cfg = store.getConfig();
+      const baseDeps = {
+        nowSec: nowSecFn,
+        ...(options.switcherDeps || {}),
+        customExecutablePaths: cfg.customExecutablePaths
+      };
+      const markers = await switcher.detectUnifiedClassicSessionMarkersAsync(baseDeps);
+      let resolved = !markers.markerExists;
+      if (!resolved) {
+        const krApi = options.switcherDeps?.keyring || keyring;
+        if (typeof krApi.readRawSystemKeyringDetailedAsync === 'function') {
+          const detail = await krApi.readRawSystemKeyringDetailedAsync({
+            ...baseDeps,
+            account: krApi.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT
+          });
+          resolved = detail.status === 'found' && Boolean(detail.raw);
+        }
+      }
+      if (!resolved) return false;
+      const pausedOpId = pausedSwitchState.opId;
+      clearPausedSwitchOutcome();
+      if (
+        switchResultState
+        && switchResultState.status === 'backup_blocked'
+        && switchResultState.reasonCode === 'unified_login_required'
+        && (!pausedOpId || switchResultState.opId === pausedOpId)
+      ) {
+        switchResultState = null;
+      }
+      notifyStateChanged(false);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /**
    * Update the credential-free `switchResultState` exposed via `getState()`.
    *
    * @param {NonNullable<typeof switchResultState>} nextResult
@@ -1393,6 +1445,9 @@ function createAntigravityManagerService(options) {
   async function probeAndEvaluateLocalQuota(_reason, opts = {}) {
     if (stopped || typeof options.probeLocalLimits !== 'function') {
       return opts.fallbackLimits ? await onLocalLimitsUpdated(opts.fallbackLimits) : null;
+    }
+    if (isAutoSwitchPausedByPendingSwitch()) {
+      await tryAutoRecoverUnifiedLoginPauseAsync();
     }
     if (credentialInconsistency || isAutoSwitchPausedByPendingSwitch() || !store.getConfig().autoSwitchEnabled) return null;
     if (localProbeInFlight || isSwitchOperationBusy() || isWarmupInFlight()) return null;
@@ -3601,6 +3656,7 @@ function createAntigravityManagerService(options) {
     const initialCfg = store.getConfig();
     /** @type {{ classicRunning: boolean, ideRunning: boolean, acpRunning: boolean } | null} */
     let activeClients = null;
+    let updaterRunning = false;
     if (!options.switcherDeps || options.switcherDeps.processManager) {
       try {
         const pmApi = options.switcherDeps?.processManager || processManager;
@@ -3608,7 +3664,9 @@ function createAntigravityManagerService(options) {
           ? await pmApi.listProcessesAsync(options.switcherDeps || {})
           : (typeof pmApi.listProcesses === 'function' ? pmApi.listProcesses(options.switcherDeps || {}) : null);
         const procDeps = procs ? { ...(options.switcherDeps || {}), listProcesses: () => procs } : (options.switcherDeps || {});
-        if (typeof pmApi.isAntigravityRunning === 'function') {
+        if (typeof pmApi.isAntigravityUpdaterRunning === 'function' && pmApi.isAntigravityUpdaterRunning(procDeps)) {
+          updaterRunning = true;
+        } else if (typeof pmApi.isAntigravityRunning === 'function') {
           activeClients = {
             classicRunning: Boolean(pmApi.isAntigravityRunning('classic', procDeps)),
             ideRunning: Boolean(pmApi.isAntigravityRunning('ide', procDeps)),
@@ -3627,6 +3685,9 @@ function createAntigravityManagerService(options) {
     const syncAgyCliForAuto = evalRes.sourceDetail === 'cli';
 
     try {
+      if (updaterRunning) {
+        return { ok: false, skipped: 'updater_running' };
+      }
       // Pre-flight identity & backup check BEFORE refreshing pool quotas when targeting Classic desktop!
       /** @type {Awaited<ReturnType<typeof switcher.resolveSwitchPlanAsync>> | null} */
       let prePlan = null;
@@ -3977,13 +4038,16 @@ function createAntigravityManagerService(options) {
       };
     }
     if (isAutoSwitchPausedByPendingSwitch()) {
-      pendingAutoSwitchLimits = null;
-      busyDeferralStartedAtMs = 0;
-      return {
-        triggered: false,
-        skipped: 'switch_paused',
-        status: pausedSwitchState?.status || 'unconfirmed'
-      };
+      const recovered = await tryAutoRecoverUnifiedLoginPauseAsync();
+      if (!recovered && isAutoSwitchPausedByPendingSwitch()) {
+        pendingAutoSwitchLimits = null;
+        busyDeferralStartedAtMs = 0;
+        return {
+          triggered: false,
+          skipped: 'switch_paused',
+          status: pausedSwitchState?.status || 'unconfirmed'
+        };
+      }
     }
     const cfg = store.getConfig();
     if (!cfg.autoSwitchEnabled) {
