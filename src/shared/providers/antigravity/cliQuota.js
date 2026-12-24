@@ -65,24 +65,66 @@ function annotateCliTimeout(error, legacyPrintMode = false) {
   return target;
 }
 
+const CLI_AUTH_PROMPT_RE = /ANTIGRAVITY_OPEN_URL:|authentication required|please visit (?:the )?(?:following )?url/i;
+const CLI_PROMPT_TAIL_CHARS = 256;
+
+/** @param {boolean} [legacyPrintMode] */
+function createCliAuthError(legacyPrintMode = false) {
+  /** @type {Error & { status?: string, code?: string, cliAuthRequired?: boolean, cliLegacyPrintMode?: boolean }} */
+  const error = new Error('Antigravity CLI authentication required');
+  error.status = 'unauthorized';
+  error.code = 'CLI_AUTH_REQUIRED';
+  error.cliAuthRequired = true;
+  if (legacyPrintMode) error.cliLegacyPrintMode = true;
+  return error;
+}
+
 /** @param {string} command @param {string[]} args @param {number} timeout @param {CliDeps} deps */
 function runAgy(command, args, timeout, deps) {
   if (deps.signal?.aborted) return Promise.reject(abortError(deps.signal));
   return new Promise((resolve, reject) => {
+    let authRequiredDetected = false;
+    let stdoutTail = '';
+    let stderrTail = '';
     const child = (deps.execFile || execFile)(command, args, {
       cwd: os.tmpdir(),
-      env: { ...deps.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+      // Setting ANTIGRAVITY_VSCODE_HOST=1 makes `agy` emit `ANTIGRAVITY_OPEN_URL:` instead of
+      // launching the system browser via rundll32/open/xdg-open if silent auth fails.
+      env: { ...deps.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true', ANTIGRAVITY_VSCODE_HOST: '1' },
       encoding: 'utf8',
       timeout,
       killSignal: 'SIGKILL',
       maxBuffer: 256 * 1024,
       windowsHide: true
-    }, (error, stdout) => {
+    }, (error, stdout, stderr) => {
       deps.signal?.removeEventListener('abort', onAbort);
-      if (deps.signal?.aborted) reject(abortError(deps.signal));
-      else if (error) reject(isCliTimeoutError(error) ? annotateCliTimeout(error) : error);
-      else resolve(stdout);
+      if (deps.signal?.aborted) {
+        reject(abortError(deps.signal));
+      } else if (authRequiredDetected || CLI_AUTH_PROMPT_RE.test(`${stdout || ''}\n${stderr || ''}`)) {
+        reject(createCliAuthError());
+      } else if (error) {
+        reject(isCliTimeoutError(error) ? annotateCliTimeout(error) : error);
+      } else {
+        resolve(stdout);
+      }
     });
+    const inspectChunk = (/** @type {'stdout' | 'stderr'} */ stream, /** @type {Buffer | string} */ chunk) => {
+      if (authRequiredDetected) return;
+      const text = String(chunk || '');
+      const combined = (stream === 'stdout' ? stdoutTail : stderrTail) + text;
+      if (CLI_AUTH_PROMPT_RE.test(combined)) {
+        authRequiredDetected = true;
+        try { child.kill('SIGKILL'); } catch (_) {}
+        return;
+      }
+      const nextTail = combined.length > CLI_PROMPT_TAIL_CHARS
+        ? combined.slice(-CLI_PROMPT_TAIL_CHARS)
+        : combined;
+      if (stream === 'stdout') stdoutTail = nextTail;
+      else stderrTail = nextTail;
+    };
+    if (typeof child?.stdout?.on === 'function') child.stdout.on('data', (chunk) => inspectChunk('stdout', chunk));
+    if (typeof child?.stderr?.on === 'function') child.stderr.on('data', (chunk) => inspectChunk('stderr', chunk));
     const onAbort = () => child.kill('SIGKILL');
     deps.signal?.addEventListener('abort', onAbort, { once: true });
     if (deps.signal?.aborted) onAbort();
@@ -111,6 +153,12 @@ async function readAntigravityCliQuota(deps = {}) {
   try {
     stdout = await runAgy(command, usageArgs, 20_000, cliDeps);
   } catch (error) {
+    if (!deps.signal?.aborted && /** @type {{ cliAuthRequired?: boolean }} */ (error)?.cliAuthRequired) {
+      if (legacyPrintMode) {
+        /** @type {{ cliLegacyPrintMode?: boolean }} */ (error).cliLegacyPrintMode = true;
+      }
+      throw error;
+    }
     if (!deps.signal?.aborted && isCliTimeoutError(error)) {
       throw annotateCliTimeout(/** @type {Error} */ (error), legacyPrintMode);
     }

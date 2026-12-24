@@ -21,7 +21,7 @@ const AGY_WARMUP_MINIMAL_SETTINGS = Object.freeze({
   toolPermission: 'strict'
 });
 
-const AUTH_PROMPT_RE = /authentication required|please visit the url to log in/i;
+const AUTH_PROMPT_RE = /ANTIGRAVITY_OPEN_URL:|authentication required|please visit (?:the )?(?:following )?url/i;
 const INVALID_GRANT_RE = /invalid_grant|token has been expired or revoked/i;
 const RETIRED_OR_UNAVAILABLE_MODEL_RE = /no longer available|is not available|isn'?t available|is retired|please switch to|unknown model|model not found|unsupported model|invalid model|unavailable for tier|not eligible for.*model/i;
 const QUOTA_EXHAUSTED_RE = /resource_exhausted|quota reached|quota exceeded|quota exhausted|rate[ _-]?limit|too many requests|\b429\b/i;
@@ -91,7 +91,10 @@ function buildAgyWarmupEnv({ baseEnv = process.env, platform = process.platform,
   const overrides = {
     HOME: tmpHome,
     GEMINI_HOME: geminiDir,
-    GEMINI_CLI_HOME: geminiDir
+    GEMINI_CLI_HOME: geminiDir,
+    // Prevent `agy` from invoking the host OS browser (rundll32/open/xdg-open) when silent auth fails;
+    // it prints `ANTIGRAVITY_OPEN_URL:` instead so `runAgyPrintCommand` terminates it immediately.
+    ANTIGRAVITY_VSCODE_HOST: '1'
   };
 
   if (platform === 'win32') {
@@ -558,6 +561,12 @@ function runAgyPrintCommand({
 
     child.stdout?.on('data', (/** @type {Buffer | string} */ chunk) => {
       stdout = appendBoundedOutput(stdout, chunk);
+      if (!authPromptDetected && AUTH_PROMPT_RE.test(stdout)) {
+        authPromptDetected = true;
+        if (!killEscalationTimer) {
+          killEscalationTimer = terminateChildProcess(child, 500, killOpts);
+        }
+      }
     });
     child.stderr?.on('data', (/** @type {Buffer | string} */ chunk) => {
       stderr = appendBoundedOutput(stderr, chunk);
