@@ -14,12 +14,21 @@ trap 'hdiutil detach "$temp/image"' EXIT
 for dir in "$temp/unpacked" "$temp/image"; do
   app="$dir/Token Monitor.app"
   executable="$app/Contents/MacOS/Token Monitor"
-  scanner="$app/Contents/Resources/app.asar.unpacked/node_modules/@tokscale/cli-darwin-arm64/bin/tokscale"
+  framework="$app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework"
+  modules="$app/Contents/Resources/app.asar.unpacked/node_modules"
+  scanner="$modules/@tokscale/cli-darwin-arm64/bin/tokscale"
+  koffi="$modules/@koromix/koffi-darwin-arm64/darwin_arm64/koffi.node"
   test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
-  test "$(lipo -archs "$executable")" = arm64
-  test "$(lipo -archs "$scanner")" = arm64
+  test -x "$executable"
+  test -x "$scanner"
+  for binary in "$executable" "$framework" "$scanner" "$koffi"; do
+    test "$(lipo -archs "$binary")" = arm64
+    echo "Verified arm64: $binary"
+  done
   codesign --verify --deep --strict --verbose=2 "$app"
   codesign -dv --verbose=4 "$app" 2>&1 | grep '^Signature=adhoc$'
-  "$scanner" --version
-  ELECTRON_RUN_AS_NODE=1 "$executable" -e 'if (process.arch !== "arm64" || !process.versions.electron) process.exit(1)'
+  if [[ "$(uname -m)" == arm64 ]]; then
+    "$scanner" --version
+    ELECTRON_RUN_AS_NODE=1 "$executable" -e 'if (process.arch !== "arm64" || !process.versions.electron) process.exit(1)'
+  fi
 done

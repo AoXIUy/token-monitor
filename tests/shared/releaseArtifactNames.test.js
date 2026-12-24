@@ -81,7 +81,7 @@ test('release builds Windows x64, separate Debian and AppImage packages and Appl
   assert.match(matrix.find(({ target }) => target === 'linux-appimage').artifact_path, /dist\/\*\.AppImage/);
   assert.match(rootPackage.scripts['dist:linux:appimage'], /--linux AppImage --x64 --publish never/);
   const mac = matrix.find(({ target }) => target === 'mac-arm64');
-  assert.match(mac.os, /^macos-/);
+  assert.match(mac.os, /^macos-\d+-intel$/);
   assert.equal(mac.dist_script, 'dist:mac');
   assert.match(rootPackage.scripts[mac.dist_script], /--platform=darwin-arm64 .*--mac --arm64 --publish never/);
   assert.deepEqual(mac.artifact_path.trim().split('\n'), [
@@ -89,6 +89,7 @@ test('release builds Windows x64, separate Debian and AppImage packages and Appl
   ]);
   const macBuild = workflow.jobs.build.steps.find(step => step.if === "matrix.target == 'mac-arm64'");
   assert.equal(macBuild.env.TOKEN_MONITOR_MAC_ADHOC, '1');
+  assert.match(macBuild.run, /npm ci --cpu=arm64 --ignore-scripts[\s\S]+--config.npmRebuild=false/);
   assert.ok(macBuild.run.includes('bash scripts/verify-macos-arm64.sh'));
   assert.equal(workflow.jobs.release.steps.find(step => step.name === 'Upload complete release assets to draft').with.files, 'release-artifacts/*');
 

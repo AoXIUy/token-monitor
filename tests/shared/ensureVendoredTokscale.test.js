@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { ensureVendoredTokscale } = require('../../scripts/ensure-vendored-tokscale');
+const { ensureVendoredTokscale, verifyStagedBinary } = require('../../scripts/ensure-vendored-tokscale');
 const { manifestMode } = require('../../scripts/vendoredTokscale');
 
 test('manifestMode defaults to override and only "upstream" flips it', () => {
@@ -46,6 +46,26 @@ function dependencies(target, version = '4.13.0') {
     log: () => {}
   };
 }
+
+test('Intel Mac checks the pinned arm64 scanner with lipo and still runs native binaries', () => {
+  const inspect = (command, args) => {
+    assert.equal(command, 'lipo');
+    assert.deepEqual(args, ['-archs', '/stage/tokscale']);
+    return { status: 0, stdout: 'arm64\n' };
+  };
+  const run = (command, args) => {
+    assert.equal(command, '/stage/tokscale');
+    assert.deepEqual(args, ['--version']);
+    return { status: 0, stdout: 'tokscale 4.26.1\n' };
+  };
+  assert.match(verifyStagedBinary('/stage/tokscale', 'darwin-arm64', 'darwin-x64', inspect), /arm64/);
+  for (const host of ['darwin-arm64', 'darwin-x64', 'linux-x64', 'win32-x64']) {
+    assert.equal(verifyStagedBinary('/stage/tokscale', host, host, run), 'tokscale 4.26.1');
+  }
+  for (const result of [{ status: 1 }, { status: 0, stdout: 'x86_64' }, { status: 0, stdout: 'arm64 x86_64' }]) {
+    assert.throws(() => verifyStagedBinary('/stage/tokscale', 'darwin-arm64', 'darwin-x64', () => result), /arm64/);
+  }
+});
 
 test('ensure skips download when the installed binary already matches', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-ensure-'));

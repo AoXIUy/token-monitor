@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const {
   loadManifest,
+  platformKey,
   manifestMode,
   resolveManifestEntry,
   resolveOptionalManifestEntry,
@@ -60,6 +61,18 @@ function smokeTest(binPath, spawn = spawnSync) {
   return result.stdout.trim();
 }
 
+// Intel Macs cannot execute the arm64 scanner during packaging.
+// The manifest digest is checked before staging, then lipo checks the actual file.
+function verifyStagedBinary(binPath, target, host = platformKey(), spawn = spawnSync) {
+  if (host !== 'darwin-x64' || target !== 'darwin-arm64') return smokeTest(binPath, spawn);
+  const result = spawn('lipo', ['-archs', binPath], { encoding: 'utf8', timeout: 10_000 });
+  if (result.error) throw result.error;
+  if (result.status !== 0 || result.stdout.trim() !== 'arm64') {
+    throw new Error('Expected a macOS arm64 tokscale executable');
+  }
+  return 'arm64 verified with lipo';
+}
+
 function targetPlatformForKey(key) {
   return String(key).startsWith('win32-') ? 'win32' : String(key).split('-')[0];
 }
@@ -83,7 +96,7 @@ async function ensureVendoredTokscale({
   resolveTarget = resolveTargetBinPath,
   resolveVersion = resolveInstalledPackageVersion,
   resolveOptional = resolveOptionalManifestEntry,
-  smoke = smokeTest,
+  smoke = verifyStagedBinary,
   log = console.log
 } = {}) {
   const isUpstream = manifestMode(manifest) === 'upstream';
@@ -172,7 +185,7 @@ async function ensureVendoredTokscale({
   try {
     fsImpl.writeFileSync(tempPath, buffer);
     if (process.platform !== 'win32') fsImpl.chmodSync(tempPath, 0o755);
-    const version = smoke(tempPath);
+    const version = smoke(tempPath, key);
     fsImpl.renameSync(tempPath, targetBinPath);
     log(`Vendored tokscale ensured at ${targetBinPath} (${version})`);
     return { status: 'installed', key, targetBinPath, version };
@@ -205,5 +218,6 @@ module.exports = {
   sha256,
   sha256File,
   smokeTest,
-  verifySha256
+  verifySha256,
+  verifyStagedBinary
 };

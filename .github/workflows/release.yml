@@ -74,7 +74,7 @@ jobs:
               dist/*.AppImage
               dist/latest-linux.yml
               dist/*.blockmap
-          - os: macos-15
+          - os: macos-26-intel
             target: mac-arm64
             dist_script: dist:mac
             artifact_name: token-monitor-mac-arm64
@@ -109,15 +109,18 @@ jobs:
       - name: Verify Electron packaging version
         run: |
           node -e "const config = require('./scripts/electron-builder.config.js'); const installed = require('electron/package.json').version; const effective = config.electronVersion || installed; const expected = process.env.TOKEN_MONITOR_LINUX_ELECTRON_VERSION || installed; console.log('Electron packaging version:', effective, '(installed:', installed + ')'); if (effective !== expected) throw new Error('Electron packaging version mismatch: expected ' + expected + ', got ' + effective);"
-      - name: Build Apple Silicon DMG and ZIP
+      - name: Cross-build Apple Silicon DMG and ZIP on Intel macOS
         if: matrix.target == 'mac-arm64'
         env:
           TOKEN_MONITOR_MAC_ADHOC: '1'
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           set -euo pipefail
-          test "$(node -p 'process.arch')" = arm64
-          npm run ${{ matrix.dist_script }}
+          test "$(node -p 'process.arch')" = x64
+          # Keep the native scanner tests above. Reinstall the locked target binaries
+          # without running their install scripts or rebuilding them for the host.
+          npm ci --cpu=arm64 --ignore-scripts
+          npm run ${{ matrix.dist_script }} -- --config.npmRebuild=false
           bash scripts/verify-macos-arm64.sh
       - name: Build Linux package
         if: matrix.target == 'linux' || matrix.target == 'linux-appimage'

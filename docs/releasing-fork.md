@@ -18,7 +18,9 @@
 
 ## macOS Apple Silicon
 
-在 Apple Silicon 上执行 `npm ci` 和 `TOKEN_MONITOR_MAC_ADHOC=1 npm run dist:mac`，然后运行 `bash scripts/verify-macos-arm64.sh`。工作流解开 ZIP 并挂载 DMG，分别校验应用版本、主程序和内置 tokscale 的 arm64 架构与签名，运行内置扫描器和 Electron 的 Node 模式。发布附件包含 `Token-Monitor-<version>-arm64.dmg`、`Token-Monitor-<version>-arm64.zip`、ZIP 的 blockmap 和 `latest-mac.yml`。
+Release 在 Intel Mac 上交叉构建 Apple Silicon 安装包。先运行普通的 `npm ci`、`npm run ensure:tokscale` 和 `node scripts/verify-vendored-tokscale.js`，用宿主机版本执行扫描器测试。然后执行 `npm ci --cpu=arm64 --ignore-scripts`，从锁文件安装 arm64 原生依赖。运行 `TOKEN_MONITOR_MAC_ADHOC=1 npm run dist:mac -- --config.npmRebuild=false`，避免把目标依赖重新编译成宿主机架构。打包使用固定 SHA-256 的 arm64 扫描器，Intel Mac 通过 `lipo` 检查目标架构。
+
+运行 `bash scripts/verify-macos-arm64.sh` 解开 ZIP 并挂载 DMG，分别校验应用版本、ad-hoc 签名以及主程序、Electron 框架、tokscale 和 koffi 的 arm64 架构。在 Apple Silicon 上运行此脚本还会执行内置扫描器和 Electron 的 Node 模式。Intel Mac 无法执行这些 arm64 程序，实机首次启动和交互仍需另行验收。发布附件包含 `Token-Monitor-<version>-arm64.dmg`、`Token-Monitor-<version>-arm64.zip`、ZIP 的 blockmap 和 `latest-mac.yml`。
 
 此构建适用于 macOS 13 及以上版本，仅包含桌面应用，不含 WidgetKit 扩展。应用使用 ad-hoc 签名，未经 Apple 公证，首次启动可能受系统限制。请先核对校验值并参阅 [Apple 的应用安全说明](https://support.apple.com/zh-cn/102445)。打包后的 `package.json` 通过 `macSigning` 标识此发行方式，客户端保留更新检查，通过“查看 release”手动下载安装。保留默认 Developer ID 构建及独立的 Widget 打包路径。
 
