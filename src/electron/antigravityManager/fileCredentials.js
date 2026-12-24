@@ -60,7 +60,7 @@ function resolveHomeForPlatform(env = process.env, home = '', platform = process
  * @param {NodeJS.Platform} [platform]
  */
 function resolveGeminiDir(env = process.env, home = '', platform = process.platform) {
-  const pathApi = platform === 'win32' ? path.win32 : path;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const effectiveHome = resolveHomeForPlatform(env, home, platform);
   const override = String(env?.GEMINI_HOME || '').trim();
   if (override) {
@@ -78,7 +78,7 @@ function resolveGeminiDir(env = process.env, home = '', platform = process.platf
 function resolveCandidateGeminiDirs(options = {}) {
   const platform = options.platform || process.platform;
   if (options.geminiDir) return [options.geminiDir];
-  const pathApi = platform === 'win32' ? path.win32 : path;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const env = options.env || process.env;
   const effectiveHome = resolveHomeForPlatform(env, options.home || '', platform);
   const primary = resolveGeminiDir(env, effectiveHome, platform);
@@ -105,7 +105,7 @@ function resolveCandidateGeminiDirs(options = {}) {
  */
 function hasUnifiedSessionMarker(options = {}) {
   const platform = options.platform || process.platform;
-  const pathApi = platform === 'win32' ? path.win32 : path;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const existsSync = options.fs?.existsSync || fs.existsSync;
   for (const dir of resolveCandidateGeminiDirs(options)) {
     try {
@@ -125,7 +125,7 @@ async function hasUnifiedSessionMarkerAsync(options = {}) {
     return hasUnifiedSessionMarker(options);
   }
   const platform = options.platform || process.platform;
-  const pathApi = platform === 'win32' ? path.win32 : path;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const accessFn = options.fs?.promises?.access || fs.promises.access;
   for (const dir of resolveCandidateGeminiDirs(options)) {
     try {
@@ -415,7 +415,7 @@ function parseCredentialFileContent(raw) {
  * @returns {Array<{ source: string, file: string, requireAicodeScope?: boolean }>}
  */
 function buildLocalCredentialFileCandidates(geminiDir, platform = process.platform) {
-  const pathApi = platform === 'win32' ? path.win32 : path;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   return [
     { source: 'cli-file', file: pathApi.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token') },
     { source: 'hub-app-file', file: pathApi.join(geminiDir, 'antigravity', 'antigravity-oauth-token') },

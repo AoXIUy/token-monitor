@@ -61,7 +61,7 @@ function dedupePathsForPlatform(paths, platform) {
  */
 function getAllCandidateDbPaths(targetIde = null, deps = {}) {
   const platform = deps.platform || process.platform;
-  const pathApi = platform === 'win32' ? path.win32 : path;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const env = deps.env || process.env;
   const home = deps.home || (platform === 'win32'
     ? String(env.USERPROFILE || env.UserProfile || env.HOME || '').trim() || (!deps.env ? os.homedir() : '')
@@ -150,7 +150,7 @@ function getAllCandidateDbPaths(targetIde = null, deps = {}) {
  */
 function getAllAntigravityDbPaths(deps = {}) {
   const platform = deps.platform || process.platform;
-  const pathApi = platform === 'win32' ? path.win32 : path;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const env = deps.env || process.env;
   const home = deps.home || (platform === 'win32'
     ? String(env.USERPROFILE || env.UserProfile || env.HOME || '').trim() || (!deps.env ? os.homedir() : '')
