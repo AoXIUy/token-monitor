@@ -25,11 +25,22 @@ public sealed class NativeCurveGeometry : IGeometrySource2D, ICurveGeometryInter
   [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ClosePath(IntPtr self);
   [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetBoundsNative(IntPtr self,IntPtr transform,out Bounds bounds);
   [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ContainsNative(IntPtr self,Point point,IntPtr transform,float tolerance,out int contains);
-  IntPtr factory,geometry;
+  static readonly object factoryLock = new object();
+  static IntPtr sharedFactory;
+  IntPtr geometry;
   static T Method<T>(IntPtr instance,int slot){return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(instance),slot*IntPtr.Size),typeof(T));}
+  static IntPtr GetSharedFactory() {
+    if (sharedFactory != IntPtr.Zero) return sharedFactory;
+    lock (factoryLock) {
+      if (sharedFactory == IntPtr.Zero) {
+        var iid = new Guid("06152247-6F50-465A-9245-118BFD3B6007");
+        Marshal.ThrowExceptionForHR(D2D1CreateFactory(0, ref iid, IntPtr.Zero, out sharedFactory));
+      }
+      return sharedFactory;
+    }
+  }
   public NativeCurveGeometry(IEnumerable<object[]> commands) {
-    var iid=new Guid("06152247-6F50-465A-9245-118BFD3B6007");
-    Marshal.ThrowExceptionForHR(D2D1CreateFactory(0,ref iid,IntPtr.Zero,out factory));
+    IntPtr factory = GetSharedFactory();
     try {
       Marshal.ThrowExceptionForHR(Method<CreatePath>(factory,10)(factory,out geometry));
       IntPtr sink;Marshal.ThrowExceptionForHR(Method<OpenPath>(geometry,17)(geometry,out sink));
@@ -53,6 +64,6 @@ public sealed class NativeCurveGeometry : IGeometrySource2D, ICurveGeometryInter
   public bool Contains(float x,float y){int result;Marshal.ThrowExceptionForHR(Method<ContainsNative>(geometry,7)(geometry,new Point(x,y),IntPtr.Zero,0.25f,out result));return result!=0;}
   public int GetGeometry(out IntPtr value){value=geometry;if(value==IntPtr.Zero)return unchecked((int)0x80004005);Marshal.AddRef(value);return 0;}
   public int TryGetGeometryUsingFactory(IntPtr source,out IntPtr value){value=IntPtr.Zero;return unchecked((int)0x80004001);}
-  public void Dispose(){if(geometry!=IntPtr.Zero){Marshal.Release(geometry);geometry=IntPtr.Zero;}if(factory!=IntPtr.Zero){Marshal.Release(factory);factory=IntPtr.Zero;}GC.SuppressFinalize(this);}
+  public void Dispose(){if(geometry!=IntPtr.Zero){Marshal.Release(geometry);geometry=IntPtr.Zero;}GC.SuppressFinalize(this);}
   ~NativeCurveGeometry(){Dispose();}
 }

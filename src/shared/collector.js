@@ -900,6 +900,8 @@ const { maybeSyncAntigravity } = createAntigravitySelfSync({ selfSyncThrottle, t
 
 const HISTORY_CAP_DAYS = 370;
 const HISTORY_TIMEOUT_MS = 60000;
+const FULL_HISTORY_TIMEOUT_MS = 5 * 60 * 1000;
+const HISTORY_FAILURE_RETRY_MS = 60 * 1000;
 const DEFAULT_HISTORY_INTERVAL_MS = 15 * 60 * 1000;
 const FULL_HISTORY_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const HISTORY_INTERVAL_VALUES = new Set([5, 10, 15, 30, 60].map((minutes) => minutes * 60 * 1000));
@@ -950,10 +952,18 @@ async function collectHistoryOnce(options) {
     reportStatus(false);
     return null;
   }
-  if (options.cursorGraphFailed) {
+  if (options.cursorGraphPending) {
     failureCode = 'history-graph-failed';
     reportStatus(false);
     return null;
+  }
+  const baseline = options.historyBaseline;
+  if (options.cursorGraphFailed) {
+    failureCode = 'history-graph-failed';
+    if (baseline) {
+      reportStatus(false);
+      return null;
+    }
   }
   let liveHistory = null;
   let liveGraph = null;
@@ -961,7 +971,6 @@ async function collectHistoryOnce(options) {
   const runGraph = options.runGraph || runTokscaleGraph;
   const capDays = Number.isFinite(options.capDays) ? options.capDays : HISTORY_CAP_DAYS;
   const todayKey = options.todayKey || localTodayKey();
-  const baseline = options.historyBaseline;
   const scopeGraph = graph => baseline && graph
     ? { ...graph, contributions: graph.contributions.filter(row => row.date === todayKey) }
     : graph;
@@ -971,7 +980,7 @@ async function collectHistoryOnce(options) {
         clients,
         ...(baseline ? { day: todayKey } : {}),
         timeZone: options.timeZone,
-        commandTimeoutMs: options.commandTimeoutMs || HISTORY_TIMEOUT_MS,
+        commandTimeoutMs: options.commandTimeoutMs || (baseline ? HISTORY_TIMEOUT_MS : FULL_HISTORY_TIMEOUT_MS),
         signal: options.signal
       });
       throwIfAborted(options.signal);
@@ -1062,6 +1071,7 @@ async function collectHistoryOnce(options) {
     reportStatus(false);
     return withLocalHistory(null);
   }
+  if (failureCode) liveHistory.summary.activeDaysComplete = false;
   const result = liveHistory.daily.length || liveHistory.monthly.length ? liveHistory : null;
   reportStatus(failureCode === null);
   return withLocalHistory(result, liveGraph);
@@ -1611,6 +1621,7 @@ async function collectUsageOnce(options) {
   const windowsPeriods = { today, month, allTime };
   let wslBundle = emptyWslBundle();
   let wslDetected = [];
+  let wslProbeState = null;
   if (normalizedClients && options.wslScanEnabled === true) {
     if (options.refreshWsl) {
       const wslResult = await collectWsl({
@@ -1626,6 +1637,7 @@ async function collectUsageOnce(options) {
       });
       wslBundle = wslResult.bundle;
       wslDetected = wslResult.detected;
+      if (wslResult.state) wslProbeState = wslResult.state;
     } else if (options.wslAnchor) {
       wslBundle = options.wslAnchor;
     } else if (!anchorUsed) {
@@ -1642,6 +1654,7 @@ async function collectUsageOnce(options) {
       });
       wslBundle = wslResult.bundle;
       wslDetected = wslResult.detected;
+      if (wslResult.state) wslProbeState = wslResult.state;
     }
   }
   // The host periods are already normalized. Re-normalizing them here walked
@@ -1691,7 +1704,7 @@ async function collectUsageOnce(options) {
     } else if (reuseFrozen) {
       wslStatus = options.wslStatus;
     } else {
-      const probe = probeWslStateFn({});
+      const probe = wslProbeState || probeWslStateFn({});
       if (probe !== 'ok') {
         wslStatus = { state: probe, detected: [], withData: [] };
       } else {
@@ -1865,9 +1878,12 @@ async function collectUsageOnce(options) {
     const history = await collectHistoryOnce({
       clients: cursorSnapshot ? withoutCursor(normalizedClients) : normalizedClients,
       cursorGraph: cursorSnapshot?.graph,
-      // Revision 0 has no complete Cursor graph yet. Retain the previous
-      // cross-client History until the initial offline snapshot is ready.
-      cursorGraphFailed: cursorSnapshot?.revision === 0 || cursorSnapshot?.graphFailed,
+      // Revision 0 has no initial offline Cursor snapshot yet; keep retained
+      // History untouched until that first snapshot lands. Once revision > 0,
+      // a failed Cursor graph still collects non-Cursor clients & archive with
+      // activeDaysComplete = false rather than blinding History.
+      cursorGraphPending: cursorSnapshot?.revision === 0,
+      cursorGraphFailed: Boolean(cursorSnapshot?.graphFailed),
       codexLocalGraph: codexLocalView?.graph || null,
       codexLocalHistoryReadFailed,
       historyBaseline: options.historyBaseline,
@@ -2536,7 +2552,7 @@ function startCollector(options) {
       next.graph = null;
       if (historyEnabled) {
         try {
-          next.graph = await graph({ ...input, commandTimeoutMs: options.historyTimeoutMs || HISTORY_TIMEOUT_MS });
+          next.graph = await graph({ ...input, commandTimeoutMs: options.historyTimeoutMs || FULL_HISTORY_TIMEOUT_MS });
         } catch (error) {
           throwIfAborted(signal);
           next.graphFailed = true;
@@ -3231,6 +3247,12 @@ function startCollector(options) {
         historyBaseline = historyScanSucceeded && reconciled
           ? { ...reconciled, dateKey: todayKey, reconciledAt: collectedAt.getTime() }
           : reconciled;
+        // Backdate a failed History attempt so recovery retries after a short
+        // cooldown instead of waiting a full 15-minute History interval.
+        if (!historyScanSucceeded) {
+          const retryCooldownMs = Math.min(historyIntervalMs, HISTORY_FAILURE_RETRY_MS);
+          lastHistoryAt = Math.min(lastHistoryAt, collectedAt.getTime() - Math.max(0, historyIntervalMs - retryCooldownMs));
+        }
       }
       if (nextHistoryBaseline) lastTodayHistoryAt = collectedAt.getTime();
       if (tickCursorSnapshot) publishedCursorRevision = tickCursorSnapshot.revision;
@@ -3729,7 +3751,7 @@ function startCollector(options) {
         .map(([client, dirs]) => [client, dirs.map(canonicalWatchPath)])
     );
     const antigravityMetadataFiles = new Set(antigravityMetadataWatchSources(sourceOptions)
-      .flatMap(({ file }) => [file, `${file}-wal`]));
+      .flatMap(({ file }) => [file, `${file}-wal`].map(comparablePath)));
     const qoderMigrationFiles = new Set(watchOptions.qoderMigrationSources
       .flatMap(({ file }) => [file, `${file}-wal`].map(comparablePath)));
     const usageDirs = [...new Set(Object.values(rootsByClient).flat())];
@@ -3810,12 +3832,12 @@ function startCollector(options) {
       )) return;
       for (const client of clientsForWatchPath(filePath, sourceSyncRootsByClient, attributionIgnores)) {
         // Catalog and context changes only refresh session metadata.
-        if (client === 'antigravity' && antigravityMetadataFiles.has(path.resolve(filePath))) continue;
+        if (client === 'antigravity' && antigravityMetadataFiles.has(eventPath)) continue;
         // Another client's scan root may overlap the desktop store. Its unrelated
         // files can request a local scan, but only database/WAL writes earn a
         // Cursor cloud sync.
         if (client === 'cursor' && (!isCursorDesktopStateWrite(filePath)
-          || !sourceSyncRootsByClient.cursor.some((root) => path.dirname(path.resolve(filePath)) === path.resolve(root)))) continue;
+          || !sourceSyncRootsByClient.cursor.some((root) => comparablePath(path.dirname(path.resolve(filePath))) === comparablePath(path.resolve(root))))) continue;
         sourceSyncQueue.record(client);
       }
       if (intervalRequiresActivity) intervalActivity.record(eventClients);
@@ -3823,7 +3845,7 @@ function startCollector(options) {
         scheduleTick(
           `watch:${event}:${path.basename(filePath || '')}`,
           eventClients,
-          antigravityMetadataFiles.has(path.resolve(filePath))
+          antigravityMetadataFiles.has(eventPath)
         );
       }
     }

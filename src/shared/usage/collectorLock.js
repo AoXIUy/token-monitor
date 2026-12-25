@@ -52,7 +52,8 @@ function claimCollector(role = 'agent') {
     for (const dir of roots) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const root = fs.realpathSync.native(dir);
-      if (locked.has(root)) continue;
+      const rootKey = process.platform === 'win32' ? root.toLowerCase() : root;
+      if (locked.has(rootKey)) continue;
       // No application data goes in this database. Never unlink the file:
       // a second process could then take a lock on a different inode.
       const db = new DatabaseSync(path.join(root, 'collector-lock.sqlite'));
@@ -63,7 +64,7 @@ function claimCollector(role = 'agent') {
         if (isBusy(error)) throw conflict(collectorOwner(db));
         throw error;
       }
-      locked.add(root);
+      locked.add(rootKey);
     }
     // Older agents advertise their PID but do not participate in the lock.
     if (externalAgentActive(pidFilePath())) throw conflict('agent');

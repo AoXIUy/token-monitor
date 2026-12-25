@@ -26,8 +26,16 @@ function fileSignature(file) {
 }
 
 function isPathInside(root, file) {
-  const relative = path.relative(root, file);
+  const compareRoot = process.platform === 'win32' ? String(root || '').toLowerCase() : root;
+  const compareFile = process.platform === 'win32' ? String(file || '').toLowerCase() : file;
+  const relative = path.relative(compareRoot, compareFile);
   return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function realpathNative(target) {
+  return process.platform === 'win32' && typeof fs.realpathSync.native === 'function'
+    ? fs.realpathSync.native(target)
+    : fs.realpathSync(target);
 }
 
 
@@ -47,7 +55,7 @@ function discoverFilesUncached(options, activity, summary) {
   const files = new Map();
   const roots = sessionRoots(options);
   const realRoots = roots.flatMap((root) => {
-    try { return [fs.realpathSync(root)]; } catch (_) { return []; }
+    try { return [realpathNative(root)]; } catch (_) { return []; }
   });
   const accepted = new Set();
   const now = Number(new Date(options.now ?? Date.now()));
@@ -60,10 +68,11 @@ function discoverFilesUncached(options, activity, summary) {
     // A historical session resumed without new tokens still needs a Today row.
     if (!activity.size && hasKnownSession(summary, 'codex', id, 'today', false)) return;
     try {
-      const real = fs.realpathSync(file);
+      const real = realpathNative(file);
       if (!realRoots.some((root) => isPathInside(root, real))) return;
-      if (accepted.has(real)) return;
-      accepted.add(real);
+      const acceptedKey = process.platform === 'win32' ? real.toLowerCase() : real;
+      if (accepted.has(acceptedKey)) return;
+      accepted.add(acceptedKey);
       const stat = fs.statSync(real);
       if (!stat.isFile() || stat.mtimeMs > now + 1000) return;
       if (now - stat.mtimeMs > RUNNING_WINDOW_MS && !catalogActive

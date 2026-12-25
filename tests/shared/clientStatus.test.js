@@ -82,10 +82,16 @@ test('clientDataDirPresence detects Antigravity via the CLI conversations dir', 
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'client-status-agy-'));
   const cliDir = path.join(base, '.gemini', 'antigravity-cli', 'conversations');
   const originalHome = os.homedir;
+  const prevHome = process.env.HOME;
+  const prevAppData = process.env.APPDATA;
+  const prevOrcaDir = process.env.ORCA_USER_DATA_PATH;
   const prevGeminiHome = process.env.GEMINI_CLI_HOME;
   const prevConfigDir = process.env.TOKSCALE_CONFIG_DIR;
   try {
+    delete process.env.HOME;
+    delete process.env.ORCA_USER_DATA_PATH;
     delete process.env.GEMINI_CLI_HOME;
+    process.env.APPDATA = path.join(base, 'AppData', 'Roaming');
     // The tokscale Antigravity cache lives under the native Roaming folder on
     // Windows, outside the stubbed home, so point it into the fixture.
     process.env.TOKSCALE_CONFIG_DIR = path.join(base, '.config', 'tokscale');
@@ -97,6 +103,12 @@ test('clientDataDirPresence detects Antigravity via the CLI conversations dir', 
     assert.deepEqual(deriveClientStatus('antigravity', { clients: {} }), { antigravity: 'waiting' });
   } finally {
     os.homedir = originalHome;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = prevAppData;
+    if (prevOrcaDir === undefined) delete process.env.ORCA_USER_DATA_PATH;
+    else process.env.ORCA_USER_DATA_PATH = prevOrcaDir;
     if (prevGeminiHome === undefined) delete process.env.GEMINI_CLI_HOME;
     else process.env.GEMINI_CLI_HOME = prevGeminiHome;
     if (prevConfigDir === undefined) delete process.env.TOKSCALE_CONFIG_DIR;

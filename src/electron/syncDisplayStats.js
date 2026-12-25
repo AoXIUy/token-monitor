@@ -1,8 +1,8 @@
 'use strict';
 
-const { aggregateDevices, normalizeDeviceRecord, normalizePeriod } = require('../shared/usage');
+const { aggregateDevices, aggregateHistory, normalizeDeviceRecord, normalizePeriod } = require('../shared/usage');
 const { isSharedPeriod } = require('../shared/usage/deviceState');
-const { deviceHistoryRevision } = require('../shared/history');
+const { deviceHistoryRevision, historyPreview, historyRevision } = require('../shared/history');
 const { pickRecentUsageActivity } = require('../shared/trayText');
 const { grokBotSessionIdsForMaps } = require('./renderer/sessionRows');
 
@@ -244,6 +244,25 @@ function composeLocalSyncStats(hubStats, localDevice, options = {}) {
   displayStats.deviceHistoryRevision = `${String(
     hubStats?.deviceHistoryRevision || hubStats?.historyRevision || ''
   )}:${deviceHistoryRevision([localDevice])}`;
+  // In Hub client mode, if the Hub snapshot has not yet received or returned
+  // any History preview (e.g. cold start, unreachable Hub, or first upload still
+  // pending), overlay the local collector's retained History preview so Home's
+  // Activity heatmap and Trends chart render immediately instead of showing empty.
+  const hubHasHistoryPreview = Boolean(
+    hubStats?.historyPreview?.daily?.length > 0
+    || hubStats?.historyPreview?.monthly?.length > 0
+    || (hubStats?.historyPreview?.summary?.activeDaysComplete === true && hubStats?.historyPreview?.summary?.activeDays > 0)
+  );
+  if (!hubHasHistoryPreview && localDevice?.history && (
+    (Array.isArray(localDevice.history.daily) && localDevice.history.daily.length > 0)
+    || (Array.isArray(localDevice.history.monthly) && localDevice.history.monthly.length > 0)
+  )) {
+    const localHistory = aggregateHistory([localDevice]);
+    displayStats.historyPreview = historyPreview(localHistory);
+    if (!displayStats.historyRevision) {
+      displayStats.historyRevision = historyRevision(localHistory);
+    }
+  }
   attachLocalNativeViews(displayStats, localDevice);
 
   for (const key of ['sessionDetailsOmitted', 'periodProjectsOmitted']) {

@@ -65,6 +65,7 @@ function createCloudOwnershipReader(options = {}) {
     let database = null;
     try {
       database = new DatabaseSync(file, { readOnly: true });
+      try { database.exec('PRAGMA busy_timeout = 250'); } catch (_) {}
       const rows = /** @type {Array<{ key: string, value: string }>} */ (/** @type {unknown} */ (database
         .prepare(`SELECT key, value FROM settings WHERE key LIKE '${KEY_PREFIX}%'`).all()));
       result = { ids: threadIdsCreatedHere(rows), state: 'ok' };

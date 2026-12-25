@@ -147,9 +147,8 @@
   /** @param {Host} host @param {HTMLElement} scroller */
   function createHover(host, scroller) {
     const canvas = scroller.querySelector('.home-activity-canvas');
-    /** @type {SVGSVGElement|null|undefined} */
-    const svg = canvas?.querySelector('.dash-heatmap');
-    const gradient = svg?.querySelector('#homeActivitySpotlightGradient');
+    const getSvg = () => /** @type {SVGSVGElement|null} */ (canvas?.querySelector('.dash-heatmap') || null);
+    const getGradient = () => getSvg()?.querySelector('#homeActivitySpotlightGradient') || null;
     const tooltip = host.getTooltip();
     const count = tooltip.querySelector('[data-home-activity-tooltip-count]');
     const label = tooltip.querySelector('[data-home-activity-tooltip-label]');
@@ -163,12 +162,13 @@
 
     /** @param {{x:number, y:number}} point */
     const setSpotlight = (point) => {
+      const gradient = getGradient();
       gradient?.setAttribute('cx', String(Math.round(point.x * 10) / 10));
       gradient?.setAttribute('cy', String(Math.round(point.y * 10) / 10));
     };
 
     const scheduleSpotlight = () => {
-      if (spotlightFrame || !gradient) return;
+      if (spotlightFrame || !getGradient()) return;
       spotlightFrame = requestAnimationFrame(() => {
         spotlightFrame = 0;
         const dx = spotlightTarget.x - spotlightCurrent.x;
@@ -217,6 +217,7 @@
 
     /** @param {number} clientX @param {number} clientY @param {EventTarget|null} target */
     const showAtPoint = (clientX, clientY, target) => {
+      const svg = getSvg();
       if (!canvas || !svg || scroller.classList.contains('is-dragging')) {
         hide();
         return;

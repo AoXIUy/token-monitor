@@ -36,9 +36,13 @@ function createLocalUsageStore(options = {}) {
     if (!write && !fs.existsSync(databasePath)) return null;
     fs.mkdirSync(path.dirname(databasePath), { recursive: true, mode: 0o700 });
     database = new DatabaseSync(databasePath);
-    fs.chmodSync(databasePath, 0o600);
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(databasePath, 0o600); } catch (_) {}
+    }
     try { database.exec(`
       PRAGMA busy_timeout = 2000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS threads (
         account_key TEXT NOT NULL, thread_id TEXT NOT NULL, metadata TEXT NOT NULL,

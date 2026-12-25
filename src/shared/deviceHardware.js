@@ -3,6 +3,7 @@
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
+const { readWindowsSmbiosChassisTypesNative } = require('./windowsProcessList');
 
 // SMBIOS chassis types, shared by Windows CIM and Linux DMI.
 // https://learn.microsoft.com/windows/win32/cimwin32prov/win32-systemenclosure
@@ -27,6 +28,10 @@ function detectDeviceKind({ platform = process.platform, run = execFileSync, rea
       if (/Mac Studio|Mac Pro/i.test(name)) return 'workstation';
       if (/iMac/i.test(name)) return 'desktop';
     } else if (platform === 'win32') {
+      if (run === execFileSync) {
+        const nativeChassis = readWindowsSmbiosChassisTypesNative();
+        if (nativeChassis && nativeChassis.length > 0) return chassisKind(nativeChassis);
+      }
       const output = run('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
         'Get-CimInstance Win32_SystemEnclosure | ForEach-Object { $_.ChassisTypes }'], options);
       return chassisKind(String(output).trim().split(/\s+/));

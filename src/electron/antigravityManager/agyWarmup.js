@@ -429,6 +429,9 @@ function terminateChildProcess(child, graceMs = 1000, opts = {}) {
       } catch (_) {}
     }
   };
+  // On Windows, terminate the entire process tree immediately so child
+  // language_server processes are never orphaned if agy.exe ignores SIGTERM.
+  killWin32Tree();
   try { child.kill('SIGTERM'); } catch (_) {
     try { child.kill(); } catch (_) {}
   }

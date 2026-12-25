@@ -182,6 +182,8 @@ async function refreshAccessToken(refreshToken, preferredClientKey = null, deps 
   for (let i = 0; i < candidates.length; i += 1) {
     const client = candidates[i];
     try {
+      const timeoutSignal = AbortSignal.timeout(15_000);
+      const requestSignal = deps.signal ? AbortSignal.any([deps.signal, timeoutSignal]) : timeoutSignal;
       const response = await fetchFn(TOKEN_URL, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -191,7 +193,7 @@ async function refreshAccessToken(refreshToken, preferredClientKey = null, deps 
           refresh_token: rt,
           grant_type: 'refresh_token'
         }),
-        signal: deps.signal
+        signal: requestSignal
       });
       const payload = await parseOAuthResponse(response, 'Google OAuth refresh failed');
       const accessToken = String(payload.access_token || '').trim();

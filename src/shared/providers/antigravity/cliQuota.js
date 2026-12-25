@@ -32,13 +32,63 @@ function parseCliUsage(/** @type {string} */ stdout) {
 
 /** @param {NodeJS.ProcessEnv} env */
 function findAgy(env) {
-  const dirs = (env.PATH || env.Path || '').split(path.delimiter);
-  const home = env.HOME || env.USERPROFILE;
+  const dirs = (env.PATH || env.Path || '')
+    .split(path.delimiter)
+    .map(dir => dir.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean);
+  const home = env.HOME || env.USERPROFILE || env.UserProfile;
+  if (process.platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || env.LocalAppData || (home ? path.join(home, 'AppData', 'Local') : '');
+    if (localAppData) {
+      dirs.push(path.join(localAppData, 'agy', 'bin'), path.join(localAppData, 'Programs', 'agy'));
+    }
+  }
   if (home) dirs.push(path.join(home, '.local', 'bin'));
   if (process.platform === 'darwin') dirs.push('/opt/homebrew/bin', '/usr/local/bin');
   const name = process.platform === 'win32' ? 'agy.exe' : 'agy';
   return dirs.filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, name))
     .find(file => fs.existsSync(file));
+}
+
+/** @typedef {{ mtimeMs: number, size: number, version?: string, hasLoginStatus?: boolean }} CliBinaryCacheEntry */
+/** @type {Map<string, CliBinaryCacheEntry>} */
+const cliBinaryCache = new Map();
+
+/** @param {string} command */
+function statCliBinary(command) {
+  try {
+    const stat = fs.statSync(command);
+    return { mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch (_) {
+    return null;
+  }
+}
+
+/** @param {string} command @returns {CliBinaryCacheEntry | null} */
+function getCachedCliMeta(command) {
+  const stat = statCliBinary(command);
+  if (!stat) return null;
+  const cached = cliBinaryCache.get(command);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached;
+  }
+  /** @type {CliBinaryCacheEntry} */
+  const fresh = { mtimeMs: stat.mtimeMs, size: stat.size };
+  cliBinaryCache.set(command, fresh);
+  return fresh;
+}
+
+/** @param {import('node:child_process').ChildProcess | { pid?: number, kill?: (signal?: NodeJS.Signals | number) => boolean }} child @param {CliDeps} deps */
+function killAgyProcessTree(child, deps) {
+  if (!deps.execFile && process.platform === 'win32' && child && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      execFile('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
+        timeout: 3000,
+        windowsHide: true
+      }, () => {});
+    } catch (_) {}
+  }
+  try { child?.kill?.('SIGKILL'); } catch (_) {}
 }
 
 /** @param {unknown} error */
@@ -114,7 +164,7 @@ function runAgy(command, args, timeout, deps) {
       const combined = (stream === 'stdout' ? stdoutTail : stderrTail) + text;
       if (CLI_AUTH_PROMPT_RE.test(combined)) {
         authRequiredDetected = true;
-        try { child.kill('SIGKILL'); } catch (_) {}
+        killAgyProcessTree(child, deps);
         return;
       }
       const nextTail = combined.length > CLI_PROMPT_TAIL_CHARS
@@ -125,7 +175,7 @@ function runAgy(command, args, timeout, deps) {
     };
     if (typeof child?.stdout?.on === 'function') child.stdout.on('data', (chunk) => inspectChunk('stdout', chunk));
     if (typeof child?.stderr?.on === 'function') child.stderr.on('data', (chunk) => inspectChunk('stderr', chunk));
-    const onAbort = () => child.kill('SIGKILL');
+    const onAbort = () => killAgyProcessTree(child, deps);
     deps.signal?.addEventListener('abort', onAbort, { once: true });
     if (deps.signal?.aborted) onAbort();
     child.stdin?.end();
@@ -139,15 +189,25 @@ async function readAntigravityCliQuota(deps = {}) {
   if (!command) return null;
   const childEnv = deps.resolveLimitsCliEnv ? await deps.resolveLimitsCliEnv(env, deps.signal) : env;
   const cliDeps = { ...deps, env: childEnv };
-  const version = await runAgy(command, ['--version'], 3000, cliDeps);
+  const cacheEntry = !deps.execFile ? getCachedCliMeta(command) : null;
+  let version = cacheEntry?.version || '';
+  if (!version) {
+    version = await runAgy(command, ['--version'], 3000, cliDeps);
+    if (cacheEntry && /^\d+\.\d+\.\d+$/.test(version.trim())) {
+      cacheEntry.version = version;
+    }
+  }
   const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version.trim());
   if (!match) return null;
   const [major, minor, patch] = match.slice(1).map(Number);
   // Older versions can interpret /usage as a model prompt.
   if (major < 1 || (major === 1 && (minor < 1 || (minor === 1 && patch < 11)))) return null;
   const legacyPrintMode = !(major > 1 || minor > 5 || (minor === 5 && patch >= 22));
+  // On Windows, Go's os.MkdirAll(filepath.Dir("\\\\.\\nul")) fails on os.devNull;
+  // bare "NUL" resolves to the Windows null device without creating directories.
+  const nullLogFile = process.platform === 'win32' ? 'NUL' : os.devNull;
   const usageArgs = legacyPrintMode
-    ? ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull]
+    ? ['-p', '/usage', '--output-format', 'json', '--log-file', nullLogFile]
     : ['usage', '--json'];
   // The usage report has no identity. Ask the same CLI once alongside it.
   // An older or signed-out CLI can still supply device-scoped quota.
@@ -190,8 +250,14 @@ async function readAntigravityCliEmail(deps = {}) {
 /** @param {string} command @param {CliDeps} cliDeps */
 async function readLoginEmail(command, cliDeps) {
   // Never start interactive login on builds without the status flag.
-  const help = await runAgy(command, ['help', 'login'], 3000, cliDeps);
-  if (!/^\s*--status\b/m.test(help)) return null;
+  const cacheEntry = !cliDeps.execFile ? getCachedCliMeta(command) : null;
+  let hasLoginStatus = cacheEntry?.hasLoginStatus;
+  if (typeof hasLoginStatus !== 'boolean') {
+    const help = await runAgy(command, ['help', 'login'], 3000, cliDeps);
+    hasLoginStatus = /^\s*--status\b/m.test(help);
+    if (cacheEntry) cacheEntry.hasLoginStatus = hasLoginStatus;
+  }
+  if (!hasLoginStatus) return null;
   const status = await runAgy(command, ['login', '--status'], 12000, cliDeps);
   const match = /^Signed in as ([^@\s]+@[^@\s]+) \(Google OAuth\)\.?$/i.exec(status.trim());
   return match && match[1].length <= 254 ? match[1].toLowerCase() : null;

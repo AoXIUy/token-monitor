@@ -943,7 +943,7 @@ function electronLimitsDeps() {
 // the settings panel's refresh and a quota row's own button, on any surface.
 // The rows repaint from the limits update the probe publishes; the answer says
 // whether one is coming (limitRefreshOutcome).
-async function refreshLimitProvider(providerId, account) {
+async function refreshLimitProvider(providerId, account, reason = 'account-panel') {
   const provider = String(providerId || '').trim();
   const parsed = parseLimitProviders(provider);
   if (parsed.length !== 1 || parsed[0] !== provider) return { ok: false, reason: 'unavailable', error: 'unknown provider' };
@@ -952,7 +952,7 @@ async function refreshLimitProvider(providerId, account) {
     ? limitAccountRefreshScope(provider, account)
     : { provider };
   try {
-    return limitRefreshOutcome(await runLimitInvalidation(deviceRuntimeHandle, scope, 'account-panel', { clear: false }));
+    return limitRefreshOutcome(await runLimitInvalidation(deviceRuntimeHandle, scope, reason, { clear: false }));
   } catch (error) {
     return { ok: false, reason: 'failed', error: error?.message || String(error) };
   }
@@ -6686,6 +6686,19 @@ function stopAll() {
   }
   limitsHistoryController?.dispose();
   limitsHistoryStore?.closeSync();
+  limitsHistoryStore = null;
+  if (typeof stopSessionConversationClient === 'function') stopSessionConversationClient();
+  if (typeof idleHeapCollector !== 'undefined') idleHeapCollector?.stop();
+  if (typeof cancelAntigravityManagedAccountLogin === 'function') cancelAntigravityManagedAccountLogin();
+  if (typeof antigravityManagerService !== 'undefined') antigravityManagerService?.stop();
+  if (typeof workbuddyManagedAccountService !== 'undefined') workbuddyManagedAccountService?.cancelLogin();
+  if (typeof cursorAccountsOwner !== 'undefined') void cursorAccountsOwner?.cancelBrowserLogin();
+  if (typeof stopTaskbarZOrderKeeper === 'function') stopTaskbarZOrderKeeper();
+  if (typeof unregisterWindowToggleShortcut === 'function') unregisterWindowToggleShortcut();
+  if (typeof dockSessionExpiry !== 'undefined') dockSessionExpiry?.cancel();
+  if (typeof edgeDockController !== 'undefined') edgeDockController?.stop();
+  if (typeof notchController !== 'undefined') notchController?.dispose();
+  if (typeof electronWorkbuddyLocalAuth !== 'undefined') electronWorkbuddyLocalAuth?.dispose();
   // app.exit() skips before-quit, so the immediate quit releases it here too.
   releaseStationarySpace();
   if (tray && !tray.isDestroyed()) tray.destroy();
@@ -8168,10 +8181,16 @@ async function probeLocalAntigravityLimitsForManager(opts = {}) {
     }
   };
   let infos = null;
+  let notConfigured = false;
   try {
     infos = await antigravityProbe.detectProcessInfos(probeDeps);
-  } catch (_) {
+  } catch (error) {
+    if (error?.status === 'notConfigured') notConfigured = true;
     infos = null;
+  }
+  // Avoid spawning a second detectProcessInfos pass when Antigravity is not running.
+  if (notConfigured) {
+    return { updatedAt: new Date().toISOString(), providers: [] };
   }
   const managerLimitsOptions = { antigravityQuotaSource: 'auto', antigravityManagedAccounts: [] };
   const managerLimitsDeps = { ...probeDeps, antigravityCliQuota: async () => null };
@@ -8251,7 +8270,7 @@ function ensureAntigravityManagerService() {
       if (result?.ok) {
         const delayMs = result.mode === 'restart' ? 5500 : 2500;
         const timer = setTimeout(() => {
-          void refreshLimitProvider('antigravity');
+          void refreshLimitProvider('antigravity', null, 'system-account-switch');
         }, delayMs);
         timer.unref?.();
       }
@@ -10946,8 +10965,28 @@ app.whenReady().then(() => {
     }
     return { ok: true, opId: rawOpId.trim() };
   };
-  ipcMain.handle('antigravityManager:switchAccount', (_event, id, targetClient) => ensureAntigravityManagerService().switchAccountTo(id, targetClient));
-  ipcMain.handle('antigravityManager:switchBestAccount', (_event, targetClient) => ensureAntigravityManagerService().switchBestAccount(targetClient));
+  ipcMain.handle('antigravityManager:switchAccount', async (_event, id, targetClient) => {
+    const res = await ensureAntigravityManagerService().switchAccountTo(id, targetClient);
+    if (res?.ok) {
+      const delayMs = res.mode === 'restart' ? 5500 : 2500;
+      const timer = setTimeout(() => {
+        void refreshLimitProvider('antigravity', null, 'system-account-switch');
+      }, delayMs);
+      timer.unref?.();
+    }
+    return res;
+  });
+  ipcMain.handle('antigravityManager:switchBestAccount', async (_event, targetClient) => {
+    const res = await ensureAntigravityManagerService().switchBestAccount(targetClient);
+    if (res?.ok) {
+      const delayMs = res.mode === 'restart' ? 5500 : 2500;
+      const timer = setTimeout(() => {
+        void refreshLimitProvider('antigravity', null, 'system-account-switch');
+      }, delayMs);
+      timer.unref?.();
+    }
+    return res;
+  });
   ipcMain.handle('antigravityManager:reverifySwitch', (event, rawOpId, ...rest) => {
     const check = validateAntigravityManagerSwitchActionIpc(event, rawOpId, rest.length);
     if (!check.ok) return check;
@@ -11271,6 +11310,13 @@ app.on('before-quit', () => {
   releaseStationarySpace();
   clearTimeout(notchRateTimer);
   electronWorkbuddyLocalAuth.dispose();
+  if (skipForcedQuit) {
+    if (typeof stopLocalCollector === 'function') stopLocalCollector({ skipCloseWatchers: true });
+    if (typeof stopSyncCollector === 'function') stopSyncCollector({ skipCloseWatchers: true });
+    if (typeof terminateUsageHostSubprocesses === 'function') terminateUsageHostSubprocesses();
+    if (typeof stopEmbeddedHub === 'function') void stopEmbeddedHub();
+    if (typeof openclawBridgeInstance !== 'undefined') void openclawBridgeInstance?.stop?.();
+  }
   if (skipForcedQuit) { disposePluginRuntime(); return; }
   performQuit();
 });

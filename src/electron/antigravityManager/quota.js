@@ -985,6 +985,18 @@ function buildBanProbeEnvelope({ modelName, projectId = '', sessionId }) {
 }
 
 /**
+ * Combine an optional caller AbortSignal with a bounded per-request timeout so
+ * stalled network calls never hang quota refreshes indefinitely.
+ * @param {AbortSignal | undefined} signal
+ * @param {number} [timeoutMs]
+ * @returns {AbortSignal}
+ */
+function withFetchTimeout(signal, timeoutMs = 15_000) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
+/**
  * Run data-plane account ban probe against `v1internal:generateContent` (Daily -> Prod fallback).
  * Uses `Connection: close` and dynamically resolved lightweight background probe model (v5.0.6 PR #4218).
  *
@@ -1025,7 +1037,7 @@ async function probeAccountBan(params) {
           ...(accountTrack ? { [AICODE_ACCOUNT_TRACK_HEADER]: accountTrack } : {})
         },
         body: JSON.stringify(payload),
-        signal: params.signal
+        signal: withFetchTimeout(params.signal)
       });
       const text = await response.text().catch(() => '');
       const outcome = classifyBanProbeResponse(response.status, text);
@@ -1173,7 +1185,7 @@ async function fetchAICodeLicenseTier(accessToken, deps = {}) {
         authorization: `Bearer ${accessToken}`,
         'user-agent': ua
       },
-      signal: deps.signal
+      signal: withFetchTimeout(deps.signal)
     });
     if (!response.ok) return null;
     const data = await response.json().catch(() => null);
@@ -1291,7 +1303,7 @@ async function fetchAICodeQuotaSummary(accessToken, deps = {}) {
         authorization: `Bearer ${accessToken}`,
         'user-agent': ua
       },
-      signal: deps.signal
+      signal: withFetchTimeout(deps.signal)
     });
     if (!response.ok) return null;
     const data = await response.json().catch(() => null);
@@ -1359,7 +1371,7 @@ async function fetchProjectAndTier(accessToken, deps) {
           ...(initialTrack ? { [AICODE_ACCOUNT_TRACK_HEADER]: initialTrack } : {})
         },
         body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }),
-        signal: deps.signal
+        signal: withFetchTimeout(deps.signal)
       });
       if (response.ok) {
         tracker.markSuccess(url);
@@ -1380,7 +1392,7 @@ async function fetchProjectAndTier(accessToken, deps) {
                 [AICODE_ACCOUNT_TRACK_HEADER]: AICODE_CONSUMER_TRACK
               },
               body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }),
-              signal: deps.signal
+              signal: withFetchTimeout(deps.signal)
             });
             if (consumerRes.ok) {
               const consumerData = await consumerRes.json().catch(() => ({}));
@@ -1471,7 +1483,7 @@ async function fetchQuotaSummaryOutcome(accessToken, projectId, deps = {}) {
           ...(accountTrack ? { [AICODE_ACCOUNT_TRACK_HEADER]: accountTrack } : {})
         },
         body,
-        signal: deps.signal
+        signal: withFetchTimeout(deps.signal)
       });
       if (!response.ok) {
         if (response.status === 401) {
@@ -1515,7 +1527,7 @@ async function fetchQuotaSummaryOutcome(accessToken, projectId, deps = {}) {
               [AICODE_ACCOUNT_TRACK_HEADER]: AICODE_CONSUMER_TRACK
             },
             body,
-            signal: deps.signal
+            signal: withFetchTimeout(deps.signal)
           });
           if (consumerRes.ok) {
             const consumerData = await consumerRes.json().catch(() => null);
@@ -1648,7 +1660,7 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
           ...(accountTrack ? { [AICODE_ACCOUNT_TRACK_HEADER]: accountTrack } : {})
         },
         body: reqBody,
-        signal: deps.signal
+        signal: withFetchTimeout(deps.signal)
       });
       if (!response.ok) {
         if (response.status === 403) {

@@ -8450,7 +8450,9 @@ function renderHomeTrendsModule() {
   const rawDaily = history.daily || [];
   const summary = state.stats?.historyPreview?.summary;
   const hasLifetimeActivity = summary?.activeDaysComplete === true && summary.activeDays > 0;
-  if (!historyEnabled || (rawDaily.length === 0 && !hasLifetimeActivity)) {
+  const todayTokens = Number(state.stats?.periods?.today?.totalTokens || 0);
+  const hasTodayActivity = Number.isFinite(todayTokens) && todayTokens > 0;
+  if (!historyEnabled || (rawDaily.length === 0 && !hasLifetimeActivity && !hasTodayActivity)) {
     const pending = historyEnabled && (state.trendsActivating || state.stats?.nativeRangesPending === true);
     const module = homeGhostModule('trends', t('home.activity'), 'trends', {
       reason: t(!historyEnabled ? 'home.historyDisabled' : pending ? 'home.historyLoading' : 'home.noHistory'),
@@ -9383,6 +9385,14 @@ function renderBreakdownChange(breakdown, options = {}) {
 }
 
 function restartTimer() {
+  if (typeof isRendererWindowHidden === 'function' && isRendererWindowHidden()) {
+    if (state.refreshTimer) {
+      clearInterval(state.refreshTimer);
+      state.refreshTimer = null;
+      state.refreshTimerIntervalMs = null;
+    }
+    return;
+  }
   const interval = state.streamConnected
     ? 5 * 60 * 1000
     : Number(state.settings?.refreshMs || 15000);
@@ -20348,6 +20358,7 @@ function handleWindowVisibilityChange() {
   syncPluginLimitsDemand();
   syncPluginTrayDemand();
   pluginViewHost?.refreshDemand();
+  if (typeof restartTimer === 'function') restartTimer();
   if (els.syncPanelSignal) els.syncPanelSignal.dataset.windowHidden = String(isRendererWindowHidden());
   if (!statsRenderScheduler.visibilityChanged()) return;
   if (isRendererWindowHidden()) cancelTokenRateBoost();

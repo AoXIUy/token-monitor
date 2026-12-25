@@ -156,6 +156,29 @@ function readRegularFileNoFollow(filePath, options = {}) {
   }
 }
 
+const WIN32_RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function renameWithRetrySync(fsApi, fromPath, toPath) {
+  const maxAttempts = process.platform === 'win32' ? 6 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      fsApi.renameSync(fromPath, toPath);
+      return;
+    } catch (error) {
+      if (attempt + 1 >= maxAttempts || !WIN32_RENAME_RETRY_CODES.has(error?.code)) {
+        throw error;
+      }
+      const delayMs = 15 * (attempt + 1);
+      try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+      } catch (_) {
+        const until = Date.now() + delayMs;
+        while (Date.now() < until) { /* brief synchronous backoff */ }
+      }
+    }
+  }
+}
+
 function writePrivateJsonAtomic(filePath, value, options = {}) {
   const fsApi = options.fs || fs;
   const constants = fsApi.constants || fs.constants;
@@ -172,7 +195,7 @@ function writePrivateJsonAtomic(filePath, value, options = {}) {
     fsApi.fsyncSync(descriptor);
     fsApi.closeSync(descriptor);
     descriptor = null;
-    fsApi.renameSync(temporary, filePath);
+    renameWithRetrySync(fsApi, temporary, filePath);
     renamed = true;
     if (process.platform !== 'win32') {
       directoryDescriptor = fsApi.openSync(directory, constants.O_RDONLY);

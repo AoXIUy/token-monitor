@@ -170,6 +170,7 @@ function readRecentTurns(home, deps, now) {
       let db;
       try {
         db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+        try { db.exec('PRAGMA busy_timeout = 250'); } catch (_) {}
         const rows = db.prepare(`
           SELECT conversation_id, status, not_fully_idle, last_user_input_time, last_modified_time
           FROM conversation_summaries

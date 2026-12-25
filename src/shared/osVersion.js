@@ -27,6 +27,7 @@ function commandOptions() {
   return {
     encoding: 'utf8',
     timeout: 1000,
+    windowsHide: true,
     stdio: ['ignore', 'pipe', 'ignore']
   };
 }

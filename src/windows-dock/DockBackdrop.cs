@@ -111,13 +111,13 @@ class DockBackdrop {
             } catch { Dispose(); throw; }
         }
 
-        public void Update(Command command) {
-            if (!IsWindow(owner)) throw new Exception("Dock content window no longer exists");
+        public bool Update(Command command) {
+            if (!IsWindow(owner)) return false;
             // Electron's DIP round-trip can add 1–2 physical pixels, especially
             // on small cards at 125/150% DPI. Follow the real content HWND, not
             // a second conversion of its already-rounded getBounds() result.
             Rect bounds;
-            if (!GetWindowRect(owner, out bounds)) throw new Exception("Cannot read dock window bounds");
+            if (!GetWindowRect(owner, out bounds)) return false;
             int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
             var size = new Vector2(width, height);
             if (shapeKey != command.shapeKey) {
@@ -159,9 +159,12 @@ class DockBackdrop {
                 // Showing and ordering are one transaction. Re-showing an
                 // already-visible HostBackdrop on each fade/hover update can
                 // expose an intermediate compositor frame above its content.
-                if (!SetWindowPos(hwnd, owner, bounds.left, bounds.top, width, height, flags))
+                if (!SetWindowPos(hwnd, owner, bounds.left, bounds.top, width, height, flags)) {
+                    if (!IsWindow(owner)) return false;
                     throw new Exception("Cannot position backdrop window");
+                }
             }
+            return true;
         }
 
         // A stalled parent must not leave detached glass at a previous position.
@@ -209,7 +212,11 @@ class DockBackdrop {
         Surface surface;
         bool created = !surfaces.TryGetValue(command.id, out surface);
         if (created) { surface = new Surface(command); surfaces.Add(command.id, surface); }
-        surface.Update(command);
+        if (!surface.Update(command)) {
+            surfaces.Remove(command.id);
+            surface.Dispose();
+            return;
+        }
         if (created) Report(new { type = "attached", id = command.id, hwnd = surface.hwnd.ToInt64().ToString() });
     }
 

@@ -947,6 +947,7 @@ test('startCollector does not subtract a stale Dots view after the current read 
     limitsEnabled: false,
     wslScanEnabled: false,
     anchorPersistenceEnabled: false,
+    lookupModelPricing: async () => null,
     runTokscale: async ({ flags }) => {
       if (flags.includes('--today')) {
         todayScans += 1;

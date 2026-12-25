@@ -115,6 +115,11 @@ async function resolveCompleteHistory(options = {}) {
   const effectiveFetch = fetchImpl || createHubClientFetch({ caCertPem, defaultTimeoutMs: timeoutMs });
   if (typeof effectiveFetch !== 'function') throw new Error('History fetch is unavailable');
 
+  const localFallbackHistory = () => {
+    if (!localDevice || !hasOwn(localDevice, 'history') || !localDevice.history) return null;
+    const parsed = parseCompleteHistory(aggregate([localDevice]));
+    return parsed.daily.length || parsed.monthly.length ? parsed : null;
+  };
   const url = `${String(hubUrl).replace(/\/$/, '')}/api/history`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -125,7 +130,15 @@ async function resolveCompleteHistory(options = {}) {
       redirect: 'error'
     });
     if (!response.ok) throw new Error(`Hub ${response.status}: ${(await response.text()).slice(0, 200)}`);
-    return parseCompleteHistory(await response.json());
+    const remote = parseCompleteHistory(await response.json());
+    if (!remote.daily.length && !remote.monthly.length) {
+      return localFallbackHistory() || remote;
+    }
+    return remote;
+  } catch (error) {
+    const fallback = localFallbackHistory();
+    if (fallback) return fallback;
+    throw error;
   } finally {
     clearTimeout(timeout);
   }
@@ -184,6 +197,12 @@ async function resolveCompleteHistoryWithDevices(options = {}) {
           Array.isArray(payload) ? payload : payload?.devices,
           localDevice
         );
+      } catch (error) {
+        if (localDevice && hasOwn(localDevice, 'history') && localDevice.history) {
+          records = [localDevice];
+        } else {
+          throw error;
+        }
       } finally {
         clearTimeout(timeout);
       }

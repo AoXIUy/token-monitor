@@ -106,24 +106,37 @@ function homeHasData(home, existsSync, readdirSync = fs.readdirSync) {
   return [...ids];
 }
 
-function wslUsageHomes(deps = {}) {
+function listWslDistroCandidates(distro, readdirSync) {
+  const prefixes = [`\\\\wsl$\\${distro}`, `\\\\wsl.localhost\\${distro}`];
+  for (const prefix of prefixes) {
+    const homeRoot = `${prefix}\\home`;
+    try {
+      const users = readdirSync(homeRoot);
+      const candidates = users.map((user) => `${homeRoot}\\${user}`);
+      candidates.push(`${prefix}\\root`);
+      return candidates;
+    } catch (_) {
+      // Try next prefix or fall back to /root below.
+    }
+  }
+  return [`\\\\wsl$\\${distro}\\root`, `\\\\wsl.localhost\\${distro}\\root`];
+}
+
+function wslUsageHomesForDistros(distros, deps = {}) {
   const readdirSync = deps.readdirSync || fs.readdirSync;
   const existsSync = deps.existsSync || fs.existsSync;
   const homes = [];
-  for (const distro of listRunningWslDistros(deps)) {
-    const candidates = [];
-    const homeRoot = `\\\\wsl$\\${distro}\\home`;
-    try {
-      for (const user of readdirSync(homeRoot)) {
-        candidates.push(`${homeRoot}\\${user}`);
-      }
-    } catch (_) { /* distro has no /home or it is unreadable */ }
-    candidates.push(`\\\\wsl$\\${distro}\\root`);
+  for (const distro of distros) {
+    const candidates = listWslDistroCandidates(distro, readdirSync);
     for (const home of candidates) {
       if (homeHasData(home, existsSync, readdirSync).length > 0) homes.push(home);
     }
   }
   return homes;
+}
+
+function wslUsageHomes(deps = {}) {
+  return wslUsageHomesForDistros(listRunningWslDistros(deps), deps);
 }
 
 // Cheap WSL readiness probe (no tokscale). Returns 'not-installed' (no Lxss),
@@ -142,6 +155,15 @@ async function collectWslUsage(options = {}, deps = {}) {
   const detected = new Set();
   throwIfAborted(options.signal, 'WSL usage scan aborted');
   if (!trackedClients) return { bundle, detected: [] };
+  if (!isWslInstalled(deps)) return { bundle, detected: [], state: 'not-installed' };
+  const exec = deps.exec || defaultExec;
+  let runningDistros;
+  try {
+    runningDistros = parseRunningWslDistros(exec('wsl.exe', ['--list', '--quiet', '--running']));
+  } catch (_) {
+    runningDistros = [];
+  }
+  if (runningDistros.length === 0) return { bundle, detected: [], state: 'not-running' };
   // Only attribute markers for clients the user is actually tracking — a marker
   // for an untracked client must not surface in the panel.
   // Reasonix aggregate usage is supported on the host, but remains excluded
@@ -151,7 +173,7 @@ async function collectWslUsage(options = {}, deps = {}) {
   const clientsCsv = String(clients || '').split(',').map((c) => c.trim()).filter(Boolean)
     .filter((client) => !WSL_EXCLUDED_CLIENTS.has(client))
     .join(',');
-  for (const home of wslUsageHomes(deps)) {
+  for (const home of wslUsageHomesForDistros(runningDistros, deps)) {
     throwIfAborted(options.signal, 'WSL usage scan aborted');
     // Attribution is marker-based, independent of whether a parser returns data.
     const homeDataClients = homeHasData(home, existsSync, readdirSync);
@@ -184,7 +206,7 @@ async function collectWslUsage(options = {}, deps = {}) {
       if (typeof logger === 'function') logger(`wsl usage scan failed for ${home}: ${error.message}`);
     }
   }
-  return { bundle, detected: [...detected] };
+  return { bundle, detected: [...detected], state: 'ok' };
 }
 
 function defaultExecAsync(cmd, args) {
@@ -233,14 +255,17 @@ async function detectWslClientsAsync(deps = {}) {
   const ids = new Set();
   const wants = (client) => Boolean(client) && !ids.has(client) && (!target || target.has(client));
   for (const distro of distros) {
-    const candidates = [];
-    const homeRoot = `\\\\wsl$\\${distro}\\home`;
-    try {
-      for (const user of await readdir(homeRoot)) {
-        candidates.push(`${homeRoot}\\${user}`);
-      }
-    } catch (_) { /* distro has no /home or it is unreadable */ }
-    candidates.push(`\\\\wsl$\\${distro}\\root`);
+    let candidates = null;
+    for (const prefix of [`\\\\wsl$\\${distro}`, `\\\\wsl.localhost\\${distro}`]) {
+      const homeRoot = `${prefix}\\home`;
+      try {
+        const users = await readdir(homeRoot);
+        candidates = users.map((user) => `${homeRoot}\\${user}`);
+        candidates.push(`${prefix}\\root`);
+        break;
+      } catch (_) { /* distro has no /home on this prefix or it is unreadable */ }
+    }
+    if (!candidates) candidates = [`\\\\wsl$\\${distro}\\root`, `\\\\wsl.localhost\\${distro}\\root`];
     for (const home of candidates) {
       for (const rel of WSL_DATA_MARKERS) {
         const client = MARKER_CLIENTS[rel];

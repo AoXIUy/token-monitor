@@ -25,6 +25,7 @@ function readCliContext(sqlite, file, ids, now) {
   let db;
   try {
     db = new sqlite.DatabaseSync(file, { readOnly: true });
+    try { db.exec('PRAGMA busy_timeout = 250'); } catch (_) {}
     const rows = db.prepare(`SELECT session_id, used, capacity FROM context_readings
       WHERE session_id IN (SELECT value FROM json_each(?)) AND observed_at >= ?`)
       .all(JSON.stringify([...ids]), now - CONTEXT_READ_WINDOW_MS);

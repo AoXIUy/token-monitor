@@ -76,6 +76,7 @@ function readMigratedArchiveSnapshot(options = {}) {
   let database = null;
   try {
     database = new Database(databasePath, { readOnly: true });
+    try { database.exec('PRAGMA busy_timeout = 1000'); } catch (_) {}
     const rows = database.prepare(`
       SELECT key, value
       FROM metadata
@@ -343,6 +344,7 @@ function createSessionUsageArchiveStore(options = {}) {
     let candidate = null;
     try {
       candidate = new Database(databasePath, { readOnly: true });
+      try { candidate.exec('PRAGMA busy_timeout = 1000'); } catch (_) {}
       const rows = candidate.prepare(`
         SELECT key, value
         FROM metadata

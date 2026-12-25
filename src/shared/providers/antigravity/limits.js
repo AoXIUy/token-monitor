@@ -127,7 +127,10 @@ const CLI_COOLDOWN_BYPASS_REASONS = new Set([
   'settings-change',
   'credential-change',
   'credential-edit',
-  'credential-save'
+  'credential-save',
+  'reset-boundary',
+  'system-account-switch',
+  'identity-switch'
 ]);
 
 function cliTimeoutState(deps) {
@@ -257,12 +260,10 @@ async function fetchAntigravityLimits(options = {}, deps = {}) {
         if (deps.signal?.aborted) throw error;
         deps.noteLimitFailure?.(error, { source: 'cli' });
         cliStatus = providerStatusFromError(error);
+        const failureNowMs = (deps.now || Date.now)();
+        const delayMs = recordCliTimeoutCooldown(error, failureNowMs, deps);
         if (error?.cliTimedOut || error?.cliAuthRequired) {
-          const failureNowMs = (deps.now || Date.now)();
-          const delayMs = recordCliTimeoutCooldown(error, failureNowMs, deps);
           deps.noteLimitRetryAfter?.(delayMs);
-        } else {
-          clearCliTimeoutCooldown(deps);
         }
       }
     }

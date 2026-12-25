@@ -264,15 +264,26 @@ function buildUnifiedAppPayload(rawExisting, tokenData, options = {}) {
     nextObj.id_token = null;
   }
 
-  let json = JSON.stringify(nextObj);
-  if (platform === 'win32' && Buffer.byteLength(json, 'utf8') > WIN32_CRED_MAX_BLOB_BYTES && nextObj.id_token) {
+  /** @param {Record<string, any>} obj */
+  const encodePayload = (obj) => {
+    const raw = JSON.stringify(obj);
+    return decoded.base64Wrapped
+      ? `${KEYRING_B64_PREFIX}${Buffer.from(raw, 'utf8').toString('base64')}`
+      : raw;
+  };
+  let encoded = encodePayload(nextObj);
+  // Check Win32 CredWriteW 2560-byte limit AFTER go-keyring-base64 wrapping
+  // (Base64 adds ~33% + 18-byte prefix). Drop id_token first, then unwrap
+  // to plain UTF-8 JSON if still oversized.
+  if (platform === 'win32' && Buffer.byteLength(encoded, 'utf8') > WIN32_CRED_MAX_BLOB_BYTES) {
     const trimmedObj = { ...nextObj };
     delete trimmedObj.id_token;
-    json = JSON.stringify(trimmedObj);
+    encoded = encodePayload(trimmedObj);
+    if (Buffer.byteLength(encoded, 'utf8') > WIN32_CRED_MAX_BLOB_BYTES && decoded.base64Wrapped) {
+      encoded = JSON.stringify(trimmedObj);
+    }
   }
-  return decoded.base64Wrapped
-    ? `${KEYRING_B64_PREFIX}${Buffer.from(json, 'utf8').toString('base64')}`
-    : json;
+  return encoded;
 }
 
 const WIN32_CRED_MAX_BLOB_BYTES = 2560;

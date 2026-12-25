@@ -1296,25 +1296,26 @@ function isSelfWatchSqliteSidecarEvent(filePath, rootsByClient = {}, event = nul
   const match = SQLITE_SIDECAR_PATTERN.exec(name);
   if (!match) return false;
   const resolved = path.resolve(filePath);
+  const comparableResolved = comparablePath(resolved);
   const insideRoot = client => (rootsByClient[client] || [])
-    .some(root => resolved.startsWith(descendantPrefix(path.resolve(root))));
+    .some(root => comparableResolved.startsWith(comparablePath(descendantPrefix(path.resolve(root)))));
   if (!Object.keys(rootsByClient).some(client => SELF_WATCHED_SQLITE_SIDECAR_CLIENTS.has(client) && insideRoot(client))) return false;
   if (match[1] === 'shm') return true;
   // A scanner can also remove the empty Antigravity conversation WAL on
   // close. An unlink has no stat, so use the last observed size for this path.
-  const observedEmpty = emptyAntigravityWals && name.endsWith('.db-wal')
-    && name !== 'conversation_summaries.db-wal' && insideRoot('antigravity') ? emptyAntigravityWals : null;
+  const observedEmpty = emptyAntigravityWals && name.toLowerCase().endsWith('.db-wal')
+    && name.toLowerCase() !== 'conversation_summaries.db-wal' && insideRoot('antigravity') ? emptyAntigravityWals : null;
   // Chokidar on macOS can report removal of a file as unlinkDir. Only
   // recognize it here when we already observed an empty regular file.
-  if (event === 'unlink' || event === 'unlinkDir') return observedEmpty?.delete(resolved) ?? false;
+  if (event === 'unlink' || event === 'unlinkDir') return observedEmpty?.delete(comparableResolved) ?? false;
   let empty = false;
   try {
     const stat = fs.statSync(resolved, { throwIfNoEntry: false });
     empty = Boolean(stat?.isFile() && stat.size === 0);
   } catch (_) { /* Unreadable is not evidence of an empty WAL. */ }
   if (observedEmpty && (event === 'add' || event === 'change')) {
-    if (empty) observedEmpty.add(resolved);
-    else observedEmpty.delete(resolved);
+    if (empty) observedEmpty.add(comparableResolved);
+    else observedEmpty.delete(comparableResolved);
   }
   return empty;
 }

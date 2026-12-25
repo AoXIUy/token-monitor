@@ -12,12 +12,14 @@ const WINDOWS_WATCH_FAILED = 'WINDOWS_WATCH_FAILED';
 const GONE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
 const RETRY_MS = 1000;
 const SLICE_MS = 12;
+const MAX_SETTLE_RETRIES = 20;
 
 /**
- * @typedef {{persistent?: boolean, ignored?: (file: string, stats?: fs.Stats) => boolean,
+ * @typedef {fs.BigIntStats} FileStats
+ * @typedef {{persistent?: boolean, ignored?: (file: string, stats?: FileStats) => boolean,
  *   awaitWriteFinish?: false | {stabilityThreshold?: number}}} WatchOptions
- * @typedef {{file: string, stats: fs.Stats, children?: Map<string, string>,
- *   pending?: {event: 'add' | 'change', timer: NodeJS.Timeout}}} Entry
+ * @typedef {{file: string, stats: FileStats, children?: Map<string, string>,
+ *   pending?: {event: 'add' | 'change', timer: NodeJS.Timeout, startedAt: number, retries: number}}} Entry
  * @typedef {{watcher: fs.FSWatcher, overflow?: NodeJS.Timeout}} Tree
  * @typedef {{file: string, notified: boolean, rescan: boolean}} Work
  */
@@ -26,8 +28,8 @@ const SLICE_MS = 12;
 const keyOf = file => path.win32.normalize(file).toLowerCase();
 /** @param {unknown} error */
 const codeOf = error => String(/** @type {NodeJS.ErrnoException} */ (error)?.code);
-/** @param {fs.Stats} a @param {fs.Stats} b */
-const sameFile = (a, b) => a.ino === b.ino && a.dev === b.dev;
+/** @param {FileStats} a @param {FileStats} b */
+const sameFile = (a, b) => a.ino !== 0n && a.ino === b.ino && a.dev === b.dev;
 
 class WinFileWatcher extends EventEmitter {
   /** @param {string | string[]} paths @param {WatchOptions} [options] */
@@ -117,9 +119,9 @@ class WinFileWatcher extends EventEmitter {
     let link;
     let stats;
     try {
-      link = fs.lstatSync(file, { throwIfNoEntry: false });
+      link = fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
       if (!link) return this.remove(key);
-      stats = link.isSymbolicLink() ? fs.statSync(file) : link;
+      stats = link.isSymbolicLink() ? fs.statSync(file, { bigint: true }) : link;
     } catch (error) {
       // Short-lived sidecars frequently vanish before the first stat. This
       // says nothing about their siblings, even for a rename notification.
@@ -180,18 +182,20 @@ class WinFileWatcher extends EventEmitter {
     }
   }
 
-  /** @param {string} key @param {string} file @param {fs.Stats} stats */
+  /** @param {string} key @param {string} file @param {FileStats} stats */
   attach(key, file, stats) {
+    const isRoot = this.roots.has(key);
     try {
       const real = fs.realpathSync.native(file);
+      const nsReal = path.toNamespacedPath(real);
       // A junction can lead back to any directory on the current branch.
-      if (!this.roots.has(key)) {
+      if (!isRoot) {
         for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
           const ancestor = this.entries.get(keyOf(dir));
           if (!ancestor) break;
           if (sameFile(ancestor.stats, stats)) return false;
           if (this.trees.has(keyOf(dir))) {
-            const relative = path.relative(real, fs.realpathSync.native(dir));
+            const relative = path.relative(nsReal, path.toNamespacedPath(fs.realpathSync.native(dir)));
             if (!relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))) return false;
           }
           if (dir === path.dirname(dir)) break;
@@ -204,16 +208,19 @@ class WinFileWatcher extends EventEmitter {
           if (!name) {
             // Multiple lost buffers cost at most one reconciliation per
             // stream per retry interval. Discovery remains time-sliced.
-            tree.overflow ??= setTimeout(() => {
-              tree.overflow = undefined;
-              this.enqueue(file, false, true);
-            }, RETRY_MS);
+            if (!tree.overflow) {
+              tree.overflow = setTimeout(() => {
+                tree.overflow = undefined;
+                this.enqueue(file, false, true);
+              }, RETRY_MS);
+              if (this.options.persistent === false) tree.overflow.unref();
+            }
             return;
           }
           // Absolute notifications refer to the physical stream. Project
           // them back through the watched alias, including namespaced paths.
           const relative = path.isAbsolute(name)
-            ? path.relative(path.toNamespacedPath(real), path.toNamespacedPath(name))
+            ? path.relative(nsReal, path.toNamespacedPath(name))
             : path.normalize(name);
           // libuv repeats the root's own name on deletion until we close it.
           if (!relative || relative === '.') return this.enqueue(file);
@@ -233,17 +240,22 @@ class WinFileWatcher extends EventEmitter {
         // Windows reports EPERM when a watched directory is deleted.
         if (codeOf(error) === 'EPERM') {
           try {
-            if (sameFile(fs.statSync(file), stats)) return this.fail(error);
+            if (sameFile(fs.statSync(file, { bigint: true }), stats)) {
+              if (isRoot) return this.fail(error);
+              return this.remove(key);
+            }
           } catch (_) { /* Deleted or delete-pending. */ }
         }
         if (GONE.has(codeOf(error)) || codeOf(error) === 'EPERM') {
           this.remove(key);
           this.enqueue(file);
-        } else this.fail(error);
+        } else if (isRoot) this.fail(error);
+        else this.remove(key);
       });
       return true;
     } catch (error) {
-      if (!GONE.has(codeOf(error))) this.fail(error);
+      // Isolate non-root junction failures instead of forcing all healthy roots to polling.
+      if (isRoot && !GONE.has(codeOf(error))) this.fail(error);
       return false;
     }
   }
@@ -259,26 +271,58 @@ class WinFileWatcher extends EventEmitter {
   /** @param {string} key @param {Entry} entry @param {'add' | 'change'} event */
   settle(key, entry, event) {
     if (!this.settleMs) return this.publish(event, entry.file, entry.stats);
+    const maxSettleWaitMs = Math.max(this.settleMs * 5, 10_000);
     if (entry.pending) {
-      entry.pending.timer.refresh();
+      if (Date.now() - entry.pending.startedAt < maxSettleWaitMs) {
+        entry.pending.timer.refresh();
+      }
       return;
     }
+    const scheduleCheck = (/** @type {number} */ delayMs) => {
+      const timer = setTimeout(check, delayMs);
+      if (this.options.persistent === false) timer.unref();
+      return timer;
+    };
     const check = () => {
       let stats;
-      try { stats = fs.statSync(entry.file); } catch (error) {
+      try { stats = fs.statSync(entry.file, { bigint: true }); } catch (error) {
         if (GONE.has(codeOf(error))) this.remove(key);
-        else entry.pending?.timer.refresh();
+        else if (entry.pending) {
+          entry.pending.retries += 1;
+          if (entry.pending.retries >= MAX_SETTLE_RETRIES) {
+            const pendingEvent = entry.pending.event;
+            entry.pending = undefined;
+            this.publish(pendingEvent, entry.file, entry.stats);
+          } else {
+            const backoff = Math.min(2000, this.settleMs * Math.min(4, entry.pending.retries));
+            entry.pending.timer = scheduleCheck(backoff);
+          }
+        }
         return;
       }
-      if (!stats.isFile() || !sameFile(entry.stats, stats) || stats.size !== entry.stats.size) {
+      if (!stats.isFile()) {
+        entry.pending = undefined;
         this.enqueue(entry.file, true);
         return;
       }
+      const changed = !sameFile(entry.stats, stats) || stats.size !== entry.stats.size;
+      const maxWaitExceeded = entry.pending ? (Date.now() - entry.pending.startedAt >= maxSettleWaitMs) : false;
+      if (changed && !maxWaitExceeded) {
+        // Update stats and re-arm settle while preserving the original event
+        // (avoiding the infinite refresh loop when a file grows before check).
+        entry.stats = stats;
+        if (entry.pending) {
+          entry.pending.retries = 0;
+          entry.pending.timer = scheduleCheck(this.settleMs);
+        }
+        return;
+      }
+      const pendingEvent = entry.pending?.event || event;
       entry.pending = undefined;
       entry.stats = stats;
-      this.publish(event, entry.file, stats);
+      this.publish(pendingEvent, entry.file, stats);
     };
-    entry.pending = { event, timer: setTimeout(check, this.settleMs) };
+    entry.pending = { event, timer: scheduleCheck(this.settleMs), startedAt: Date.now(), retries: 0 };
   }
 
   /** @param {string} key */
@@ -287,7 +331,7 @@ class WinFileWatcher extends EventEmitter {
     if (!tree) return;
     this.trees.delete(key);
     clearTimeout(tree.overflow);
-    tree.watcher.close();
+    try { tree.watcher.close(); } catch (_) {}
   }
 
   /** @param {string} key @param {boolean} [publish] */
@@ -305,7 +349,7 @@ class WinFileWatcher extends EventEmitter {
     if (publish && this.ready && entry.pending?.event !== 'add') this.publish(entry.children ? 'unlinkDir' : 'unlink', entry.file);
   }
 
-  /** @param {string} event @param {string} file @param {fs.Stats} [stats] */
+  /** @param {string} event @param {string} file @param {FileStats} [stats] */
   publish(event, file, stats) {
     this.emit(event, file, stats);
     this.emit('all', event, file, stats);

@@ -244,7 +244,8 @@ function applyAccountCredentials(account, tokenData, { isIde, effectiveTarget, a
       refreshToken: tokenData.refreshToken,
       expiryTimestamp: tokenData.expiryTimestamp,
       email: account.email,
-      idToken: tokenData.idToken
+      idToken: tokenData.idToken,
+      oauthClientKey: tokenData.oauthClientKey
     };
     if (typeof krApi.syncUnifiedAppKeyring === 'function') {
       try { krApi.syncUnifiedAppKeyring(krPayload, deps); } catch (_) {}
@@ -1479,6 +1480,12 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
 
   if (!hotSwitched) {
     if (running) {
+      if (!deps.allowDuringUpdater && typeof pm.isAntigravityUpdaterRunning === 'function' && pm.isAntigravityUpdaterRunning(snapshotDeps)) {
+        const updaterErr = new Error('Antigravity updater is currently running; deferring desktop restart to avoid interrupting update');
+        /** @type {any} */ (updaterErr).code = 'ANTIGRAVITY_UPDATER_RUNNING';
+        /** @type {any} */ (updaterErr).stage = 'close';
+        throw updaterErr;
+      }
       const targetInstance = deps.targetInstance || (preRestartInstances.length === 1 ? preRestartInstances[0] : null);
       await pm.closeAntigravity(20, effectiveTarget, {
         ...deps,
@@ -1544,7 +1551,7 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
       store.setActiveAccount('agy', activeAccount.id);
     }
   }
-  await syncWslFileCredentialsAsync({
+  const wslSyncPromise = syncWslFileCredentialsAsync({
     accessToken: freshToken.accessToken,
     refreshToken: freshToken.refreshToken,
     expiryTimestamp: freshToken.expiryTimestamp,
@@ -1554,6 +1561,11 @@ async function switchAccount({ account, tokenData, targetClient = 'auto', forceR
     projectId: freshToken.projectId,
     oauthClientKey: freshToken.oauthClientKey
   }, { ...deps, targetClient: activeSlot, syncAgyCli: Boolean(deps.syncAgyCli) }).catch(() => 0);
+  if (deps.execWsl || deps.execWslReload || deps.awaitWslSync) {
+    await wslSyncPromise;
+  } else {
+    void wslSyncPromise;
+  }
   return {
     ok: true,
     target: activeSlot,

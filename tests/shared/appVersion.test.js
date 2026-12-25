@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const test = require('node:test');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
@@ -20,7 +22,9 @@ test('worker package metadata stays aligned with the root package version', () =
   assert.equal(workerLock.packages[''].version, rootPackage.version);
 });
 
-test('headless agent dry-run reports the package version', async () => {
+test('headless agent dry-run reports the package version', async (t) => {
+  const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-app-version-agent-'));
+  t.after(() => fs.rmSync(isolatedDir, { recursive: true, force: true }));
   const output = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [
       path.join(__dirname, '..', '..', 'src', 'agent', 'agent.js'),
@@ -30,7 +34,15 @@ test('headless agent dry-run reports the package version', async () => {
       '--limits=0'
     ], {
       cwd: path.join(__dirname, '..', '..'),
-      env: { ...process.env, TOKEN_MONITOR_HUB_URL: 'http://127.0.0.1:17321' },
+      env: {
+        ...process.env,
+        TOKEN_MONITOR_HUB_URL: 'http://127.0.0.1:17321',
+        TOKEN_MONITOR_SHARED_DIR: isolatedDir,
+        HOME: isolatedDir,
+        USERPROFILE: isolatedDir,
+        APPDATA: isolatedDir,
+        XDG_CONFIG_HOME: isolatedDir
+      },
       windowsHide: true
     });
     let stdout = '';

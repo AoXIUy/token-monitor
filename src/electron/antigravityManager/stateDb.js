@@ -837,44 +837,76 @@ function snapshotManagedStateDbRows(dbPath, deps = {}) {
     };
   }
 
-  let db = null;
-  try {
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    const busyMs = Math.max(50, Number(deps.busyTimeoutMs ?? 400));
-    db.exec(`PRAGMA busy_timeout = ${busyMs};`);
-    const tableRow = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ItemTable'").get();
-    if (!tableRow) {
+  /** @param {string} targetPath */
+  const readSnapshotFromDb = (targetPath) => {
+    let db = null;
+    try {
+      db = new sqlite.DatabaseSync(targetPath, { readOnly: true });
+      const busyMs = Math.max(50, Number(deps.busyTimeoutMs ?? 400));
+      db.exec(`PRAGMA busy_timeout = ${busyMs};`);
+      const tableRow = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'ItemTable'").get();
+      if (!tableRow) {
+        return {
+          status: /** @type {const} */ ('present'),
+          dbPath,
+          parentDirExisted,
+          hadItemTable: false,
+          rows
+        };
+      }
+
+      const placeholders = keys.map(() => '?').join(', ');
+      const selectStmt = db.prepare(`SELECT key, typeof(value) AS valueType, value FROM ItemTable WHERE key IN (${placeholders})`);
+      selectStmt.setReadBigInts?.(true);
+      const foundRows = selectStmt.all(...keys);
+      for (const row of foundRows) {
+        const k = String(row?.key || '');
+        if (!rows.has(k)) continue;
+        const vType = row?.valueType ? String(row.valueType).toLowerCase() : null;
+        rows.set(k, {
+          existed: true,
+          valueType: vType,
+          value: cloneSqliteCellValue(vType, row?.value)
+        });
+      }
       return {
-        status: 'present',
+        status: /** @type {const} */ ('present'),
         dbPath,
         parentDirExisted,
-        hadItemTable: false,
+        hadItemTable: true,
         rows
       };
+    } finally {
+      try { db?.close(); } catch (_) {}
     }
+  };
 
-    const placeholders = keys.map(() => '?').join(', ');
-    const selectStmt = db.prepare(`SELECT key, typeof(value) AS valueType, value FROM ItemTable WHERE key IN (${placeholders})`);
-    selectStmt.setReadBigInts?.(true);
-    const foundRows = selectStmt.all(...keys);
-    for (const row of foundRows) {
-      const k = String(row?.key || '');
-      if (!rows.has(k)) continue;
-      const vType = row?.valueType ? String(row.valueType).toLowerCase() : null;
-      rows.set(k, {
-        existed: true,
-        valueType: vType,
-        value: cloneSqliteCellValue(vType, row?.value)
-      });
-    }
-    return {
-      status: 'present',
-      dbPath,
-      parentDirExisted,
-      hadItemTable: true,
-      rows
-    };
+  try {
+    return readSnapshotFromDb(dbPath);
   } catch (err) {
+    // On Windows, a running Antigravity instance can hold a transient SQLite lock on state.vscdb.
+    // Fall back to reading a consistent temp copy (+ optional -wal/-shm sidecars) before failing.
+    if (isRetryableSqliteReadError(err) && typeof fsApi.copyFileSync === 'function') {
+      let tempDir = '';
+      try {
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-statedb-snap-'));
+        const tempDb = path.join(tempDir, 'state.vscdb');
+        fsApi.copyFileSync(dbPath, tempDb);
+        for (const suffix of ['-wal', '-shm']) {
+          const srcSidecar = `${dbPath}${suffix}`;
+          try {
+            if (fsApi.existsSync(srcSidecar)) fsApi.copyFileSync(srcSidecar, `${tempDb}${suffix}`);
+          } catch (_) {}
+        }
+        return readSnapshotFromDb(tempDb);
+      } catch (_) {
+        // Fall through to report the original read error.
+      } finally {
+        if (tempDir) {
+          try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+        }
+      }
+    }
     return {
       status: 'unreadable',
       dbPath,
@@ -884,8 +916,6 @@ function snapshotManagedStateDbRows(dbPath, deps = {}) {
       reasonCode: 'statedb_read_failed',
       error: err instanceof Error ? err.message : String(err)
     };
-  } finally {
-    try { db?.close(); } catch (_) {}
   }
 }
 
@@ -1042,40 +1072,52 @@ function restoreManagedStateDbRows(dbPath, preSnapshot, options = {}) {
     return { ok: false, restoredKeys: [], conflictKeys: [], error: 'node:sqlite is unavailable' };
   }
 
-  let db = null;
-  let inTx = false;
-  try {
-    db = new sqlite.DatabaseSync(dbPath);
-    db.exec('PRAGMA busy_timeout = 5000;');
-    db.exec('BEGIN IMMEDIATE TRANSACTION;');
-    inTx = true;
-    db.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
-    const upsertStmt = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
-    const deleteStmt = db.prepare('DELETE FROM ItemTable WHERE key = ?');
+  let lastRestoreErr = null;
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let db = null;
+    let inTx = false;
+    try {
+      db = new sqlite.DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000;');
+      db.exec('BEGIN IMMEDIATE TRANSACTION;');
+      inTx = true;
+      db.exec('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);');
+      const upsertStmt = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
+      const deleteStmt = db.prepare('DELETE FROM ItemTable WHERE key = ?');
 
-    for (const key of actionableKeys) {
-      const preCell = preSnapshot.rows.get(key);
-      if (preCell?.existed) {
-        upsertStmt.run(key, cloneSqliteCellValue(preCell.valueType, preCell.value));
-      } else {
-        deleteStmt.run(key);
+      for (const key of actionableKeys) {
+        const preCell = preSnapshot.rows.get(key);
+        if (preCell?.existed) {
+          upsertStmt.run(key, cloneSqliteCellValue(preCell.valueType, preCell.value));
+        } else {
+          deleteStmt.run(key);
+        }
       }
-    }
 
-    db.exec('COMMIT;');
-    inTx = false;
-  } catch (err) {
-    if (inTx) {
-      try { db?.exec('ROLLBACK;'); } catch (_) {}
+      db.exec('COMMIT;');
+      inTx = false;
+      lastRestoreErr = null;
+      break;
+    } catch (err) {
+      lastRestoreErr = err;
+      if (inTx) {
+        try { db?.exec('ROLLBACK;'); } catch (_) {}
+      }
+      if (!isRetryableSqliteReadError(err) || attempt + 1 >= maxAttempts) {
+        break;
+      }
+    } finally {
+      try { db?.close(); } catch (_) {}
     }
+  }
+  if (lastRestoreErr) {
     return {
       ok: false,
       restoredKeys: [],
       conflictKeys: [],
-      error: err instanceof Error ? err.message : String(err)
+      error: lastRestoreErr instanceof Error ? lastRestoreErr.message : String(lastRestoreErr)
     };
-  } finally {
-    try { db?.close(); } catch (_) {}
   }
 
   // Read-back verification of every restored key and its SQLite storage type

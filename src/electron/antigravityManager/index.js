@@ -2396,6 +2396,10 @@ function createAntigravityManagerService(options) {
                     onAfterCloseVerifySnapshot: async () => {
                       if (!activeSwitchContext) return;
                       activeSwitchContext.desktopLaunched = false;
+                      // Skip pre-write snapshot check when a preceding hot-switch
+                      // already intentionally wrote the target credentials and we
+                      // are now falling back to a full desktop restart.
+                      if (activeSwitchContext.writeSettled) return;
                       if (!(preparedDesktop?.ok && preparedDesktop.carriedForwardOriginal)) {
                         const intact = await desktopSwitchSnapshot.verifySnapshotIntactAfterCloseAsync(
                           activeSwitchContext.snapshot,
@@ -2830,8 +2834,12 @@ function createAntigravityManagerService(options) {
           : (errCode === 'EXTERNAL_CREDENTIAL_CHANGE_ON_CLOSE'
               ? (String(errObj?.reasonCode || 'external_change_on_close'))
               : (errStage === 'launch' ? 'spawn_error' : 'credential_write_failed'));
-        if (errCode === 'PROCESS_CLOSE_UNCONFIRMED' && activeSwitchContext?.opId === opId && !activeSwitchContext.writeSettled) {
-          // Old window is still running and zero writes occurred; clean incomplete snapshot
+        if (
+          (errCode === 'PROCESS_CLOSE_UNCONFIRMED' || errCode === 'EXTERNAL_CREDENTIAL_CHANGE_ON_CLOSE')
+          && activeSwitchContext?.opId === opId
+          && !activeSwitchContext.writeSettled
+        ) {
+          // Zero writes occurred; clear incomplete pre-switch snapshot so no stale restore state remains.
           activeSwitchContext = null;
         }
         const desktopLaunched = errCode === 'PROCESS_CLOSE_UNCONFIRMED';
@@ -4130,6 +4138,9 @@ function createAntigravityManagerService(options) {
     if (isAutoSwitchPausedByPendingSwitch() || credentialInconsistency) {
       pendingAutoSwitchLimits = null;
       busyDeferralStartedAtMs = 0;
+      if (pausedSwitchState?.reasonCode === 'unified_keyring_missing') {
+        void tryAutoRecoverUnifiedLoginPauseAsync();
+      }
       return null;
     }
 
@@ -4306,8 +4317,22 @@ function createAntigravityManagerService(options) {
       });
       if (stopped) return;
       if (!check.ok) {
-        const startupOpId = nextOperationId();
         const reasonCode = check.reasonCode || 'backup_blocked';
+        // Transient startup states while Antigravity is still booting must not
+        // permanently latch auto-switch into a paused error state; fall back to
+        // the normal delayed startup probe instead.
+        if (
+          reasonCode === 'ls_not_ready'
+          || reasonCode === 'original_identity_unconfirmed'
+          || reasonCode === 'statedb_read_failed'
+          || reasonCode === 'rpc_probe_failed'
+        ) {
+          if (typeof options.probeLocalLimits === 'function') {
+            scheduleLocalQuotaProbe(AUTO_SWITCH_STARTUP_DELAY_MS, 'startup', true);
+          }
+          return;
+        }
+        const startupOpId = nextOperationId();
         pauseAutoSwitchForSwitchOutcome(startupOpId, 'backup_blocked', reasonCode);
         setSanitizedSwitchResult({
           opId: startupOpId,

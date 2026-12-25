@@ -37,7 +37,7 @@ function fakeQuotaCli(t, elapsedMs, version = '1.5.22') {
         return { kill: () => {} };
       }
       const expectedArgs = version === '1.5.21'
-        ? ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull]
+        ? ['-p', '/usage', '--output-format', 'json', '--log-file', process.platform === 'win32' ? 'NUL' : os.devNull]
         : ['usage', '--json'];
       assert.deepEqual(args, expectedArgs);
       assert.equal(options.timeout, 20_000);
@@ -1526,7 +1526,7 @@ test('Antigravity legacy CLI timeouts back off to avoid browser OAuth popup stor
         return { kill: () => {} };
       }
       usageCalls += 1;
-      assert.deepEqual(args, ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull]);
+      assert.deepEqual(args, ['-p', '/usage', '--output-format', 'json', '--log-file', process.platform === 'win32' ? 'NUL' : os.devNull]);
       queueMicrotask(() => {
         if (shouldTimeOut) {
           callback(Object.assign(new Error('CLI timed out'), { killed: true, signal: options.killSignal }));

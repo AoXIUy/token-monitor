@@ -5,6 +5,10 @@ const { execFile, execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const {
+  listWindowsProcessesNative,
+  readWindowsUninstallEntriesNative
+} = require('../../shared/windowsProcessList');
 
 const IDE_MARKERS = ['antigravity ide', 'antigravity-ide', 'antigravity_ide', 'antigravityide', 'antigravity.ide'];
 const MANAGER_MARKERS = [
@@ -91,6 +95,9 @@ function classifyProcess(name, exePath, argv0, argsStr) {
   if (isManagerOrToolsProcess(nameL, exeL, argvL)) {
     return 'manager';
   }
+  if (isAntigravityUpdaterProcess({ name, exePath, argv0, args: argsStr })) {
+    return 'unrelated';
+  }
   if (nameL.includes('agy_acp_server') || exeL.includes('agy_acp_server')) {
     return 'acp_server';
   }
@@ -103,7 +110,14 @@ function classifyProcess(name, exePath, argv0, argsStr) {
   if (nameL === 'agy' || nameL === 'agy.exe' || exeL.endsWith('/agy') || exeL.endsWith('\\agy.exe')) {
     return 'agy';
   }
-  if (!exeL.includes('antigravity') && !nameL.includes('antigravity')) {
+  // Only classify processes whose executable name itself is Antigravity/Electron,
+  // not unrelated bundled tools (e.g. rg.exe, git.exe, conpty.exe, installers)
+  // that happen to live under an Antigravity directory.
+  const baseExeL = path.basename(exeL.replace(/\\/g, '/'));
+  const hasAppBinaryName = nameL.includes('antigravity')
+    || baseExeL.includes('antigravity')
+    || ((nameL === 'electron' || nameL === 'electron.exe' || baseExeL === 'electron' || baseExeL === 'electron.exe') && exeL.includes('antigravity'));
+  if (!hasAppBinaryName) {
     return 'unrelated';
   }
   if (isAntigravityIdeStr(exeL) || isAntigravityIdeStr(nameL)) {
@@ -321,13 +335,43 @@ function parseWin32CreationDate(raw) {
   if (!text) return 0;
   const msSlash = /^\/Date\((\d+)(?:[+-]\d+)?\)\/$/.exec(text);
   if (msSlash) return Number(msSlash[1]) || 0;
-  const dmtf = /^(\d{14})(?:\.(\d{1,6}))?/.exec(text);
+  const dmtf = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d{1,6}))?([+-]\d{3})?/.exec(text);
   if (dmtf) {
-    const frac = (dmtf[2] || '').padEnd(3, '0').slice(0, 3);
-    return Number(`${dmtf[1]}${frac}`) || 0;
+    const year = Number(dmtf[1]);
+    const month = Number(dmtf[2]) - 1;
+    const day = Number(dmtf[3]);
+    const hour = Number(dmtf[4]);
+    const min = Number(dmtf[5]);
+    const sec = Number(dmtf[6]);
+    const ms = Number((dmtf[7] || '').padEnd(3, '0').slice(0, 3));
+    const offsetMinutes = dmtf[8] ? Number(dmtf[8]) : 0;
+    const utcMs = Date.UTC(year, month, day, hour, min, sec, ms) - offsetMinutes * 60_000;
+    return Number.isFinite(utcMs) && utcMs > 0 ? utcMs : 0;
   }
   const parsed = Date.parse(text);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * Convert native Toolhelp32/PEB rows into the normalized processManager record shape.
+ * @param {Array<{ pid: number, ppid: number, startTime: number, name: string, exePath: string, args: string }>} rows
+ */
+function normalizeNativeWin32Processes(rows) {
+  return rows.map((row) => {
+    const exePath = String(row.exePath || '');
+    const args = String(row.args || '');
+    return {
+      pid: row.pid,
+      ppid: row.ppid,
+      startTime: row.startTime,
+      name: String(row.name || ''),
+      exePath,
+      realExePath: exePath,
+      argv0: String(exePath || row.name || ''),
+      args,
+      userDataDir: chromiumUserDataDir(args)
+    };
+  }).filter((p) => p.pid > 0 && p.pid !== process.pid);
 }
 
 /**
@@ -485,6 +529,10 @@ function listProcesses(deps = {}) {
 
   try {
     if (platform === 'win32') {
+      if (!deps.execFileSync) {
+        const nativeRows = listWindowsProcessesNative();
+        if (nativeRows) return normalizeNativeWin32Processes(nativeRows);
+      }
       // Force UTF-8 output so localized Windows (e.g. CP936/GBK) does not corrupt non-ASCII paths.
       const out = execFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN32_PS_LIST_SCRIPT], {
         encoding: 'utf8',
@@ -570,6 +618,7 @@ function listProcesses(deps = {}) {
  *
  * @param {{
  *   platform?: NodeJS.Platform,
+ *   signal?: AbortSignal,
  *   execFile?: typeof execFile,
  *   execFileSync?: typeof execFileSync,
  *   readlink?: typeof fs.promises.readlink,
@@ -583,6 +632,7 @@ function listProcesses(deps = {}) {
  * @returns {Promise<Array<{ pid: number, ppid?: number, startTime?: number, name: string, exePath: string, realExePath?: string, argv0: string, args: string, userDataDir?: string | null }>>}
  */
 async function listProcessesAsync(deps = {}) {
+  if (deps.signal?.aborted) return [];
   if (deps.listProcesses) {
     return await deps.listProcesses();
   }
@@ -594,6 +644,10 @@ async function listProcessesAsync(deps = {}) {
 
   try {
     if (platform === 'win32') {
+      if (!deps.execFile) {
+        const nativeRows = listWindowsProcessesNative();
+        if (nativeRows) return normalizeNativeWin32Processes(nativeRows);
+      }
       const out = await execFileTextAsync(
         execAsyncFn,
         'powershell.exe',
@@ -601,7 +655,8 @@ async function listProcessesAsync(deps = {}) {
         {
           timeout: 10_000,
           windowsHide: true,
-          maxBuffer: 16 * 1024 * 1024
+          maxBuffer: 16 * 1024 * 1024,
+          ...(deps.signal ? { signal: deps.signal } : {})
         }
       );
       return parseWin32ProcessOutput(out);
@@ -828,9 +883,15 @@ function isAntigravityUpdaterProcess(proc) {
   if (exeL.includes('/antigravity-updater/') || argsL.includes('/antigravity-updater/')) {
     return true;
   }
+  if ((exeL.includes('antigravity') || argsL.includes('antigravity')) && (
+    /(?:^|\/)(?:update|unins\d{3})\.exe$/i.test(exeL)
+    || /^(?:update|unins\d{3})\.exe$/i.test(nameL)
+  )) {
+    return true;
+  }
   return (
-    /(?:^|\/)antigravity[-_. ]?(?:setup|installer|updater|update)(?:[-_.0-9a-z]*)?(?:\.exe)?$/i.test(exeL)
-    || /^antigravity[-_. ]?(?:setup|installer|updater|update)(?:[-_.0-9a-z]*)?(?:\.exe)?$/i.test(nameL)
+    /(?:^|\/)antigravity[-_. ]?(?:user[-_. ]?|system[-_. ]?)?(?:setup|installer|updater|update)(?:[-_. 0-9a-z]*)?(?:\.exe)?$/i.test(exeL)
+    || /^antigravity[-_. ]?(?:user[-_. ]?|system[-_. ]?)?(?:setup|installer|updater|update)(?:[-_. 0-9a-z]*)?(?:\.exe)?$/i.test(nameL)
   );
 }
 
@@ -885,17 +946,13 @@ function getUserDataDirFromProcess(targetIde = null, deps = {}) {
 }
 
 /**
- * @param {string} out
+ * @param {Array<{ DisplayName?: string, InstallLocation?: string, DisplayIcon?: string }>} rows
  * @param {boolean} isIde
  * @param {string[]} exeNames
  * @param {(p: string) => boolean} existsSync
  * @returns {string | null}
  */
-function parseWindowsRegistryExecutable(out, isIde, exeNames, existsSync) {
-  const cleanJson = String(out || '').replace(/^\uFEFF/, '').trim();
-  if (!cleanJson) return null;
-  const parsed = JSON.parse(cleanJson);
-  const rows = Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
+function pickWindowsRegistryExecutableFromRows(rows, isIde, exeNames, existsSync) {
   for (const row of rows) {
     const displayName = String(row?.DisplayName || '');
     const installLoc = String(row?.InstallLocation || '').trim().replace(/^"|"$/g, '');
@@ -918,6 +975,40 @@ function parseWindowsRegistryExecutable(out, isIde, exeNames, existsSync) {
 }
 
 /**
+ * Parse a Windows Registry PowerShell JSON output string into row objects.
+ * @param {string} out
+ * @returns {Array<{ DisplayName?: string, InstallLocation?: string, DisplayIcon?: string }>}
+ */
+function parseWindowsRegistryRows(out) {
+  const cleanJson = String(out || '').replace(/^\uFEFF/, '').trim();
+  if (!cleanJson) return [];
+  const parsed = JSON.parse(cleanJson);
+  return Array.isArray(parsed) ? parsed : (parsed ? [parsed] : []);
+}
+
+const WIN_CLASSIC_EXE_NAMES = ['Antigravity.exe', 'antigravity.exe'];
+const WIN_IDE_EXE_NAMES = ['Antigravity IDE.exe', 'antigravity-ide.exe', 'antigravity_ide.exe', 'Antigravity.exe'];
+
+/**
+ * Populate both `classic` and `ide` registry cache entries from one uninstall query.
+ * @param {Array<{ DisplayName?: string, InstallLocation?: string, DisplayIcon?: string }>} rows
+ * @param {(p: string) => boolean} existsSync
+ * @param {boolean} canCache
+ * @param {boolean} isIde
+ * @returns {string | null}
+ */
+function resolveAndCacheWinRegistryRows(rows, existsSync, canCache, isIde) {
+  const classicFound = pickWindowsRegistryExecutableFromRows(rows, false, WIN_CLASSIC_EXE_NAMES, existsSync);
+  const ideFound = pickWindowsRegistryExecutableFromRows(rows, true, WIN_IDE_EXE_NAMES, existsSync);
+  if (canCache) {
+    const expiresAt = Date.now() + WIN_REGISTRY_CACHE_TTL_MS;
+    winRegistryCache.set('classic', { value: classicFound, expiresAt });
+    winRegistryCache.set('ide', { value: ideFound, expiresAt });
+  }
+  return isIde ? ideFound : classicFound;
+}
+
+/**
  * Best-effort Windows Registry uninstall lookup for custom-drive installs
  * (e.g. D:\Programs\Antigravity\Antigravity.exe).
  *
@@ -937,9 +1028,12 @@ function detectWindowsRegistryExecutable(targetIde, deps = {}) {
       if (!cached.value || existsSync(cached.value)) return cached.value;
     }
   }
-  const exeNames = isIde
-    ? ['Antigravity IDE.exe', 'antigravity-ide.exe', 'antigravity_ide.exe', 'Antigravity.exe']
-    : ['Antigravity.exe', 'antigravity.exe'];
+  if (!deps.execFileSync) {
+    const nativeRows = readWindowsUninstallEntriesNative('antigravity');
+    if (nativeRows) {
+      return resolveAndCacheWinRegistryRows(nativeRows, existsSync, canCache, isIde);
+    }
+  }
   try {
     const out = execFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN32_PS_REGISTRY_SCRIPT], {
       encoding: 'utf8',
@@ -947,11 +1041,13 @@ function detectWindowsRegistryExecutable(targetIde, deps = {}) {
       windowsHide: true,
       maxBuffer: 2 * 1024 * 1024
     });
-    const found = parseWindowsRegistryExecutable(String(out || ''), isIde, exeNames, existsSync);
-    if (canCache) winRegistryCache.set(cacheKey, { value: found, expiresAt: Date.now() + WIN_REGISTRY_CACHE_TTL_MS });
-    return found;
+    return resolveAndCacheWinRegistryRows(parseWindowsRegistryRows(String(out || '')), existsSync, canCache, isIde);
   } catch (_) {}
-  if (canCache) winRegistryCache.set(cacheKey, { value: null, expiresAt: Date.now() + WIN_REGISTRY_CACHE_TTL_MS });
+  if (canCache) {
+    const expiresAt = Date.now() + WIN_REGISTRY_CACHE_TTL_MS;
+    winRegistryCache.set('classic', { value: null, expiresAt });
+    winRegistryCache.set('ide', { value: null, expiresAt });
+  }
   return null;
 }
 
@@ -977,9 +1073,12 @@ async function detectWindowsRegistryExecutableAsync(targetIde, deps = {}) {
       if (!cached.value || existsSync(cached.value)) return cached.value;
     }
   }
-  const exeNames = isIde
-    ? ['Antigravity IDE.exe', 'antigravity-ide.exe', 'antigravity_ide.exe', 'Antigravity.exe']
-    : ['Antigravity.exe', 'antigravity.exe'];
+  if (!deps.execFile) {
+    const nativeRows = readWindowsUninstallEntriesNative('antigravity');
+    if (nativeRows) {
+      return resolveAndCacheWinRegistryRows(nativeRows, existsSync, canCache, isIde);
+    }
+  }
   try {
     const out = await execFileTextAsync(
       execAsyncFn,
@@ -991,11 +1090,13 @@ async function detectWindowsRegistryExecutableAsync(targetIde, deps = {}) {
         maxBuffer: 2 * 1024 * 1024
       }
     );
-    const found = parseWindowsRegistryExecutable(out, isIde, exeNames, existsSync);
-    if (canCache) winRegistryCache.set(cacheKey, { value: found, expiresAt: Date.now() + WIN_REGISTRY_CACHE_TTL_MS });
-    return found;
+    return resolveAndCacheWinRegistryRows(parseWindowsRegistryRows(out), existsSync, canCache, isIde);
   } catch (_) {}
-  if (canCache) winRegistryCache.set(cacheKey, { value: null, expiresAt: Date.now() + WIN_REGISTRY_CACHE_TTL_MS });
+  if (canCache) {
+    const expiresAt = Date.now() + WIN_REGISTRY_CACHE_TTL_MS;
+    winRegistryCache.set('classic', { value: null, expiresAt });
+    winRegistryCache.set('ide', { value: null, expiresAt });
+  }
   return null;
 }
 
@@ -1461,6 +1562,141 @@ async function readJsonFromAsarFileAsync(asarPath, entryName, rawFs = getUnpatch
 }
 
 /**
+ * Read multiple top-level JSON entries from an Electron `app.asar` header in one open/parse.
+ *
+ * @param {string} asarPath
+ * @param {string[]} entryNames
+ * @param {typeof fs} [rawFs]
+ * @returns {Record<string, any>}
+ */
+function readJsonEntriesFromAsarFileSync(asarPath, entryNames, rawFs = getUnpatchedFs()) {
+  /** @type {Record<string, any>} */
+  const out = {};
+  let fd = -1;
+  try {
+    fd = rawFs.openSync(asarPath, 'r');
+    const pre = Buffer.alloc(16);
+    if (rawFs.readSync(fd, pre, 0, 16, 0) < 16) return out;
+    const headerSize = pre.readUInt32LE(4);
+    const jsonByteLen = pre.readUInt32LE(12);
+    if (headerSize <= 0 || jsonByteLen <= 0 || jsonByteLen > 16 * 1024 * 1024 || jsonByteLen > headerSize) {
+      return out;
+    }
+    const headerBuf = Buffer.alloc(jsonByteLen);
+    if (rawFs.readSync(fd, headerBuf, 0, jsonByteLen, 16) < jsonByteLen) return out;
+    const index = JSON.parse(headerBuf.toString('utf8'));
+    for (const entryName of entryNames) {
+      try {
+        const entry = index?.files?.[entryName];
+        if (!entry || typeof entry !== 'object') continue;
+        if (entry.unpacked === true) {
+          const unpackedPath = path.join(`${asarPath}.unpacked`, entryName);
+          if (rawFs.existsSync(unpackedPath)) {
+            out[entryName] = JSON.parse(rawFs.readFileSync(unpackedPath, 'utf8'));
+          }
+          continue;
+        }
+        const offset = Number(entry.offset);
+        const size = Number(entry.size);
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) || size <= 0 || size > 1024 * 1024) {
+          continue;
+        }
+        const contentBuf = Buffer.alloc(size);
+        const dataOffset = 8 + headerSize + offset;
+        if (rawFs.readSync(fd, contentBuf, 0, size, dataOffset) === size) {
+          out[entryName] = JSON.parse(contentBuf.toString('utf8'));
+        }
+      } catch (_) {}
+    }
+    return out;
+  } catch (_) {
+    return out;
+  } finally {
+    if (fd >= 0) {
+      try { rawFs.closeSync(fd); } catch (_) {}
+    }
+  }
+}
+
+/**
+ * Async variant of `readJsonEntriesFromAsarFileSync`.
+ *
+ * @param {string} asarPath
+ * @param {string[]} entryNames
+ * @param {typeof fs} [rawFs]
+ * @returns {Promise<Record<string, any>>}
+ */
+async function readJsonEntriesFromAsarFileAsync(asarPath, entryNames, rawFs = getUnpatchedFs()) {
+  /** @type {Record<string, any>} */
+  const out = {};
+  /** @type {import('node:fs').promises.FileHandle | null} */
+  let handle = null;
+  try {
+    handle = await rawFs.promises.open(asarPath, 'r');
+    const pre = Buffer.alloc(16);
+    const preRead = await handle.read(pre, 0, 16, 0);
+    if (preRead.bytesRead < 16) return out;
+    const headerSize = pre.readUInt32LE(4);
+    const jsonByteLen = pre.readUInt32LE(12);
+    if (headerSize <= 0 || jsonByteLen <= 0 || jsonByteLen > 16 * 1024 * 1024 || jsonByteLen > headerSize) {
+      return out;
+    }
+    const headerBuf = Buffer.alloc(jsonByteLen);
+    const headerRead = await handle.read(headerBuf, 0, jsonByteLen, 16);
+    if (headerRead.bytesRead < jsonByteLen) return out;
+    const index = JSON.parse(headerBuf.toString('utf8'));
+    for (const entryName of entryNames) {
+      try {
+        const entry = index?.files?.[entryName];
+        if (!entry || typeof entry !== 'object') continue;
+        if (entry.unpacked === true) {
+          const unpackedPath = path.join(`${asarPath}.unpacked`, entryName);
+          out[entryName] = JSON.parse(await rawFs.promises.readFile(unpackedPath, 'utf8'));
+          continue;
+        }
+        const offset = Number(entry.offset);
+        const size = Number(entry.size);
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) || size <= 0 || size > 1024 * 1024) {
+          continue;
+        }
+        const contentBuf = Buffer.alloc(size);
+        const contentRead = await handle.read(contentBuf, 0, size, 8 + headerSize + offset);
+        if (contentRead.bytesRead === size) {
+          out[entryName] = JSON.parse(contentBuf.toString('utf8'));
+        }
+      } catch (_) {}
+    }
+    return out;
+  } catch (_) {
+    return out;
+  } finally {
+    if (handle) {
+      try { await handle.close(); } catch (_) {}
+    }
+  }
+}
+
+/** @type {Map<string, { mtimeMs: number, size: number, version: string | null }>} */
+const antigravityVersionCache = new Map();
+
+/** @param {string} exePath @param {typeof fs} rawFs */
+function statVersionTarget(exePath, rawFs) {
+  const baseDir = path.dirname(exePath);
+  const candidates = [
+    path.resolve(baseDir, 'resources', 'app.asar'),
+    path.resolve(baseDir, '..', 'Resources', 'app.asar'),
+    exePath
+  ];
+  for (const target of candidates) {
+    try {
+      const stat = rawFs.statSync(target);
+      return { mtimeMs: stat.mtimeMs, size: stat.size };
+    } catch (_) {}
+  }
+  return null;
+}
+
+/**
  * @param {string | null} exePath
  * @param {{ fs?: typeof fs, rawFs?: typeof fs }} [deps]
  * @returns {string | null}
@@ -1469,6 +1705,14 @@ function detectAntigravityVersion(exePath, deps = {}) {
   if (!exePath) return null;
   const fsApi = deps.fs || fs;
   const rawFs = deps.rawFs || getUnpatchedFs();
+  const canCache = !deps.fs && !deps.rawFs;
+  const stat = canCache ? statVersionTarget(exePath, rawFs) : null;
+  if (canCache && stat) {
+    const cached = antigravityVersionCache.get(exePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.version;
+    }
+  }
   const baseDir = path.dirname(exePath);
   // Keep plain directories strictly separate from `app.asar`: accessing `.../app.asar/package.json`
   // through Electron's patched `node:fs` leaks a permanent OS file lock on Antigravity's `app.asar`.
@@ -1482,35 +1726,41 @@ function detectAntigravityVersion(exePath, deps = {}) {
     path.resolve(baseDir, '..', 'Resources', 'app.asar'),
     path.resolve(baseDir, 'resources', 'app.asar')
   ];
+  /** @param {string | null} ver */
+  const finish = (ver) => {
+    if (canCache && stat) {
+      antigravityVersionCache.set(exePath, { mtimeMs: stat.mtimeMs, size: stat.size, version: ver });
+    }
+    return ver;
+  };
   for (const dir of dirs) {
     const productPath = path.join(dir, 'product.json');
     try {
       if (fsApi.existsSync(productPath)) {
         const ver = extractManifestVersion(JSON.parse(fsApi.readFileSync(productPath, 'utf8')), true);
-        if (ver) return ver;
+        if (ver) return finish(ver);
       }
     } catch (_) {}
   }
-  for (const asarPath of asarFiles) {
-    const parsed = readJsonFromAsarFileSync(asarPath, 'product.json', rawFs);
-    const ver = parsed ? extractManifestVersion(parsed, true) : null;
-    if (ver) return ver;
+  const asarManifests = asarFiles.map((asarPath) => readJsonEntriesFromAsarFileSync(asarPath, ['product.json', 'package.json'], rawFs));
+  for (const entries of asarManifests) {
+    const ver = entries['product.json'] ? extractManifestVersion(entries['product.json'], true) : null;
+    if (ver) return finish(ver);
   }
   for (const dir of dirs) {
     const pkgPath = path.join(dir, 'package.json');
     try {
       if (fsApi.existsSync(pkgPath)) {
         const ver = extractManifestVersion(JSON.parse(fsApi.readFileSync(pkgPath, 'utf8')), false);
-        if (ver) return ver;
+        if (ver) return finish(ver);
       }
     } catch (_) {}
   }
-  for (const asarPath of asarFiles) {
-    const parsed = readJsonFromAsarFileSync(asarPath, 'package.json', rawFs);
-    const ver = parsed ? extractManifestVersion(parsed, false) : null;
-    if (ver) return ver;
+  for (const entries of asarManifests) {
+    const ver = entries['package.json'] ? extractManifestVersion(entries['package.json'], false) : null;
+    if (ver) return finish(ver);
   }
-  return null;
+  return finish(null);
 }
 
 /**
@@ -1522,6 +1772,14 @@ async function detectAntigravityVersionAsync(exePath, deps = {}) {
   if (!exePath) return null;
   const fsApi = deps.fs || fs;
   const rawFs = deps.rawFs || getUnpatchedFs();
+  const canCache = !deps.fs && !deps.rawFs;
+  const stat = canCache ? statVersionTarget(exePath, rawFs) : null;
+  if (canCache && stat) {
+    const cached = antigravityVersionCache.get(exePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.version;
+    }
+  }
   const baseDir = path.dirname(exePath);
   const dirs = [
     baseDir,
@@ -1533,31 +1791,39 @@ async function detectAntigravityVersionAsync(exePath, deps = {}) {
     path.resolve(baseDir, '..', 'Resources', 'app.asar'),
     path.resolve(baseDir, 'resources', 'app.asar')
   ];
+  /** @param {string | null} ver */
+  const finish = (ver) => {
+    if (canCache && stat) {
+      antigravityVersionCache.set(exePath, { mtimeMs: stat.mtimeMs, size: stat.size, version: ver });
+    }
+    return ver;
+  };
   for (const dir of dirs) {
     const productPath = path.join(dir, 'product.json');
     try {
       const ver = extractManifestVersion(JSON.parse(await fsApi.promises.readFile(productPath, 'utf8')), true);
-      if (ver) return ver;
+      if (ver) return finish(ver);
     } catch (_) {}
   }
+  const asarManifests = [];
   for (const asarPath of asarFiles) {
-    const parsed = await readJsonFromAsarFileAsync(asarPath, 'product.json', rawFs);
-    const ver = parsed ? extractManifestVersion(parsed, true) : null;
-    if (ver) return ver;
+    const entries = await readJsonEntriesFromAsarFileAsync(asarPath, ['product.json', 'package.json'], rawFs);
+    asarManifests.push(entries);
+    const ver = entries['product.json'] ? extractManifestVersion(entries['product.json'], true) : null;
+    if (ver) return finish(ver);
   }
   for (const dir of dirs) {
     const pkgPath = path.join(dir, 'package.json');
     try {
       const ver = extractManifestVersion(JSON.parse(await fsApi.promises.readFile(pkgPath, 'utf8')), false);
-      if (ver) return ver;
+      if (ver) return finish(ver);
     } catch (_) {}
   }
-  for (const asarPath of asarFiles) {
-    const parsed = await readJsonFromAsarFileAsync(asarPath, 'package.json', rawFs);
-    const ver = parsed ? extractManifestVersion(parsed, false) : null;
-    if (ver) return ver;
+  for (const entries of asarManifests) {
+    const ver = entries['package.json'] ? extractManifestVersion(entries['package.json'], false) : null;
+    if (ver) return finish(ver);
   }
-  return null;
+  return finish(null);
 }
 
 /**
@@ -1631,6 +1897,16 @@ async function terminatePidAsync(pid, force = false, deps = {}) {
 function matchesLanguageServerTarget(proc, targetIde) {
   if (classifyProcess(proc.name, proc.exePath, proc.argv0, proc.args) !== 'language_server') return false;
   if (targetIde === 'all') return true;
+  const argsL = String(proc.args || '').toLowerCase();
+  const exeL = String(proc.exePath || '').toLowerCase();
+  // Exclude standalone `agy` CLI language servers from Classic/IDE desktop targets.
+  if (
+    /(?:^|\s)--subclient_type(?:=|\s+)cli(?:\s|$)/.test(argsL)
+    || /(?:^|\s)--app_data_dir(?:=|\s+)(?:"|')?antigravity[-_]cli(?:"|')?(?:\s|$)/.test(argsL)
+    || /[\\/]antigravity[-_]cli[\\/]/.test(exeL)
+  ) {
+    return false;
+  }
   const wantIde = targetIde === 'ide';
   const isIdeServer = isAntigravityIdeStr(proc.exePath) || isAntigravityIdeStr(proc.args);
   return wantIde === isIdeServer;
@@ -2098,41 +2374,129 @@ async function closeAntigravity(timeoutSec = 20, targetIde = null, deps = {}) {
   const initialProcs = await listFn();
 
   if (platform === 'win32') {
-    const initial = getRunningInstances(targetIde, initialProcs);
+    // When targetInstance is provided, scope strictly to that instance's owned
+    // processes so unrelated custom-profile desktop windows are never killed.
+    const describedWin = deps.targetInstance
+      ? describeDesktopInstances(targetIde, initialProcs, { platform })
+      : null;
+    /** @type {Map<number, number> | null} */
+    let scopedSignatures = null;
+    if (deps.targetInstance && describedWin) {
+      const wantedMainPid = Number(deps.targetInstance.mainPid || 0);
+      const wantedMainStart = Number(deps.targetInstance.mainStartTime || 0);
+      const wantedUdir = normalizeInstancePath(deps.targetInstance.userDataDir || null, platform);
+      const matchedWin = describedWin.instances.filter((inst) => {
+        if (wantedMainPid > 0) {
+          if (inst.mainPid !== wantedMainPid) return false;
+          if (wantedMainStart > 0 && inst.mainStartTime > 0 && inst.mainStartTime !== wantedMainStart) return false;
+          return true;
+        }
+        return inst.normalizedUserDataDir === wantedUdir;
+      });
+      scopedSignatures = new Map();
+      if (deps.targetInstance.ownedSignatures) {
+        const entries = deps.targetInstance.ownedSignatures instanceof Map
+          ? deps.targetInstance.ownedSignatures.entries()
+          : deps.targetInstance.ownedSignatures;
+        for (const [pid, st] of entries) scopedSignatures.set(Number(pid), Number(st || 0));
+      }
+      for (const inst of matchedWin) {
+        for (const [pid, st] of inst.ownedSignatures.entries()) scopedSignatures.set(pid, st);
+      }
+    }
+    /** @param {ReturnType<typeof listProcesses>} currentProcs */
+    const selectWinAppProcs = (currentProcs) => {
+      if (!scopedSignatures) return getRunningInstances(targetIde, currentProcs);
+      const liveOwned = new Set();
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const p of currentProcs) {
+          if (liveOwned.has(p.pid)) continue;
+          if (belongsToCapturedInstance(p, { ownedSignatures: scopedSignatures, liveOwnedPids: liveOwned, targetIde })) {
+            liveOwned.add(p.pid);
+            if (!scopedSignatures.has(p.pid)) scopedSignatures.set(p.pid, Number(p.startTime || 0));
+            changed = true;
+          }
+        }
+      }
+      return currentProcs.filter((p) => liveOwned.has(p.pid) && classifyProcess(p.name, p.exePath, p.argv0, p.args) !== 'language_server');
+    };
+    /** @param {ReturnType<typeof listProcesses>} currentProcs */
+    const selectWinLsProcs = (currentProcs) => {
+      if (!scopedSignatures) return currentProcs.filter((p) => matchesLanguageServerTarget(p, targetIde));
+      const liveOwned = new Set();
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const p of currentProcs) {
+          if (liveOwned.has(p.pid)) continue;
+          if (belongsToCapturedInstance(p, { ownedSignatures: scopedSignatures, liveOwnedPids: liveOwned, targetIde })) {
+            liveOwned.add(p.pid);
+            if (!scopedSignatures.has(p.pid)) scopedSignatures.set(p.pid, Number(p.startTime || 0));
+            changed = true;
+          }
+        }
+      }
+      return currentProcs.filter((p) => liveOwned.has(p.pid) && matchesLanguageServerTarget(p, targetIde));
+    };
+
+    const initial = selectWinAppProcs(initialProcs);
     if (initial.length === 0) {
-      await killLanguageServerAsync(targetIde, deps);
+      const initialLs = selectWinLsProcs(initialProcs);
+      if (initialLs.length > 0) {
+        await Promise.all(initialLs.map((p) => killFn(p.pid, true)));
+      }
       const lsDeadline = Date.now() + 1500;
       for (let attempt = 0; attempt < 4 && Date.now() < lsDeadline; attempt += 1) {
-        const remainingLs = (await listFn()).filter((p) => matchesLanguageServerTarget(p, targetIde));
+        const remainingLs = selectWinLsProcs(await listFn());
         if (remainingLs.length === 0) break;
         await Promise.all(remainingLs.map((p) => killFn(p.pid, true)));
         await sleepFn(200);
       }
+      if (deps.strictVerifyExit) {
+        const finalLs = selectWinLsProcs(await listFn());
+        if (finalLs.length > 0) {
+          const err = new Error(`Could not confirm previous Antigravity language server exited (PIDs: ${finalLs.map((p) => p.pid).join(', ')})`);
+          /** @type {any} */ (err).code = 'PROCESS_CLOSE_UNCONFIRMED';
+          /** @type {any} */ (err).remainingPids = finalLs.map((p) => p.pid);
+          throw err;
+        }
+      }
       return { closed: true, remainingPids: [] };
     }
-    // On Windows, Chromium tray/helper processes ignore WM_CLOSE; force-kill PID tree like Antigravity-Manager.
-    await Promise.all(initial.map((proc) => killFn(proc.pid, true)));
+    // On Windows, Chromium tray/helper processes ignore WM_CLOSE; terminate main
+    // root process tree(s) first so Chromium cannot respawn helpers while reaping.
+    const mainPids = new Set(getMainRunningInstances(targetIde, initialProcs, { platform }).map((p) => p.pid));
+    const orderedInitial = [
+      ...initial.filter((p) => mainPids.has(p.pid)),
+      ...initial.filter((p) => !mainPids.has(p.pid))
+    ];
+    for (const proc of orderedInitial) {
+      await killFn(proc.pid, true);
+    }
     await sleepFn(300);
-    const deadline = Date.now() + Math.min(Math.max(2, timeoutSec), 5) * 1000;
+    const deadline = Date.now() + Math.min(Math.max(2, timeoutSec), 15) * 1000;
     while (Date.now() < deadline) {
-      const remaining = getRunningInstances(targetIde, await listFn());
+      const remaining = selectWinAppProcs(await listFn());
       if (remaining.length === 0) break;
       await Promise.all(remaining.map((proc) => killFn(proc.pid, true)));
       await sleepFn(250);
     }
-    await killLanguageServerAsync(targetIde, deps);
-    const lsDeadline = Date.now() + 1500;
-    for (let attempt = 0; attempt < 4 && Date.now() < lsDeadline; attempt += 1) {
-      const remainingLs = (await listFn()).filter((p) => matchesLanguageServerTarget(p, targetIde));
+    const lsDeadline = Date.now() + 2000;
+    for (let attempt = 0; attempt < 5 && Date.now() < lsDeadline; attempt += 1) {
+      const remainingLs = selectWinLsProcs(await listFn());
       if (remainingLs.length === 0) break;
       await Promise.all(remainingLs.map((p) => killFn(p.pid, true)));
       await sleepFn(200);
     }
     if (deps.strictVerifyExit) {
-      const finalWin = getRunningInstances(targetIde, await listFn());
+      const finalProcs = await listFn();
+      const finalWin = [...selectWinAppProcs(finalProcs), ...selectWinLsProcs(finalProcs)];
       if (finalWin.length > 0) {
         const err = new Error(`Could not confirm previous Antigravity desktop instance exited (PIDs: ${finalWin.map((p) => p.pid).join(', ')})`);
         /** @type {any} */ (err).code = 'PROCESS_CLOSE_UNCONFIRMED';
+        /** @type {any} */ (err).remainingPids = finalWin.map((p) => p.pid);
         throw err;
       }
     }

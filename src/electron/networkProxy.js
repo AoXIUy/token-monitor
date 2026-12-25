@@ -1,7 +1,7 @@
 'use strict';
 
 const { BlockList, isIP } = require('node:net');
-const { Agent, Dispatcher, EnvHttpProxyAgent } = require('undici');
+const { Agent, Dispatcher, EnvHttpProxyAgent, fetch: undiciFetch } = require('undici');
 const { cleanProxyUrl, resolveProxyConfig } = require('../shared/outboundFetch');
 
 /**
@@ -101,10 +101,21 @@ function isPrivateNetworkHubOrigin(origin, platform) {
   return Boolean(host) && (!host.includes('.') || host.endsWith('.local') || host.endsWith('.ts.net'));
 }
 
-const directHubAgent = new Agent();
+const directHubAgent = new Agent({
+  headersTimeout: 30_000,
+  bodyTimeout: 0,
+  connect: {
+    autoSelectFamily: true,
+    autoSelectFamilyAttemptTimeout: 100
+  }
+});
 
 function directHubFetch(url, init) {
-  return globalThis.fetch(url, { ...init, dispatcher: directHubAgent });
+  const next = init ? { ...init, dispatcher: directHubAgent } : { dispatcher: directHubAgent };
+  if (Buffer.isBuffer(next.body)) {
+    next.body = new Uint8Array(next.body.buffer, next.body.byteOffset, next.body.byteLength);
+  }
+  return undiciFetch(url, next);
 }
 
 function createDesktopHubFetch(proxyFetch, directFetch = directHubFetch, platform = process.platform) {

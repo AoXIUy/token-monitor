@@ -18,6 +18,7 @@ const { limitStage } = require('../../limits/failureDetail');
 const { errorWithStatus } = require('../../limits/providerHelpers');
 const { antigravityDataRoots } = require('./selfSync');
 const defaultWindowsTcpTable = require('../../windowsTcpTable');
+const { listWindowsProcessesNative } = require('../../windowsProcessList');
 const { quotaGroupRank } = require('./corePolicy');
 
 const DEFAULT_PROBE_TIMEOUT_MS = 8000;
@@ -410,12 +411,37 @@ async function detectProcessInfosPosix(deps = {}) {
   return requireDetectedProcessInfos(stdout, deps);
 }
 
+function formatWin32NativeProcessLines(procs) {
+  return procs.map((p) => {
+    let cmd = String(p.args || '').trim();
+    const exe = String(p.exePath || '').trim();
+    if (!cmd && exe) {
+      cmd = `"${exe}"`;
+    } else if (cmd && exe && !/[\\/]/.test(cmd)) {
+      cmd = `"${exe}" ${cmd}`;
+    }
+    return `${p.pid} ${cmd}`;
+  }).join('\n');
+}
+
 async function detectProcessInfosWin32(deps = {}) {
-  // Surface both the IDE language server and the CLI (`agy` / `antigravity-cli`)
-  // hosts; the command-line classifier (antigravityProcessKind) re-filters for
-  // precision, so a broad Name filter here is safe. Force UTF-8 output so localized
-  // Windows code pages (e.g. CP936/GBK) do not corrupt non-ASCII paths, and include
-  // ExecutablePath when CommandLine omits directory separators.
+  throwIfAborted(deps.signal);
+  // Fast path: direct Win32 Toolhelp32 + PEB CommandLine lookup (<15ms vs ~1.5s PowerShell).
+  // Skip when tests inject a custom `spawn` stub.
+  if (!deps.spawn) {
+    const nativeProcs = listWindowsProcessesNative({
+      nameFilter: (n) => (
+        n.startsWith('language_server')
+        || n.startsWith('language-server')
+        || n.startsWith('agy')
+        || n.startsWith('antigravity')
+      )
+    });
+    if (nativeProcs) {
+      return requireDetectedProcessInfos(formatWin32NativeProcessLines(nativeProcs), deps);
+    }
+  }
+  // Fallback when native Win32 bindings are unavailable or tests mock `spawn`.
   const script = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'language_server*' -or $_.Name -like 'language-server*' -or $_.Name -like 'agy*' -or $_.Name -like 'antigravity*' } | ForEach-Object { $c = $_.CommandLine; if (-not $c -and $_.ExecutablePath) { $c = '"' + $_.ExecutablePath + '"' } elseif ($c -and $_.ExecutablePath -and $c -notmatch '[\\\\/]') { $c = '"' + $_.ExecutablePath + '" ' + $c }; "$($_.ProcessId) $c" }`;
   const stdout = await runProcessText('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
     deps,
