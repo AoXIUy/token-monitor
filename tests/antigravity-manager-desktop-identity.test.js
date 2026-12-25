@@ -505,3 +505,259 @@ test('desktopIdentity matches default-launched Electron Antigravity (no main --u
   assert.equal(defaultScoped.status, 'logged_in');
   assert.equal(defaultScoped.instance?.mainPid, 9101);
 });
+
+test('desktopIdentity ignores agy-node / ELECTRON_RUN_AS_NODE MCP children (including lower-PID and orphaned workers) while blocking genuine default+custom multi-instance switches', async (t) => {
+  const { createAntigravityManagerService } = require('../src/electron/antigravityManager');
+  const switcher = require('../src/electron/antigravityManager/switcher');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ident-win-agynode-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const winHome = 'C:\\Users\\fine';
+  const winAppData = 'C:\\Users\\fine\\AppData\\Roaming';
+  const defaultWinUdir = 'C:\\Users\\fine\\AppData\\Roaming\\Antigravity';
+  const mainExe = 'C:\\Users\\fine\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe';
+  const lsExe = 'C:\\Users\\fine\\AppData\\Local\\Programs\\Antigravity\\resources\\bin\\language_server.exe';
+  const agyNodeCmd = 'C:\\Users\\fine\\AppData\\Roaming\\Antigravity\\bin\\agy-node.cmd';
+
+  const srv = await startMockRpcServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url?.endsWith('/GetAuthStatus')) {
+      res.end(JSON.stringify({ authResult: { hasValidAuth: true, unified: true, sessionGeneration: '5' } }));
+      return;
+    }
+    res.end(JSON.stringify({ userStatus: { email: 'shangshuqi666@example.test' } }));
+  });
+  t.after(srv.close);
+
+  const baseWinProcs = [
+    // Lower-PID agy-node custom script child (must never pollute restart args or count as a second GUI main)
+    {
+      pid: 812,
+      ppid: 5549,
+      startTime: 1015,
+      name: 'Antigravity.exe',
+      exePath: mainExe,
+      argv0: mainExe,
+      args: `"${mainExe}" D:\\custom-mcp\\index.js --stdio`
+    },
+    // Orphaned ELECTRON_RUN_AS_NODE .mjs worker whose intermediate cmd.exe parent (9999) already exited
+    {
+      pid: 1900,
+      ppid: 9999,
+      startTime: 1020,
+      name: 'Antigravity.exe',
+      exePath: mainExe,
+      argv0: mainExe,
+      args: `"${mainExe}" D:\\orphan-mcp\\worker.mjs`
+    },
+    // Real primary Classic GUI main process
+    {
+      pid: 5636,
+      ppid: 9012,
+      startTime: 1000,
+      name: 'Antigravity.exe',
+      exePath: mainExe,
+      argv0: mainExe,
+      args: `${mainExe} --remote-debugging-port=0`
+    },
+    {
+      pid: 5548,
+      ppid: 27120,
+      startTime: 1010,
+      name: 'cmd.exe',
+      exePath: 'C:\\Windows\\system32\\cmd.exe',
+      argv0: 'C:\\Windows\\system32\\cmd.exe',
+      args: `C:\\Windows\\system32\\cmd.exe /c ""${agyNodeCmd}" sidecars/biomolecular_structure_viewer/dist/mcp_entry.cjs"`
+    },
+    {
+      pid: 5549,
+      ppid: 27120,
+      startTime: 1014,
+      name: 'cmd.exe',
+      exePath: 'C:\\Windows\\system32\\cmd.exe',
+      argv0: 'C:\\Windows\\system32\\cmd.exe',
+      args: `C:\\Windows\\system32\\cmd.exe /c ""${agyNodeCmd}" D:\\custom-mcp\\index.js --stdio"`
+    },
+    {
+      pid: 7676,
+      ppid: 5636,
+      startTime: 1002,
+      name: 'Antigravity.exe',
+      exePath: mainExe,
+      argv0: mainExe,
+      args: `"${mainExe}" --type=gpu-process --user-data-dir="${defaultWinUdir}"`
+    },
+    // Structural Biology MCP server child spawned via agy-node.cmd (no --type= and no sidecar_sdk)
+    {
+      pid: 11552,
+      ppid: 5548,
+      startTime: 1012,
+      name: 'Antigravity.exe',
+      exePath: mainExe,
+      argv0: mainExe,
+      args: `"${mainExe}"  sidecars/biomolecular_structure_viewer/dist/mcp_entry.cjs`
+    },
+    {
+      pid: 27120,
+      ppid: 5636,
+      startTime: 1005,
+      name: 'language_server.exe',
+      exePath: lsExe,
+      argv0: lsExe,
+      args: `${lsExe} --standalone --override_ide_name antigravity --subclient_type hub --override_ide_version 2.43.1 --app_data_dir antigravity --enable_sidecars --read_host_bridge_token_from_stdin`
+    }
+  ];
+
+  assert.equal(processManager.isHelperProcess('Antigravity.exe', baseWinProcs[6].args, mainExe), true);
+  const mains = processManager.getMainRunningInstances('classic', baseWinProcs, { platform: 'win32' });
+  assert.deepEqual(mains.map((m) => m.pid), [5636]);
+  assert.deepEqual(
+    processManager.getArgsFromRunningProcess('classic', { platform: 'win32', listProcesses: () => baseWinProcs }),
+    ['--remote-debugging-port=0']
+  );
+  assert.equal(
+    processManager.getUserDataDirFromProcess('classic', { platform: 'win32', listProcesses: () => baseWinProcs }),
+    defaultWinUdir
+  );
+
+  // Even if an orphaned extensionless bare worker (no --user-data-dir, 0 helpers, 0 LS) lingers alongside PID 5636,
+  // inspectClassicDesktopIdentityOnce narrows to the active default-profile host PID 5636.
+  let liveProcs = [
+    ...baseWinProcs,
+    {
+      pid: 1950,
+      ppid: 9998,
+      startTime: 1025,
+      name: 'Antigravity.exe',
+      exePath: mainExe,
+      argv0: mainExe,
+      args: `"${mainExe}" bin/extensionless-worker`
+    }
+  ];
+
+  const pm = {
+    ...processManager,
+    listProcessesAsync: async () => liveProcs,
+    listProcesses: () => liveProcs,
+    getAntigravityExecutablePathAsync: async () => mainExe,
+    getAntigravityExecutablePath: () => mainExe,
+    detectAntigravityVersionAsync: async () => '2.43.1',
+    detectAntigravityVersion: () => '2.43.1'
+  };
+  const mockProbe = {
+    detectProcessInfos: async () => [{
+      pid: 27120,
+      kind: 'app',
+      csrfToken: 'win-hub-csrf',
+      desktopRpcPort: srv.port,
+      commandLine: baseWinProcs[7].args
+    }],
+    listeningPorts: async () => [srv.port],
+    _endpointCandidates: () => [{
+      scheme: 'http',
+      port: srv.port,
+      csrfToken: 'win-hub-csrf',
+      desktopPid: 27120
+    }],
+    callLs: ({ port, method }) => new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: `/exa.language_server_pb.LanguageServerService/${method}`
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+      });
+      req.on('error', reject);
+      req.end('{}');
+    })
+  };
+
+  const singleHostInspect = await desktopIdentity.inspectClassicDesktopIdentityOnce({
+    platform: 'win32',
+    homeDir: winHome,
+    env: { USERPROFILE: winHome, APPDATA: winAppData },
+    expectedExePath: mainExe,
+    expectedUserDataDir: defaultWinUdir,
+    processManager: pm,
+    probe: mockProbe
+  });
+  assert.equal(singleHostInspect.status, 'logged_in');
+  assert.equal(singleHostInspect.email, 'shangshuqi666@example.test');
+  assert.equal(singleHostInspect.instance?.mainPid, 5636);
+
+  // Genuine multi-instance check: adding a real second Classic window with --user-data-dir="D:\SecondProfile"
+  // must NOT be masked by getUserDataDirFromProcess() and MUST block precheck with ambiguous_instances!
+  liveProcs = [
+    ...baseWinProcs,
+    {
+      pid: 31000,
+      ppid: 9012,
+      startTime: 2000,
+      name: 'Antigravity.exe',
+      exePath: mainExe,
+      argv0: mainExe,
+      args: `"${mainExe}" --user-data-dir="D:\\SecondProfile"`
+    }
+  ];
+  const multiPlan = await switcher.resolveSwitchPlanAsync({
+    targetClient: 'auto',
+    deps: {
+      platform: 'win32',
+      home: winHome,
+      env: { USERPROFILE: winHome, APPDATA: winAppData },
+      processManager: pm
+    }
+  });
+  assert.equal(multiPlan.preRestartInstances.length, 2);
+  assert.equal(multiPlan.runningUserDataDir, null);
+
+  let closeCalled = 0;
+  const svcDir = path.join(root, 'svc');
+  const localHome = path.join(root, 'local-home');
+  fs.mkdirSync(path.join(localHome, '.gemini'), { recursive: true });
+  const { createAntigravityManagerStore } = require('../src/electron/antigravityManager/store');
+  const seedStore = createAntigravityManagerStore({ baseDir: svcDir });
+  const targetAcc = seedStore.upsertAccount(
+    { email: 'qigaotong@example.test' },
+    {
+      email: 'qigaotong@example.test',
+      accessToken: 'ya29.target',
+      refreshToken: '1//target-rt',
+      expiryTimestamp: Math.floor(Date.now() / 1000) + 3600
+    }
+  );
+  assert.ok(targetAcc?.id);
+
+  const svc = createAntigravityManagerService({
+    baseDir: svcDir,
+    fetch: async () => new Response('{}', { status: 200 }),
+    desktopIdentity: desktopIdentity.createDesktopIdentityVerifier({
+      platform: 'win32',
+      homeDir: winHome,
+      env: { USERPROFILE: winHome, APPDATA: winAppData },
+      processManager: pm,
+      probe: mockProbe
+    }),
+    switcherDeps: {
+      platform: 'win32',
+      home: localHome,
+      geminiDir: path.join(localHome, '.gemini'),
+      env: { USERPROFILE: winHome, APPDATA: winAppData },
+      processManager: {
+        ...pm,
+        closeAntigravity: async () => { closeCalled += 1; return { closed: true, remainingPids: [] }; }
+      }
+    }
+  });
+  t.after(() => svc.stop());
+
+  const blocked = await svc.switchAccountTo(targetAcc.id, 'auto');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.status, 'backup_blocked');
+  assert.equal(blocked.reasonCode, 'ambiguous_instances');
+  assert.equal(closeCalled, 0, 'neither Classic window may be closed when multiple genuine profiles are active');
+});

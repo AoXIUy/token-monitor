@@ -1174,10 +1174,18 @@ async function resolveSwitchPlanAsync({ targetClient = 'auto', forceRestart = fa
     activeExePath = isIde ? ideExe : classicExe;
   }
 
+  const procsForDesc = initialProcs || (typeof deps.listProcesses === 'function' ? await deps.listProcesses() : []);
+  const preRestartInstances = typeof pm.describeDesktopInstances === 'function' && Array.isArray(procsForDesc)
+    ? pm.describeDesktopInstances(isIde ? 'ide' : 'classic', procsForDesc, { platform: deps.platform || process.platform }).instances
+    : [];
+
   const activeArgs = pm.getArgsFromRunningProcess(effectiveTarget, snapshotDeps);
-  const runningUserDataDir = typeof pm.getUserDataDirFromProcess === 'function'
-    ? pm.getUserDataDirFromProcess(effectiveTarget, snapshotDeps)
-    : null;
+  let runningUserDataDir = null;
+  if (preRestartInstances.length === 1 && preRestartInstances[0].userDataDir) {
+    runningUserDataDir = preRestartInstances[0].userDataDir;
+  } else if (preRestartInstances.length <= 1 && typeof pm.getUserDataDirFromProcess === 'function') {
+    runningUserDataDir = pm.getUserDataDirFromProcess(effectiveTarget, snapshotDeps);
+  }
   const running = effectiveTarget === 'ide'
     ? ideRunning
     : (effectiveTarget === 'classic' ? classicRunning : pm.isAntigravityRunning(effectiveTarget, snapshotDeps));
@@ -1225,11 +1233,6 @@ async function resolveSwitchPlanAsync({ targetClient = 'auto', forceRestart = fa
     || stdinBridgeLs
     || unifiedClassicSession
   );
-
-  const procsForDesc = initialProcs || (typeof deps.listProcesses === 'function' ? await deps.listProcesses() : []);
-  const preRestartInstances = typeof pm.describeDesktopInstances === 'function' && Array.isArray(procsForDesc)
-    ? pm.describeDesktopInstances(isIde ? 'ide' : 'classic', procsForDesc, { platform: deps.platform || process.platform }).instances
-    : [];
 
   return {
     kind: /** @type {const} */ ('desktop'),

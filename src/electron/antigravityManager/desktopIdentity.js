@@ -289,6 +289,29 @@ async function inspectClassicDesktopIdentityOnce(options = {}) {
     }
   }
 
+  // Electron's single-instance lock prevents two real GUI hosts from sharing the default profile.
+  // If an established default-profile host (owning language_server or Chromium --type= helpers) is
+  // accompanied by a bare zero-helper, zero-user-data-dir process (e.g. an orphaned ELECTRON_RUN_AS_NODE
+  // worker or transient single-instance lock forwarder), narrow to the real host(s) while preserving
+  // every custom --user-data-dir profile and every instance with active runtime children.
+  if (scopedInstances.length > 1) {
+    const hasDesktopRuntimeEvidence = (/** @type {Record<string, any>} */ inst) => (
+      (Array.isArray(inst.lsProcs) && inst.lsProcs.length > 0)
+      || (Array.isArray(inst.helperProcs) && inst.helperProcs.some((h) => String(h?.args || '').toLowerCase().includes('--type=')))
+    );
+    const hasActiveDefaultHost = scopedInstances.some(
+      (inst) => canonicalProfileDir(inst.normalizedUserDataDir) === '' && hasDesktopRuntimeEvidence(inst)
+    );
+    if (hasActiveDefaultHost) {
+      const nonBareDefaultGhosts = scopedInstances.filter(
+        (inst) => Boolean(inst.normalizedUserDataDir) || hasDesktopRuntimeEvidence(inst)
+      );
+      if (nonBareDefaultGhosts.length >= 1) {
+        scopedInstances = nonBareDefaultGhosts;
+      }
+    }
+  }
+
   if (scopedInstances.length > 1) {
     return {
       status: /** @type {const} */ ('unconfirmed'),

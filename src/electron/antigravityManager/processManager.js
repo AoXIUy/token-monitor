@@ -117,6 +117,87 @@ function classifyProcess(name, exePath, argv0, argsStr) {
 }
 
 /**
+ * Detect whether a process record is or invokes Antigravity's `agy-node`
+ * (`ELECTRON_RUN_AS_NODE=1`) wrapper script.
+ *
+ * @param {{ name?: string, exePath?: string, argv0?: string, args?: string } | null | undefined} proc
+ * @returns {boolean}
+ */
+function isAgyNodeWrapperProcess(proc) {
+  if (!proc) return false;
+  const combined = `${proc.name || ''} ${proc.exePath || ''} ${proc.argv0 || ''} ${proc.args || ''}`
+    .toLowerCase()
+    .replace(/\\/g, '/');
+  return /(?:^|[\s"'/])agy-node(?:\.cmd|\.bat|\.exe|\.sh)?(?:$|[\s"'])/.test(combined);
+}
+
+/**
+ * Tokenize command-line arguments after stripping the leading executable path.
+ *
+ * @param {string} argsStr
+ * @param {string} exePath
+ * @returns {string[]}
+ */
+function extractProcessArgTokens(argsStr, exePath) {
+  let raw = String(argsStr || '').trim();
+  if (!raw) return [];
+  const exe = String(exePath || '').trim();
+  let strippedExe = false;
+  if (exe) {
+    const quoted = `"${exe}"`;
+    const rawL = raw.toLowerCase();
+    const quotedL = quoted.toLowerCase();
+    const exeL = exe.toLowerCase();
+    if (rawL === quotedL || rawL.startsWith(`${quotedL} `) || rawL.startsWith(`${quotedL}\t`)) {
+      raw = raw.slice(quoted.length).trim();
+      strippedExe = true;
+    } else if (rawL === exeL || rawL.startsWith(`${exeL} `) || rawL.startsWith(`${exeL}\t`)) {
+      raw = raw.slice(exe.length).trim();
+      strippedExe = true;
+    }
+  }
+  const parts = raw.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  const argTokens = strippedExe ? parts : parts.slice(1);
+  return argTokens.map((p) => p.replace(/^(--[^=]+=)"(.*)"$/, '$1$2').replace(/^"(.*)"$/, '$1'));
+}
+
+/**
+ * Detect whether an Antigravity process command line looks like a Node.js script invocation
+ * (`Antigravity.exe <script.js|cjs|mjs>`), used as a tie-breaker when another confirmed
+ * desktop GUI host instance is already active on the default profile.
+ *
+ * @param {string} argsStr
+ * @param {string} exePath
+ * @returns {boolean}
+ */
+function looksLikeNodeScriptInvocation(argsStr, exePath) {
+  const tokens = extractProcessArgTokens(argsStr, exePath);
+  for (const tok of tokens) {
+    if (!tok) continue;
+    if (tok === '--') return true;
+    if (tok.startsWith('-')) continue;
+    return /\.(?:c?js|mjs)$/i.test(tok);
+  }
+  return false;
+}
+
+/**
+ * Check whether `parent` could causally be the creator of `child` (guarding against PID reuse).
+ *
+ * @param {{ startTime?: number } | null | undefined} child
+ * @param {{ startTime?: number } | null | undefined} parent
+ * @returns {boolean}
+ */
+function isValidParentLink(child, parent) {
+  const childStart = Number(child?.startTime || 0);
+  const parentStart = Number(parent?.startTime || 0);
+  if (childStart > 0 && parentStart > 0 && parentStart > childStart) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Identify Chromium / VS Code / Antigravity child helper processes that must
  * never be treated as the primary GUI launcher process.
  *
@@ -141,6 +222,14 @@ function isHelperProcess(name, argsStr, exePath) {
     || argsL.includes('node_modules')
     || argsL.includes('sidecar_sdk')
     || argsL.includes('--import=file://')
+    || /(?:^|\s)--import(?:=|\s)/.test(argsL)
+    || argsL.includes('--input-type=')
+    || /(?:^|\s)--experimental-loader(?:=|\s)/.test(argsL)
+    || /(?:^|\s)(?:-e|--eval|-p|--print)(?:=|\s)/.test(argsL)
+    || isAgyNodeWrapperProcess({ name: nameL, exePath: exeL, args: argsL })
+    || /(?:^|[\s"'/\\])sidecars[/\\][^\s"']+\.(?:c?js|mjs)(?:$|[\s"'])/.test(argsL)
+    || /(?:^|[\s"'/\\])mcp_entry\.(?:c?js|mjs)(?:$|[\s"'])/.test(argsL)
+    || /(?:^|[\s"'/\\])\.gemini[/\\](?:antigravity|config[/\\]plugins)[/\\][^\s"']+\.(?:c?js|mjs)(?:$|[\s"'])/.test(argsL)
     || argsL.includes('--standalone')
     || argsL.includes('--subclient_type')
     || argsL.includes('--override_ide_name')
@@ -614,20 +703,98 @@ function getRunningInstances(targetIde = null, procs = listProcesses()) {
 }
 
 /**
- * Return non-helper primary GUI instances for the target client.
+ * Return non-helper primary GUI instances for the target client, folding out
+ * `ELECTRON_RUN_AS_NODE=1` (`agy-node`), `language_server`-spawned MCP/sidecar children,
+ * and subordinate child processes descending from an owning desktop main process.
  *
  * @param {string | null} [targetIde]
  * @param {ReturnType<typeof listProcesses>} [procs]
+ * @param {{ platform?: NodeJS.Platform }} [opts]
  */
-function getMainRunningInstances(targetIde = null, procs = listProcesses()) {
+function getMainRunningInstances(targetIde = null, procs = listProcesses(), opts = {}) {
+  const platform = opts.platform || process.platform;
   const running = getRunningInstances(targetIde, procs);
-  const runningPids = new Set(running.map((p) => p.pid));
-  const nonHelpers = running.filter((p) => !isHelperProcess(p.name, p.args, p.exePath));
-  if (nonHelpers.length <= 1) return nonHelpers;
-  return [...nonHelpers].sort((a, b) => {
-    const aChild = Number(a.ppid || 0) > 0 && runningPids.has(Number(a.ppid || 0));
-    const bChild = Number(b.ppid || 0) > 0 && runningPids.has(Number(b.ppid || 0));
-    if (aChild !== bChild) return aChild ? 1 : -1;
+  const candidates = running.filter((p) => !isHelperProcess(p.name, p.args, p.exePath));
+  if (candidates.length === 0) return [];
+
+  const byPid = new Map(procs.map((p) => [p.pid, p]));
+  const runningPidSet = new Set(running.map((p) => p.pid));
+  const candidateByPid = new Map(candidates.map((p) => [p.pid, p]));
+
+  /** @type {Set<number>} */
+  const confirmedDesktopHostPids = new Set();
+  for (const proc of procs) {
+    const isChromiumTypedChild = runningPidSet.has(proc.pid) && String(proc.args || '').toLowerCase().includes('--type=');
+    const isTargetLs = matchesLanguageServerTarget(proc, targetIde);
+    if (!isChromiumTypedChild && !isTargetLs) continue;
+
+    /** @type {ReturnType<typeof listProcesses>[number] | undefined} */
+    let cursor = proc;
+    const visited = new Set([proc.pid]);
+    for (let depth = 0; depth < 12 && cursor; depth += 1) {
+      const ppid = Number(cursor.ppid || 0);
+      if (!Number.isSafeInteger(ppid) || ppid <= 0 || visited.has(ppid)) break;
+      const parent = byPid.get(ppid);
+      if (!parent || !isValidParentLink(cursor, parent)) break;
+      if (candidateByPid.has(ppid)) {
+        confirmedDesktopHostPids.add(ppid);
+        break;
+      }
+      visited.add(ppid);
+      cursor = parent;
+    }
+  }
+
+  const primaryCandidates = candidates.filter((cand) => {
+    const candUdir = normalizeInstancePath(chromiumUserDataDir(cand.args), platform);
+    const candIsConfirmedHost = confirmedDesktopHostPids.has(cand.pid);
+    /** @type {ReturnType<typeof listProcesses>[number] | undefined} */
+    let cursor = cand;
+    const visited = new Set([cand.pid]);
+    for (let depth = 0; depth < 24 && cursor; depth += 1) {
+      const ppid = Number(cursor.ppid || 0);
+      if (!Number.isSafeInteger(ppid) || ppid <= 0 || visited.has(ppid)) break;
+      const parent = byPid.get(ppid);
+      if (!parent || !isValidParentLink(cursor, parent)) break;
+
+      if (isAgyNodeWrapperProcess(parent)) {
+        return false;
+      }
+      const parentKind = classifyProcess(parent.name, parent.exePath, parent.argv0, parent.args);
+      if ((parentKind === 'language_server' || parentKind === 'acp_server') && !candIsConfirmedHost && !candUdir) {
+        return false;
+      }
+      const parentMain = candidateByPid.get(ppid);
+      if (parentMain && !candIsConfirmedHost) {
+        const parentUdir = normalizeInstancePath(chromiumUserDataDir(parentMain.args), platform);
+        if (!candUdir || candUdir === parentUdir) {
+          return false;
+        }
+      }
+      visited.add(ppid);
+      cursor = parent;
+    }
+    return true;
+  });
+
+  const filtered = primaryCandidates.length > 1 && confirmedDesktopHostPids.size > 0
+    ? primaryCandidates.filter((cand) => {
+        if (confirmedDesktopHostPids.has(cand.pid)) return true;
+        const candUdir = normalizeInstancePath(chromiumUserDataDir(cand.args), platform);
+        if (candUdir) return true;
+        if (!looksLikeNodeScriptInvocation(cand.args, cand.exePath)) return true;
+        const hasOtherConfirmedHost = primaryCandidates.some(
+          (other) => other.pid !== cand.pid && confirmedDesktopHostPids.has(other.pid)
+        );
+        return !hasOtherConfirmedHost;
+      })
+    : primaryCandidates;
+
+  if (filtered.length <= 1) return filtered;
+  return [...filtered].sort((a, b) => {
+    const aConfirmed = confirmedDesktopHostPids.has(a.pid);
+    const bConfirmed = confirmedDesktopHostPids.has(b.pid);
+    if (aConfirmed !== bConfirmed) return aConfirmed ? -1 : 1;
     return a.pid - b.pid;
   });
 }
@@ -639,7 +806,10 @@ function getMainRunningInstances(targetIde = null, procs = listProcesses()) {
  */
 function isAntigravityRunning(targetIde = null, deps = {}) {
   const procs = deps.listProcesses ? deps.listProcesses() : listProcesses(deps);
-  return getRunningInstances(targetIde, procs).length > 0;
+  if (getMainRunningInstances(targetIde, procs, { platform: deps.platform }).length > 0) {
+    return true;
+  }
+  return getRunningInstances(targetIde, procs).some((p) => String(p.args || '').toLowerCase().includes('--type='));
 }
 
 /**
@@ -696,9 +866,18 @@ function isProcessRunningByName(processName, deps = {}) {
  */
 function getUserDataDirFromProcess(targetIde = null, deps = {}) {
   const procs = deps.listProcesses ? deps.listProcesses() : listProcesses(deps);
+  const platform = deps.platform || process.platform;
+  const described = describeDesktopInstances(targetIde, procs, { platform });
+  if (described.instances.length === 1) {
+    return described.instances[0].userDataDir || null;
+  }
+  if (described.instances.length > 1) {
+    const dirs = new Set(described.instances.map((inst) => inst.normalizedUserDataDir));
+    if (dirs.size > 1) return null;
+    return described.instances[0].userDataDir || null;
+  }
   const allMatching = getRunningInstances(targetIde, procs);
-  const mainMatching = allMatching.filter((p) => !isHelperProcess(p.name, p.args, p.exePath));
-  for (const proc of [...mainMatching, ...allMatching]) {
+  for (const proc of allMatching) {
     const dir = chromiumUserDataDir(proc.args);
     if (dir) return dir;
   }
@@ -1688,27 +1867,28 @@ function getDefaultDesktopUserDataDirs(targetIde = null, deps = {}) {
 function describeDesktopInstances(targetIde = null, procs = listProcesses(), opts = {}) {
   const platform = opts.platform || process.platform;
   const byPid = new Map(procs.map((p) => [p.pid, p]));
-  const mains = getMainRunningInstances(targetIde, procs);
+  const mains = getMainRunningInstances(targetIde, procs, { platform });
   const mainPidSet = new Set(mains.map((m) => m.pid));
   const runningAppProcs = getRunningInstances(targetIde, procs);
   const targetLsProcs = procs.filter((p) => matchesLanguageServerTarget(p, targetIde));
 
   /**
-   * Walk `ppid` chain (bounded against cycles) to find the owning main GUI process PID.
-   * @param {{ pid: number, ppid?: number }} proc
+   * Walk `ppid` chain (bounded against cycles and PID reuse) to find the owning main GUI process PID.
+   * @param {{ pid: number, ppid?: number, startTime?: number }} proc
    * @returns {number}
    */
   const findOwningMainPid = (proc) => {
-    /** @type {{ pid: number, ppid?: number } | undefined} */
+    /** @type {{ pid: number, ppid?: number, startTime?: number } | undefined} */
     let cursor = proc;
     const visited = new Set([proc.pid]);
     for (let depth = 0; depth < 24 && cursor; depth += 1) {
       const ppid = Number(cursor.ppid || 0);
-      if (!Number.isSafeInteger(ppid) || ppid <= 0) break;
+      if (!Number.isSafeInteger(ppid) || ppid <= 0 || visited.has(ppid)) break;
+      const parent = byPid.get(ppid);
+      if (parent && !isValidParentLink(cursor, parent)) break;
       if (mainPidSet.has(ppid)) return ppid;
-      if (visited.has(ppid)) break;
       visited.add(ppid);
-      cursor = byPid.get(ppid);
+      cursor = parent;
     }
     return 0;
   };
@@ -2221,27 +2401,10 @@ function startAntigravity(targetIde = null, exePath = null, args = [], deps = {}
  */
 function getArgsFromRunningProcess(targetIde = null, deps = {}) {
   const procs = deps.listProcesses ? deps.listProcesses() : listProcesses(deps);
-  const mainRunning = getMainRunningInstances(targetIde, procs);
+  const mainRunning = getMainRunningInstances(targetIde, procs, { platform: deps.platform });
   if (mainRunning.length === 0) return [];
   const main = mainRunning[0];
-  let raw = String(main.args || '').trim();
-  const exePath = String(main.exePath || '').trim();
-  let strippedExe = false;
-  if (exePath) {
-    const quoted = `"${exePath}"`;
-    if (raw === quoted || raw.startsWith(`${quoted} `) || raw.startsWith(`${quoted}\t`)) {
-      raw = raw.slice(quoted.length).trim();
-      strippedExe = true;
-    } else if (raw === exePath || raw.startsWith(`${exePath} `) || raw.startsWith(`${exePath}\t`)) {
-      raw = raw.slice(exePath.length).trim();
-      strippedExe = true;
-    }
-  }
-  const parts = raw.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
-  const argTokens = strippedExe ? parts : parts.slice(1);
-  const extracted = argTokens
-    .map((p) => p.replace(/^(--[^=]+=)"(.*)"$/, '$1$2').replace(/^"(.*)"$/, '$1'));
-  return sanitizeRestartArgs(extracted);
+  return sanitizeRestartArgs(extractProcessArgTokens(main.args, main.exePath));
 }
 
 module.exports = {
@@ -2260,6 +2423,7 @@ module.exports = {
   detectAntigravityVersionAsync,
   detectWindowsRegistryExecutable,
   detectWindowsRegistryExecutableAsync,
+  extractProcessArgTokens,
   getAgyCliExecutablePath,
   getAgyCliExecutablePathAsync,
   getAntigravityExecutablePath,
@@ -2272,6 +2436,7 @@ module.exports = {
   getUnpatchedFs,
   getUserDataDirFromProcess,
   hasStdinBridgeLanguageServer,
+  isAgyNodeWrapperProcess,
   isAntigravityIdePath,
   isAntigravityIdeStr,
   isAntigravityRunning,
@@ -2280,12 +2445,14 @@ module.exports = {
   isHelperProcess,
   isManagerOrToolsProcess,
   isProcessRunningByName,
+  isValidParentLink,
   killAcpServers,
   killAcpServersAsync,
   killLanguageServer,
   killLanguageServerAsync,
   listProcesses,
   listProcessesAsync,
+  looksLikeNodeScriptInvocation,
   matchesLanguageServerTarget,
   normalizeInstancePath,
   parseLinuxProcStat,
