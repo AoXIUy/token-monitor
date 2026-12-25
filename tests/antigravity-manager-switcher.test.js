@@ -2083,3 +2083,80 @@ test('keyring.buildUnifiedAppPayload aligns unified flag with explicit oauthClie
   }));
   assert.equal(unspecifiedOut.unified, true);
 });
+
+test('processManager preserves cold-start editor launches opening .mjs/.js files or plugin folders while excluding lingering agy-node workers', () => {
+  const exePath = 'C:\\Users\\dev\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe';
+
+  // 1. Cold-start editor launch opening a script file or a plugin directory directly from Explorer
+  const editorOpeningScriptProcs = [
+    {
+      pid: 4100,
+      ppid: 1200,
+      startTime: 5000,
+      name: 'Antigravity.exe',
+      exePath,
+      argv0: exePath,
+      args: `"${exePath}" "D:\\workspace\\server.mjs"`
+    }
+  ];
+  assert.equal(processManager.isHelperProcess('Antigravity.exe', editorOpeningScriptProcs[0].args, exePath), false);
+  assert.deepEqual(
+    processManager.getMainRunningInstances('classic', editorOpeningScriptProcs, { platform: 'win32' }).map((p) => p.pid),
+    [4100]
+  );
+  assert.equal(
+    processManager.isAntigravityRunning('classic', { platform: 'win32', listProcesses: () => editorOpeningScriptProcs }),
+    true
+  );
+  assert.deepEqual(
+    processManager.getArgsFromRunningProcess('classic', { platform: 'win32', listProcesses: () => editorOpeningScriptProcs }),
+    ['D:\\workspace\\server.mjs']
+  );
+
+  const editorOpeningPluginFolderProcs = [
+    {
+      pid: 4200,
+      ppid: 1200,
+      startTime: 6000,
+      name: 'Antigravity.exe',
+      exePath,
+      argv0: exePath,
+      args: `"${exePath}" "C:\\Users\\dev\\.gemini\\config\\plugins\\my-plugin"`
+    }
+  ];
+  assert.equal(processManager.isHelperProcess('Antigravity.exe', editorOpeningPluginFolderProcs[0].args, exePath), false);
+  assert.deepEqual(
+    processManager.getMainRunningInstances('classic', editorOpeningPluginFolderProcs, { platform: 'win32' }).map((p) => p.pid),
+    [4200]
+  );
+
+  // 2. Desktop GUI has exited; only a lingering agy-node background worker tree remains
+  const lingeringAgyNodeOnly = [
+    {
+      pid: 5100,
+      ppid: 1200,
+      startTime: 7000,
+      name: 'cmd.exe',
+      exePath: 'C:\\Windows\\system32\\cmd.exe',
+      argv0: 'C:\\Windows\\system32\\cmd.exe',
+      args: 'C:\\Windows\\system32\\cmd.exe /c ""C:\\Users\\dev\\AppData\\Roaming\\Antigravity\\bin\\agy-node.cmd" D:\\tools\\daemon.js"'
+    },
+    {
+      pid: 5101,
+      ppid: 5100,
+      startTime: 7005,
+      name: 'Antigravity.exe',
+      exePath,
+      argv0: exePath,
+      args: `"${exePath}" D:\\tools\\daemon.js`
+    }
+  ];
+  assert.deepEqual(
+    processManager.getMainRunningInstances('classic', lingeringAgyNodeOnly, { platform: 'win32' }),
+    []
+  );
+  assert.equal(
+    processManager.isAntigravityRunning('classic', { platform: 'win32', listProcesses: () => lingeringAgyNodeOnly }),
+    false
+  );
+});

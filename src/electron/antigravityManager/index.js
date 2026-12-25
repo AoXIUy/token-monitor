@@ -2034,9 +2034,10 @@ function createAntigravityManagerService(options) {
     };
 
     if (plan.running && !plan.isIde) {
+      const hasMultiplePreRestartCandidates = Array.isArray(plan.preRestartInstances) && plan.preRestartInstances.length > 1;
       const inspected = await identityVerifier.inspectCurrent({
         ...idOpts,
-        expectedUserDataDir: plan.runningUserDataDir,
+        ...(hasMultiplePreRestartCandidates ? {} : { expectedUserDataDir: plan.runningUserDataDir }),
         expectedExePath: plan.activeExePath
       });
       if (inspected.status === 'logged_in' && inspected.email) {
