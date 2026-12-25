@@ -7,8 +7,14 @@ const path = require('node:path');
 const test = require('node:test');
 const { EventEmitter } = require('node:events');
 const { execFileSync, spawn } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
 const { executorIdsFromProcesses, localExecutorIds, localThreadEnvironment } = require('../../src/shared/providers/codex/localExecutor');
-const { createLocalUsageStore, usageCounters } = require('../../src/shared/providers/codex/localUsageStore');
+const {
+  WAL_BUSY_RETRY_DELAYS_MS,
+  createLocalUsageStore,
+  enableWalJournalMode,
+  usageCounters
+} = require('../../src/shared/providers/codex/localUsageStore');
 const { createLocalUsageSource } = require('../../src/shared/providers/codex/localUsageSource');
 const { createCloudOwnershipReader, threadIdsCreatedHere } = require('../../src/shared/providers/codex/cloudOwnership');
 const { collectUsageOnce, projectIdentity, localTodayKey } = require('../../src/shared/collector');
@@ -1384,6 +1390,105 @@ test('separate processes serialize duplicate ledger updates and transfer ownersh
   await new Promise((resolve) => { children[0].once('close', resolve); children[0].kill('SIGKILL'); });
   assert.equal(await rpc(children[1], { method: 'claim', owner: 'agent' }), true);
   assert.equal(await rpc(children[1], { method: 'observe', event: event() }), false);
+});
+
+test('WAL initialization retries only SQLITE_BUSY with bounded backoffs and closes failed handles', (t) => {
+  const { home, closeables } = fixture(t);
+
+  const retrySleeps = [];
+  let attempts = 0;
+  enableWalJournalMode({
+    prepare: () => ({
+      get: () => {
+        attempts += 1;
+        if (attempts === 1) throw Object.assign(new Error('database is locked'), { errcode: 5 });
+        if (attempts === 2) throw Object.assign(new Error('database is locked'), { errcode: 261 });
+        return { journal_mode: 'wal' };
+      }
+    })
+  }, (ms) => retrySleeps.push(ms));
+  assert.deepEqual(retrySleeps, [5, 10]);
+
+  const exhaustedSleeps = [];
+  assert.throws(() => enableWalJournalMode({
+    prepare: () => ({
+      get: () => { throw Object.assign(new Error('database is locked'), { errcode: 5 }); }
+    })
+  }, (ms) => exhaustedSleeps.push(ms)), /database is locked/);
+  assert.deepEqual(exhaustedSleeps, [...WAL_BUSY_RETRY_DELAYS_MS]);
+
+  const nonBusySleeps = [];
+  assert.throws(() => enableWalJournalMode({
+    prepare: () => ({
+      get: () => { throw Object.assign(new Error('disk I/O error'), { errcode: 10 }); }
+    })
+  }, (ms) => nonBusySleeps.push(ms)), /disk I\/O error/);
+  assert.deepEqual(nonBusySleeps, []);
+
+  const nonWalSleeps = [];
+  assert.throws(() => enableWalJournalMode({
+    prepare: () => ({ get: () => ({ journal_mode: 'delete' }) })
+  }, (ms) => nonWalSleeps.push(ms)), /requires WAL journal mode/);
+  assert.deepEqual(nonWalSleeps, []);
+
+  const databasePath = path.join(home, 'wal-locked-init.sqlite');
+  const locker = new DatabaseSync(databasePath);
+  closeables.push({ close: () => { if (locker.isOpen) locker.close(); } });
+  locker.exec('BEGIN EXCLUSIVE');
+  const storeSleeps = [];
+  const lockedStore = createLocalUsageStore({ databasePath, walRetrySleep: (ms) => storeSleeps.push(ms) });
+  closeables.push(lockedStore);
+  assert.throws(() => lockedStore.observe(event()), /database is locked/);
+  assert.deepEqual(storeSleeps, [...WAL_BUSY_RETRY_DELAYS_MS]);
+  locker.exec('ROLLBACK');
+  locker.close();
+
+  assert.equal(lockedStore.observe(event()), true);
+  assert.equal(lockedStore.rows().length, 1);
+  const verifyDb = new DatabaseSync(databasePath);
+  closeables.push({ close: () => { if (verifyDb.isOpen) verifyDb.close(); } });
+  assert.equal(String(verifyDb.prepare('PRAGMA journal_mode').get().journal_mode).toLowerCase(), 'wal');
+});
+
+test('separate processes survive concurrent first-open WAL initialization on fresh databases', { timeout: 20000 }, async (t) => {
+  const { home, closeables } = fixture(t);
+  const modulePath = require.resolve('../../src/shared/providers/codex/localUsageStore');
+  const script = `
+    const { createLocalUsageStore } = require(process.argv[1]);
+    process.on('message', (message) => {
+      const store = createLocalUsageStore({ databasePath: message.databasePath });
+      try {
+        process.send({ result: store.observe(message.event) });
+      } catch (error) {
+        process.send({ error: error.message });
+      } finally {
+        store.close();
+      }
+    });
+  `;
+  const children = [0, 1].map(() => spawn(process.execPath, ['-e', script, modulePath], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }));
+  closeables.push({ close: async () => {
+    await Promise.all(children.map((child) => child.exitCode != null || child.signalCode
+      ? null : new Promise((resolve) => { child.once('close', resolve); child.kill('SIGKILL'); })));
+  } });
+  const rpc = (child, message) => new Promise((resolve, reject) => {
+    const failed = () => reject(new Error('concurrent WAL test subprocess exited before replying'));
+    child.once('exit', failed);
+    child.once('message', (reply) => {
+      child.removeListener('exit', failed);
+      if (reply.error) reject(new Error(reply.error));
+      else resolve(reply.result);
+    });
+    child.send(message, (error) => { if (error) reject(error); });
+  });
+  for (let round = 0; round < 20; round += 1) {
+    const databasePath = path.join(home, `concurrent-wal-${round}.sqlite`);
+    const updates = await Promise.all(children.map((child) => rpc(child, { databasePath, event: event() })));
+    assert.deepEqual(updates.sort(), [false, true], `round ${round}`);
+    const checker = createLocalUsageStore({ databasePath });
+    try { assert.equal(checker.rows().length, 1, `round ${round}`); }
+    finally { checker.close(); }
+  }
 });
 
 test('live model attribution prefers a turn-linked reroute and otherwise uses the thread model', async (t) => {

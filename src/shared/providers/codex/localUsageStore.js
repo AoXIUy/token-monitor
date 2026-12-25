@@ -5,6 +5,43 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { sharedDataDir } = require('../../config');
 
+const SQLITE_BUSY = 5;
+const WAL_BUSY_RETRY_DELAYS_MS = Object.freeze([5, 10, 20, 40]);
+
+let syncSleepCell = null;
+
+function sleepSyncBestEffort(ms) {
+  if (!(ms > 0)) return;
+  try {
+    if (!syncSleepCell) syncSleepCell = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(syncSleepCell, 0, 0, ms);
+  } catch (_) {
+    // Restricted threads disallow Atomics.wait; retry immediately.
+  }
+}
+
+function isSqliteBusyError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (typeof error.errcode === 'number') return (error.errcode & 0xff) === SQLITE_BUSY;
+  return /SQLITE_BUSY|database is locked/i.test(String(error.message || ''));
+}
+
+function enableWalJournalMode(database, sleepFn = sleepSyncBestEffort) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const row = database.prepare('PRAGMA journal_mode = WAL').get();
+      const mode = String(row?.journal_mode || '').toLowerCase();
+      if (mode !== 'wal') {
+        throw new Error(`Codex local usage store requires WAL journal mode (got ${mode || 'unknown'})`);
+      }
+      return;
+    } catch (error) {
+      if (!isSqliteBusyError(error) || attempt >= WAL_BUSY_RETRY_DELAYS_MS.length) throw error;
+      sleepFn(WAL_BUSY_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
 function localUsageDatabasePath(options = {}) {
   return options.databasePath || path.join(sharedDataDir(options), 'codex-local-usage.sqlite');
 }
@@ -39,28 +76,30 @@ function createLocalUsageStore(options = {}) {
     if (process.platform !== 'win32') {
       try { fs.chmodSync(databasePath, 0o600); } catch (_) {}
     }
-    try { database.exec(`
-      PRAGMA busy_timeout = 2000;
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      BEGIN IMMEDIATE;
-      CREATE TABLE IF NOT EXISTS threads (
-        account_key TEXT NOT NULL, thread_id TEXT NOT NULL, metadata TEXT NOT NULL,
-        checkpoint TEXT, PRIMARY KEY (account_key, thread_id)
-      );
-      CREATE TABLE IF NOT EXISTS requests (
-        account_key TEXT NOT NULL, thread_id TEXT NOT NULL, checkpoint_total INTEGER NOT NULL,
-        observed_at TEXT NOT NULL, turn_id TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL, usage TEXT NOT NULL,
-        PRIMARY KEY (account_key, thread_id, checkpoint_total)
-      );
-      CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread_id, observed_at);
-      CREATE TABLE IF NOT EXISTS observer (
-        singleton INTEGER PRIMARY KEY CHECK(singleton = 1), owner TEXT NOT NULL,
-        pid INTEGER NOT NULL, expires_at INTEGER NOT NULL
-      );
-      COMMIT;
-    `); } catch (error) {
-      database.close();
+    try {
+      database.exec('PRAGMA busy_timeout = 2000;');
+      enableWalJournalMode(database, options.walRetrySleep);
+      database.exec(`
+        PRAGMA synchronous = NORMAL;
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS threads (
+          account_key TEXT NOT NULL, thread_id TEXT NOT NULL, metadata TEXT NOT NULL,
+          checkpoint TEXT, PRIMARY KEY (account_key, thread_id)
+        );
+        CREATE TABLE IF NOT EXISTS requests (
+          account_key TEXT NOT NULL, thread_id TEXT NOT NULL, checkpoint_total INTEGER NOT NULL,
+          observed_at TEXT NOT NULL, turn_id TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL, usage TEXT NOT NULL,
+          PRIMARY KEY (account_key, thread_id, checkpoint_total)
+        );
+        CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread_id, observed_at);
+        CREATE TABLE IF NOT EXISTS observer (
+          singleton INTEGER PRIMARY KEY CHECK(singleton = 1), owner TEXT NOT NULL,
+          pid INTEGER NOT NULL, expires_at INTEGER NOT NULL
+        );
+        COMMIT;
+      `);
+    } catch (error) {
+      try { database.close(); } catch (_) {}
       database = null;
       throw error;
     }
@@ -192,4 +231,10 @@ function createLocalUsageStore(options = {}) {
   return { observe, updateThread, rows, close, claimObserver, releaseObserver };
 }
 
-module.exports = { createLocalUsageStore, localUsageDatabasePath, usageCounters };
+module.exports = {
+  WAL_BUSY_RETRY_DELAYS_MS,
+  createLocalUsageStore,
+  enableWalJournalMode,
+  localUsageDatabasePath,
+  usageCounters
+};

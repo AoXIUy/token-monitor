@@ -24,6 +24,16 @@ const question = entry('response_item', { type: 'function_call', name: 'request_
 const started = entry('event_msg', { type: 'task_started' });
 const answer = entry('response_item', { type: 'function_call_output', call_id: 'question', output: 'private answer' });
 
+function isSameOpenFile(fd, targetPath) {
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const target = fs.statSync(targetPath, { bigint: true });
+    return opened.dev === target.dev && opened.ino === target.ino;
+  } catch (_) {
+    return false;
+  }
+}
+
 function fixture(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-activity-'));
   const codexRoot = path.join(home, '.codex', 'sessions');
@@ -111,7 +121,7 @@ test('large Codex session metadata verifies T3 identity with bounded header read
   let bytesRead = 0;
   t.mock.method(fs, 'openSync', (file, ...args) => {
     const fd = open(file, ...args);
-    if (file === fs.realpathSync(f.file)) watched.add(fd);
+    if (isSameOpenFile(fd, f.file)) watched.add(fd);
     return fd;
   });
   t.mock.method(fs, 'readSync', (fd, ...args) => {
@@ -122,7 +132,7 @@ test('large Codex session metadata verifies T3 identity with bounded header read
   t.mock.method(fs, 'closeSync', fd => { watched.delete(fd); return close(fd); });
   const result = await activity.readSessionActivity(f.summary(), f.options);
   assert.equal(result.readings.get(f.id)?.state, 'waiting');
-  assert.ok(bytesRead < 256 * 1024, 'discovery stops after the header rather than loading the transcript body');
+  assert.ok(bytesRead > 0 && bytesRead < 256 * 1024, 'discovery reads the header without loading the transcript body');
   fs.writeFileSync(f.file, [entry('session_meta', { instructions: 'x'.repeat(160_000), id: 'wrong-identity' }), started].join('\n') + '\n');
   fs.utimesSync(f.file, new Date(now), new Date(now));
   assert.equal((await activity.readSessionActivity(f.summary(), f.options)).readings.size, 0);
@@ -520,9 +530,12 @@ test('without T3 evidence pre-token discovery skips known usage files and still 
   fs.writeFileSync(fresh, entry('session_meta', { id: 'new-native' }) + '\n' + started + '\n' + question + '\n');
   fs.utimesSync(fresh, new Date(now), new Date(now));
   const open = fs.openSync;
-  const knownFile = fs.realpathSync(f.file);
   let knownReads = 0;
-  fs.openSync = (file, ...args) => { if (file === f.file || file === knownFile) knownReads += 1; return open(file, ...args); };
+  fs.openSync = (file, ...args) => {
+    const fd = open(file, ...args);
+    if (isSameOpenFile(fd, f.file)) knownReads += 1;
+    return fd;
+  };
   let read;
   try { read = await activity.readSessionActivity(f.summary(), f.options); }
   finally { fs.openSync = open; }
