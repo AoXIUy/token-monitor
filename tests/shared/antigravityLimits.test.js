@@ -32,6 +32,10 @@ function fakeQuotaCli(t, elapsedMs, version = '1.5.22') {
         queueMicrotask(() => callback(null, version));
         return { kill: () => {} };
       }
+      if (args[0] === 'help') {
+        queueMicrotask(() => callback(null, 'Usage: agy login'));
+        return { kill: () => {} };
+      }
       const expectedArgs = version === '1.5.21'
         ? ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull]
         : ['usage', '--json'];
@@ -1517,6 +1521,10 @@ test('Antigravity legacy CLI timeouts back off to avoid browser OAuth popup stor
         queueMicrotask(() => callback(null, '1.5.3'));
         return { kill: () => {} };
       }
+      if (args[0] === 'help') {
+        queueMicrotask(() => callback(null, 'Usage: agy login'));
+        return { kill: () => {} };
+      }
       usageCalls += 1;
       assert.deepEqual(args, ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull]);
       queueMicrotask(() => {
@@ -1578,6 +1586,10 @@ test('Antigravity auto mode skips legacy CLI during timeout cooldown while local
     execFile(_command, args, options, callback) {
       if (args[0] === '--version') {
         queueMicrotask(() => callback(null, '1.5.3'));
+        return { kill: () => {} };
+      }
+      if (args[0] === 'help') {
+        queueMicrotask(() => callback(null, 'Usage: agy login'));
         return { kill: () => {} };
       }
       cliUsageCalls += 1;
@@ -1703,6 +1715,10 @@ test('Antigravity CLI suppresses host browser OAuth via ANTIGRAVITY_VSCODE_HOST=
       seenEnvs.push(options.env);
       if (args[0] === '--version') {
         queueMicrotask(() => callback(null, '1.4.2'));
+        return { kill: () => {} };
+      }
+      if (args[0] === 'help') {
+        queueMicrotask(() => callback(null, 'Usage: agy login'));
         return { kill: () => {} };
       }
       usageCalls += 1;

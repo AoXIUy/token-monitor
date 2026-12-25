@@ -62,7 +62,7 @@ const mainOnly = new Set([
   'limitAccountPresentationCacheIdentity', 'limitAccountPresentationPending', 'syncContentState',
   'pluginSkinRef', 'hubHostTlsCertPath', 'hubHostTlsKeyPath', 'hubHostTlsCaPath', 'hubHostTlsPfxPath',
   'hubHostTlsPassphrase', 'caCertPem', 'caFingerprintSha256', 'caSummary',
-  'antigravityLocalAccount', 'archivedClientUsage', ...accounts.rendererOmittedAccountKeys()
+  'antigravityLocalAccount', 'archivedClientUsage', 'recapSeenYear', 'recapLaterYear', ...accounts.rendererOmittedAccountKeys()
 ]);
 
 function localAntigravityAccount(settings: Settings) {

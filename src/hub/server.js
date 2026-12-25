@@ -1928,8 +1928,7 @@ function createHub({
       else delete store.projectPages[id];
       throw error;
     }
-    if (statsListeners.size > 0) notifyStatsListeners('all-time-projects');
-    queueStatsBroadcast();
+    queueStatsBroadcast('all-time-projects');
     return result;
   }
 
@@ -1986,8 +1985,7 @@ function createHub({
       else delete store.fixedRanges[id];
       throw error;
     }
-    if (statsListeners.size > 0) notifyStatsListeners('fixed-ranges');
-    queueStatsBroadcast();
+    queueStatsBroadcast('fixed-ranges');
   }
   const uploadBaselines = createUploadBaselines();
   const conversationRelay = createSessionConversationRelay({ enabled: sessionConversations === true,
@@ -2113,10 +2111,10 @@ function createHub({
   const sseClients = new Set();
   const statsListeners = new Set();
   let broadcastTimer = null;
+  let queuedListenerReason = '';
   let lastSseContentKey = '';
   let lastSseStats = null;
   let streamRevision = 0;
-  const unsubscribeIntegrationStats = onStats((stats) => integrationManager.onStatsSnapshot(stats));
 
   // Once write() reports backpressure, later frames still queue in order behind
   // the frame in flight, up to SSE_BACKLOG_LIMIT_BYTES. Past that budget the
@@ -2146,20 +2144,28 @@ function createHub({
     }
   }
 
-  function notifyStatsListeners(reason, stats = getStats(), at = new Date().toISOString()) {
+  function notifyStatsListeners(reason, stats, at) {
     for (const listener of statsListeners) {
       try { listener(stats, reason, at); } catch (_) { /* listener errors must not break ingest */ }
     }
   }
 
-  function broadcastStats(reason = 'update') {
-    if (broadcastTimer) {
-      clearTimeout(broadcastTimer);
-      broadcastTimer = null;
-    }
+  function cancelQueuedBroadcast() {
+    clearTimeout(broadcastTimer);
+    broadcastTimer = null;
+    queuedListenerReason = '';
+  }
+
+  function broadcastStats(reason = 'update', { listenerReason = reason, allowFreshness = false } = {}) {
+    cancelQueuedBroadcast();
     if (sseClients.size === 0 && statsListeners.size === 0) return;
     const stats = getStats();
     const at = new Date().toISOString();
+    if (reportManager.isStatsDirty?.()) {
+      try { reportManager.onStatsChanged(stats); } catch (error) {
+        (logger.error || console.error)('Hub failed to update report snapshot on broadcast:', error);
+      }
+    }
     if (sseClients.size > 0) {
       const frames = prepareSseFanout({
         reason,
@@ -2169,39 +2175,28 @@ function createHub({
         previousStats: lastSseStats,
         revision: ++streamRevision,
         ...sseClientKinds(sseClients),
-        allowFreshness: false
+        allowFreshness
       });
       lastSseContentKey = frames.contentKey;
       lastSseStats = stats;
       fanoutSseFrames(frames);
     }
+    if (statsListeners.size === 0) return;
     // Embedded widgets add local presentation metadata to their snapshot. Do
     // not expose the immutable SSE delta baseline to those observers.
-    notifyStatsListeners(reason, sseClients.size > 0 && statsListeners.size > 0 ? getStats() : stats, at);
+    notifyStatsListeners(listenerReason, sseClients.size > 0 ? structuredClone(stats) : stats, at);
   }
 
-  function flushQueuedStatsBroadcast() {
-    broadcastTimer = null;
-    if (sseClients.size === 0) return;
-    const stats = getStats();
-    const at = new Date().toISOString();
-    const frames = prepareSseFanout({
-      reason: 'ingest',
-      stats,
-      at,
-      lastContentKey: lastSseContentKey,
-      previousStats: lastSseStats,
-      revision: ++streamRevision,
-      ...sseClientKinds(sseClients)
-    });
-    lastSseContentKey = frames.contentKey;
-    lastSseStats = stats;
-    fanoutSseFrames(frames);
-  }
-
-  function queueStatsBroadcast() {
-    if (sseClients.size === 0 || broadcastTimer) return;
-    broadcastTimer = setTimeout(flushQueuedStatsBroadcast, Math.max(0, Number(broadcastDelayMs) || 0));
+  // One usage update can commit a device record, project pages and fixed ranges.
+  // Share one aggregation between them. Streams always report queued updates as
+  // 'ingest'; listeners get the narrower reason when no device record changed.
+  function queueStatsBroadcast(reason) {
+    if (stopping || (sseClients.size === 0 && statsListeners.size === 0)) return;
+    if (!queuedListenerReason || reason === 'ingest') queuedListenerReason = reason;
+    if (broadcastTimer) return;
+    broadcastTimer = setTimeout(() => {
+      broadcastStats('ingest', { listenerReason: queuedListenerReason, allowFreshness: true });
+    }, Math.max(0, Number(broadcastDelayMs) || 0));
   }
 
   // Transport-agnostic core: both the HTTP POST handler and the same-process
@@ -2241,6 +2236,11 @@ function createHub({
     const previousSavedAt = store.savedAt;
     if (projectsChanged && snapshot?.revision) store.fixedRanges[deviceId] = retireFixedRangeSnapshot(snapshot);
     if (record.projectsEnabled === false) delete store.projectPages[deviceId];
+    if (dayChanged && previous && reportManager.isStatsDirty?.()) {
+      try { reportManager.onStatsChanged(); } catch (error) {
+        (logger.error || console.error)('Hub failed to flush previous-day report snapshot before rollover:', error);
+      }
+    }
     store.devices[record.deviceId] = record;
     try { queuePersist(); } catch (error) {
       if (previous) store.devices[deviceId] = previous;
@@ -2252,11 +2252,23 @@ function createHub({
     }
     if (previous?.updatedAt !== record.updatedAt || dayChanged || projectsChanged) fixedRangeUploads.discard(deviceId);
     if (previous?.allTimeProjectsRevision !== record.allTimeProjectsRevision) projectUploads.discard(deviceId);
-    if (statsListeners.size > 0) notifyStatsListeners('ingest');
-    queueStatsBroadcast();
-    try { reportManager.onStatsChanged(); } catch (error) {
-      (logger.error || console.error)('Hub failed to update report snapshot on ingest:', error);
+    const hasBroadcastTarget = !stopping && (sseClients.size > 0 || statsListeners.size > 0);
+    const needSyncCompletion = integrationManager.isSessionCompletionTrackingActive();
+    const needSyncReportRollover = dayChanged && reportManager.getConfig().enabled;
+    if (needSyncCompletion || needSyncReportRollover) {
+      const stats = getStats();
+      try { reportManager.onStatsChanged(stats); } catch (error) {
+        (logger.error || console.error)('Hub failed to update report snapshot on ingest:', error);
+      }
+      if (needSyncCompletion) {
+        try { integrationManager.onStatsSnapshot(stats); } catch (error) {
+          (logger.error || console.error)('Hub failed to observe session completion snapshot:', error);
+        }
+      }
+    } else {
+      reportManager.markStatsDirty({ deferMs: hasBroadcastTarget ? 0 : Math.max(150, Number(broadcastDelayMs) || 0) });
     }
+    queueStatsBroadcast('ingest');
     return withoutFixedRangeObservation(record);
   }
 
@@ -2295,9 +2307,12 @@ function createHub({
     approvalAlertStore.remove(deviceId);
     antigravityManagerStore.removeDevice(deviceId);
     if (existed || hadRanges || hadProjects) {
+      reportManager.markStatsDirty();
       broadcastStats('delete');
-      try { reportManager.onStatsChanged(); } catch (error) {
-        (logger.error || console.error)('Hub failed to update report snapshot on delete:', error);
+      if (reportManager.isStatsDirty?.()) {
+        try { reportManager.onStatsChanged(); } catch (error) {
+          (logger.error || console.error)('Hub failed to update report snapshot on delete:', error);
+        }
       }
     }
   }
@@ -2716,8 +2731,7 @@ function createHub({
         if (sseClients.size === 0) {
           lastSseContentKey = '';
           lastSseStats = null;
-          if (broadcastTimer) clearTimeout(broadcastTimer);
-          broadcastTimer = null;
+          if (statsListeners.size === 0) cancelQueuedBroadcast();
         }
       };
       client.onDrain = () => {
@@ -2934,7 +2948,6 @@ function createHub({
   function stop() {
     if (stopPromise) return stopPromise;
     stopping = true;
-    unsubscribeIntegrationStats();
     conversationRelay.stop();
     approvalAlertStore.stop();
     reportManager.stop();
@@ -2944,8 +2957,7 @@ function createHub({
     const operation = new Promise((resolve, reject) => {
       clearTimeout(persistTimer);
       persistTimer = null;
-      if (broadcastTimer) clearTimeout(broadcastTimer);
-      broadcastTimer = null;
+      cancelQueuedBroadcast();
       for (const client of sseClients) {
         client.cleanup();
         try { client.res.end(); } catch (_) {}

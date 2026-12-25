@@ -2310,6 +2310,7 @@ function createIntegrationManager({
     cancelOpenClawWeixinQr,
     provisionOpenClaw,
     onApprovalAlertCreated,
+    isSessionCompletionTrackingActive: () => !stopped && Boolean(config.openclaw.enabled && config.openclaw.events?.sessionCompleted),
     onStatsSnapshot,
     onReportArchived,
     flush,

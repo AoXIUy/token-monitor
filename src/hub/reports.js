@@ -456,6 +456,9 @@ function createReportManager({
   let snapshotTimer = null;
   /** @type {NodeJS.Timeout | null} */
   let reportTimer = null;
+  let statsDirty = false;
+  /** @type {NodeJS.Timeout | null} */
+  let statsDirtyTimer = null;
   let snapshotDirty = false;
   let reportDirty = false;
   let stopped = false;
@@ -736,6 +739,7 @@ function createReportManager({
    * @param {any} patch
    */
   function setConfig(patch) {
+    if (statsDirty) onStatsChanged();
     const merged = isPlainObject(patch) ? { ...currentConfig, ...patch } : patch;
     currentConfig = normalizeReportConfig(merged);
     writeJsonAtomic(configPath, currentConfig, 2);
@@ -758,10 +762,33 @@ function createReportManager({
     return getConfig();
   }
 
+  function clearStatsDirtyTimer() {
+    if (statsDirtyTimer) {
+      clearTimeout(statsDirtyTimer);
+      statsDirtyTimer = null;
+    }
+  }
+
+  /**
+   * @param {{ deferMs?: number }} [options]
+   */
+  function markStatsDirty({ deferMs = 0 } = {}) {
+    statsDirty = true;
+    if (deferMs > 0 && !stopped && !statsDirtyTimer) {
+      statsDirtyTimer = setTimeout(() => {
+        statsDirtyTimer = null;
+        if (statsDirty && !stopped) onStatsChanged();
+      }, deferMs);
+      if (typeof statsDirtyTimer.unref === 'function') statsDirtyTimer.unref();
+    }
+  }
+
   /**
    * @param {any} [stats]
    */
   function recordIngestSnapshot(stats = getStats()) {
+    statsDirty = false;
+    clearStatsDirtyTimer();
     const refDate = now();
     const todayKey = extractTodayKey(stats, refDate);
     if (!isValidDateKey(todayKey)) return { changed: false, todayKey: '' };
@@ -800,9 +827,12 @@ function createReportManager({
     return { changed, rolledOver, todayKey };
   }
 
-  function onStatsChanged() {
+  /**
+   * @param {any} [stats]
+   */
+  function onStatsChanged(stats) {
     try {
-      return recordIngestSnapshot(getStats());
+      return recordIngestSnapshot(stats === undefined ? getStats() : stats);
     } catch (error) {
       logError(error, 'failed to process stats update');
       return { changed: false, error: error instanceof Error ? error.message : String(error) };
@@ -813,7 +843,7 @@ function createReportManager({
    * @param {{ granularity?: string, limit?: number }} [options]
    */
   function listReports({ granularity, limit = 50 } = {}) {
-    if (snapshotDirty || reportDirty) {
+    if (statsDirty || snapshotDirty || reportDirty) {
       try { flush(); } catch (error) { logError(error, 'failed to flush pending reports before list'); }
     }
     if (granularity !== undefined && granularity !== '') {
@@ -995,7 +1025,7 @@ function createReportManager({
       };
     }
 
-    if (snapshotDirty || reportDirty) {
+    if (statsDirty || snapshotDirty || reportDirty) {
       try { flush(); } catch (error) { logError(error, 'failed to flush pending reports before read'); }
     }
 
@@ -1091,6 +1121,9 @@ function createReportManager({
       ? 'current'
       : String(periodKey).trim();
 
+    if (statsDirty) {
+      onStatsChanged();
+    }
     if (snapshotDirty) {
       try { writeSnapshotsNow(); } catch (error) { logError(error, 'failed to flush snapshots before generation'); }
     }
@@ -1159,6 +1192,10 @@ function createReportManager({
   }
 
   function flush() {
+    clearStatsDirtyTimer();
+    if (statsDirty) {
+      onStatsChanged();
+    }
     if (snapshotTimer) {
       clearTimeout(snapshotTimer);
       snapshotTimer = null;
@@ -1188,6 +1225,8 @@ function createReportManager({
     getConfig,
     getReportsDir: () => resolvedReportsDir,
     setConfig,
+    markStatsDirty,
+    isStatsDirty: () => statsDirty,
     recordIngestSnapshot,
     onStatsChanged,
     listReports,

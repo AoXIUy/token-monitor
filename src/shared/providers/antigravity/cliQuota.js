@@ -105,7 +105,7 @@ function runAgy(command, args, timeout, deps) {
       } else if (error) {
         reject(isCliTimeoutError(error) ? annotateCliTimeout(error) : error);
       } else {
-        resolve(stdout);
+        resolve(args[0] === 'help' ? stdout + (stderr || '') : stdout);
       }
     });
     const inspectChunk = (/** @type {'stdout' | 'stderr'} */ stream, /** @type {Buffer | string} */ chunk) => {
@@ -149,9 +149,17 @@ async function readAntigravityCliQuota(deps = {}) {
   const usageArgs = legacyPrintMode
     ? ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull]
     : ['usage', '--json'];
+  // The usage report has no identity. Ask the same CLI once alongside it.
+  // An older or signed-out CLI can still supply device-scoped quota.
+  const cancel = new AbortController();
+  const signal = deps.signal ? AbortSignal.any([deps.signal, cancel.signal]) : cancel.signal;
   let stdout;
+  let accountEmail;
   try {
-    stdout = await runAgy(command, usageArgs, 20_000, cliDeps);
+    [stdout, accountEmail] = await Promise.all([
+      runAgy(command, usageArgs, 20_000, cliDeps),
+      readLoginEmail(command, { ...cliDeps, signal }).catch(() => null)
+    ]).finally(() => cancel.abort());
   } catch (error) {
     if (!deps.signal?.aborted && /** @type {{ cliAuthRequired?: boolean }} */ (error)?.cliAuthRequired) {
       if (legacyPrintMode) {
@@ -164,9 +172,29 @@ async function readAntigravityCliQuota(deps = {}) {
     }
     throw error;
   }
+  deps.signal?.throwIfAborted();
   const reading = parseCliUsage(stdout);
   if (!reading) throw new Error('Antigravity CLI returned no usable quota');
-  return reading;
+  return accountEmail ? { ...reading, accountEmail } : reading;
 }
 
-module.exports = { readAntigravityCliQuota };
+/** @param {CliDeps} [deps] */
+async function readAntigravityCliEmail(deps = {}) {
+  const env = deps.env || process.env;
+  const command = findAgy(env);
+  if (!command) return null;
+  const cliDeps = { ...deps, env: deps.resolveLimitsCliEnv ? await deps.resolveLimitsCliEnv(env, deps.signal) : env };
+  return readLoginEmail(command, cliDeps);
+}
+
+/** @param {string} command @param {CliDeps} cliDeps */
+async function readLoginEmail(command, cliDeps) {
+  // Never start interactive login on builds without the status flag.
+  const help = await runAgy(command, ['help', 'login'], 3000, cliDeps);
+  if (!/^\s*--status\b/m.test(help)) return null;
+  const status = await runAgy(command, ['login', '--status'], 12000, cliDeps);
+  const match = /^Signed in as ([^@\s]+@[^@\s]+) \(Google OAuth\)\.?$/i.exec(status.trim());
+  return match && match[1].length <= 254 ? match[1].toLowerCase() : null;
+}
+
+module.exports = { findAgy, readAntigravityCliQuota, readAntigravityCliEmail };
