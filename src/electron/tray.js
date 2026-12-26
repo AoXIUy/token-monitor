@@ -406,6 +406,10 @@ function buildTrayMenuTemplate(options = {}) {
       click: callback('onOpenAntigravityManager')
     }] : []),
     { type: 'separator' },
+    ...(state.lightweightAvailable === true ? [{
+      label: t(state.lightweightActive === true ? 'trayMenu.exitLightweightMode' : 'trayMenu.enterLightweightMode'),
+      click: () => callback('onToggleLightweightMode')()
+    }] : []),
     {
       label: t('trayMenu.trayDisplay'),
       submenu: TRAY_CONTENT_MENU_ITEMS.map(([value, labelKey]) => ({
@@ -473,6 +477,7 @@ function createTray({
   onOpenDashboard,
   onOpenAntigravityManager,
   onOpenRecap,
+  onToggleLightweightMode,
   onQuit,
   onRefresh,
   onSetTrayContent,
@@ -502,6 +507,15 @@ function createTray({
     onOpenDashboard,
     onOpenAntigravityManager,
     onOpenRecap,
+    onToggleLightweightMode: () => {
+      try {
+        return typeof onToggleLightweightMode === 'function'
+          ? onToggleLightweightMode()
+          : undefined;
+      } finally {
+        refreshContextMenu();
+      }
+    },
     onQuit,
     onRefresh,
     onSetTrayContent,

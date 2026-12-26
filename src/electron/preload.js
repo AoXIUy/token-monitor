@@ -498,7 +498,9 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     }
   },
   minimize: () => ipcRenderer.send('window:minimize'),
-  close: () => ipcRenderer.send('window:close')
+  close: () => ipcRenderer.send('window:close'),
+  enterLightweightMode: () => ipcRenderer.invoke('window:enterLightweightMode'),
+  exitLightweightMode: () => ipcRenderer.invoke('window:exitLightweightMode')
 });
 
 // Trusted plugin UI shares this renderer. This is routing, not plugin isolation.

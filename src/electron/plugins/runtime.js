@@ -933,6 +933,11 @@ function createPluginRuntime({
         if (['notch', 'edgeDock'].includes(surface)) demand.set(subscriber.webContents.id, surface, effectiveDemand(subscriber.webContents, surface, refs));
       }
     },
+    closePages() {
+      if (disposed) return;
+      pages.closeAll();
+      limits.demand(false);
+    },
     safeMode,
     start() {
       if (disposed) throw new Error('plugin runtime disposed');

@@ -130,6 +130,13 @@ function createPluginPages({ BrowserWindow, ipcMain, nativeTheme, manager, getSe
       win.loadFile(path.join(__dirname, '../renderer/plugins/page.html')).catch(() => { if (!win.isDestroyed()) win.close(); });
     },
     reloadHosts() { for (const record of windows.values()) if (!record.win.isDestroyed()) record.win.webContents.reload(); },
+    closeAll() {
+      for (const record of [...windows.values()]) {
+        if (!record.win.isDestroyed()) record.win.destroy();
+      }
+      windows.clear();
+      onDemand([]);
+    },
     refreshVisibility: syncDemand,
     refresh,
     dispose() {

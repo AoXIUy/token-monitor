@@ -304,6 +304,8 @@ export function createDefaultSettings({ env, platform, getDefaultDeviceId }: Def
     showTrayIcon: true,
     trayMode: false,
     hideAppIcon: false,
+    lightweightMode: false,
+    lightweightStartInBackground: false,
     // Only macOS draws text beside the tray icon. Elsewhere a usage preset would
     // just swap the app icon for the top tool's.
     trayContent: platform === 'darwin' ? 'tokens' : 'icon',

@@ -115,6 +115,7 @@
     container.append(dock, pages);
 
     const main = root.querySelector('.settings-window-group');
+    const lightweight = root.querySelector('.settings-lightweight-group');
     const entries = new Map();
     const helpControllers = [];
     let active = 'main';
@@ -218,6 +219,13 @@
     mainHeader.append(make('span', '', mainSurface.title));
     mainCard.append(mainHeader, main);
     mainPage.append(mainCard);
+    if (lightweight) {
+      const lightweightCard = make('div', 'settings-subgroup settings-page-card display-settings-card');
+      const lightweightHeader = make('div', 'settings-group-header');
+      lightweightHeader.append(make('span', '', 'settings.display.lightweightTitle'));
+      lightweightCard.append(lightweightHeader, lightweight);
+      mainPage.append(lightweightCard);
+    }
     pages.append(mainPage);
     const mainTab = createTile(mainSurface, mainPage);
     entries.set('main', { surface: mainSurface, page: mainPage, tab: mainTab });

@@ -11435,7 +11435,16 @@ html.native-liquid-glass .view-switcher-menu-item { border-radius: 9px; }
   margin-top: 6px;
   margin-bottom: 10px;
 }
-.display-settings .settings-window-group { margin-top: 0; padding-top: 0; border-top: 0; }
+.display-settings .settings-window-group,
+.display-settings .settings-lightweight-group { margin-top: 0; padding-top: 0; border-top: 0; }
+.display-settings .settings-lightweight-group > .settings-item + .settings-item,
+.display-settings .settings-lightweight-group > .display-settings-subblock:not(.hidden) + .settings-item {
+  border-top: 1px solid var(--row-divider);
+}
+.settings-lightweight-action-row .settings-actions {
+  margin-top: 0;
+  flex-shrink: 0;
+}
 .display-settings-dock {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(0, 1fr));

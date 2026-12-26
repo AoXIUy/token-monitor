@@ -1,5 +1,9 @@
 import helpers from '../../shared/limits/providerHelpers.js';
 import trayLayout from '../../shared/trayLayout.js';
+import {
+  normalizeLightweightPreferences,
+  resolveShowTrayIconForLightweightPatch
+} from '../lightweightMode.mts';
 import { normalizeTrayModeSettings } from '../trayModeSettings.mts';
 import { windowBehaviorSelection, normalizeWindowBehaviorSettings } from '../windowBehavior.mts';
 import shortcuts from '../windowShortcut.js';
@@ -7,6 +11,7 @@ import shortcuts from '../windowShortcut.js';
 type Input = Partial<Record<
   | 'windowBehavior' | 'alwaysOnTop' | 'keepAboveTaskbar' | 'windowMaximized' | 'zoomFactor'
   | 'showTrayIcon' | 'trayMode' | 'hideAppIcon' | 'trayContent' | 'trayCustomLayout' | 'showTrayProviderBadge'
+  | 'lightweightMode' | 'lightweightStartInBackground'
   | 'floatingBubbleEnabled' | 'floatingBubbleTrigger' | 'floatingBubbleContent' | 'floatingBubbleCustomLayout'
   | 'windowToggleShortcut', unknown>>;
 
@@ -30,11 +35,17 @@ export function clampZoom(value: unknown) {
 }
 
 function sharedPreferences(current: Input, patch: Input) {
+  const traySettings = normalizeTrayModeSettings({
+    showTrayIcon: resolveShowTrayIconForLightweightPatch(current, patch),
+    trayMode: patch.trayMode ?? current.trayMode,
+    hideAppIcon: patch.hideAppIcon ?? current.hideAppIcon
+  });
   return {
-    ...normalizeTrayModeSettings({
-      showTrayIcon: patch.showTrayIcon ?? current.showTrayIcon,
-      trayMode: patch.trayMode ?? current.trayMode,
-      hideAppIcon: patch.hideAppIcon ?? current.hideAppIcon
+    ...traySettings,
+    ...normalizeLightweightPreferences({
+      showTrayIcon: traySettings.showTrayIcon,
+      lightweightMode: patch.lightweightMode ?? current.lightweightMode,
+      lightweightStartInBackground: patch.lightweightStartInBackground ?? current.lightweightStartInBackground
     }),
     // Maximization belongs to the native window, never to a renderer edit.
     windowMaximized: parseBoolean(current.windowMaximized, false),

@@ -384,6 +384,11 @@ const {
   skipTaskbarForSettings,
   trayToggleAction
 } = require('./trayModeSettings.mts');
+const {
+  shouldAutoEnterLightweightMode,
+  shouldStartInLightweightMode,
+  shouldUseNativeTrayFallbackInLightweight
+} = require('./lightweightMode.mts');
 const { SERVICE_STATUS_PROVIDERS, createServiceStatusClient } = require('./serviceStatus');
 const { createCodexResetForecastClient } = require('./providers/codex/resetForecast');
 const { createUpdateInstallQuitGuard, observeUpdateInstallHandoff } = require('./updateInstallQuit');
@@ -1196,10 +1201,14 @@ let mainWindowReplacementTask = Promise.resolve();
 const MAIN_WINDOW_HIBERNATE_MS = 10 * 60 * 1000;
 const MAIN_WINDOW_HIBERNATE_RETRY_MS = 60 * 1000;
 const MAIN_WINDOW_WAKE_FALLBACK_MS = 800;
+const LIGHTWEIGHT_AUTO_ENTER_DELAY_MS = 250;
 let mainWindowHibernateTimer = null;
 let mainWindowHibernated = false;
 let mainWindowPopoverReveal = null;
 let screenUiSuspended = false;
+let lightweightActive = false;
+let lightweightAutoEnterTimer = null;
+let lightweightGcTimer = null;
 const pendingDockTrims = new Set();
 
 function supportsMainWindowHibernate() {
@@ -1230,6 +1239,7 @@ function quitIfOnlyAuxiliaryWindowsRemain() {
     if (shouldQuitOnWindowClosed({
       quitRequested,
       mainWindowHibernated,
+      lightweightActive: typeof lightweightActive !== 'undefined' && lightweightActive,
       platform: process.platform,
       windows: BaseWindow.getAllWindows(),
       isAuxiliary: canOutliveMainWindow
@@ -1268,6 +1278,183 @@ function trimIdleDockRenderers() {
 function cancelMainWindowHibernate() {
   clearTimeout(mainWindowHibernateTimer);
   mainWindowHibernateTimer = null;
+}
+
+function cancelLightweightAutoEnterTimer() {
+  clearTimeout(lightweightAutoEnterTimer);
+  lightweightAutoEnterTimer = null;
+}
+
+function isLightweightModeEnabled() {
+  return typeof shouldAutoEnterLightweightMode === 'function'
+    ? shouldAutoEnterLightweightMode(settings, { quitRequested })
+    : Boolean(!quitRequested && settings?.showTrayIcon !== false && settings?.lightweightMode === true);
+}
+
+function isLightweightStartEnabled(onboardingShowing = false) {
+  if (typeof shouldStartInLightweightMode === 'function') {
+    return shouldStartInLightweightMode(settings, { onboardingShowing });
+  }
+  return Boolean(
+    !onboardingShowing
+    && settings?.showTrayIcon !== false
+    && settings?.lightweightMode === true
+    && settings?.lightweightStartInBackground === true
+  );
+}
+
+function enterLightweightMode(reason = 'manual') {
+  if (quitRequested) return { ok: false, active: false, reason: 'quitting' };
+  cancelMainWindowHibernate();
+  cancelLightweightAutoEnterTimer();
+  clearTimeout(lightweightGcTimer);
+  lightweightGcTimer = null;
+  if (lightweightActive) {
+    ensureTray();
+    updateTrayDisplay({ wakeRenderer: false });
+    return { ok: true, active: true };
+  }
+  if (!shouldCreateTray(settings)) {
+    settings = { ...settings, showTrayIcon: true };
+    if (typeof saveSettings === 'function') saveSettings();
+  }
+  if (!tray || tray.isDestroyed()) ensureTray();
+  if (!tray || tray.isDestroyed()) return { ok: false, active: false, reason: 'tray_unavailable' };
+
+  lightweightActive = true;
+  if (typeof stopPersistBoundsTimer === 'function') stopPersistBoundsTimer();
+  if (typeof stopFloatingBubbleAutoCollapseTimer === 'function') stopFloatingBubbleAutoCollapseTimer();
+  if (typeof stopTaskbarZOrderKeeper === 'function') stopTaskbarZOrderKeeper();
+  dockSessionExpiry?.cancel?.();
+  mainWindowReplacementEpoch += 1;
+  recentPopoverBlur = null;
+  if (typeof floatingBubbleState === 'object' && floatingBubbleState) {
+    floatingBubbleState.collapsed = false;
+    floatingBubbleState.side = null;
+    floatingBubbleState.pendingExpansion = null;
+    floatingBubbleState.suppressNextCollapse = false;
+  }
+  if (mainWindow && !mainWindow.isDestroyed() && typeof shouldPersistWindowBounds === 'function' && shouldPersistWindowBounds(mainWindow)) {
+    try {
+      const nextBounds = mainWindow.getBounds();
+      if (settings?.trayMode) {
+        const { width, height } = intendedWindowBounds(nextBounds);
+        const prev = settings.windowBounds || {};
+        if (prev.width !== width || prev.height !== height) {
+          settings.windowBounds = { ...prev, width, height };
+          if (typeof saveSettings === 'function') saveSettings();
+        }
+      } else if (typeof persistWindowBounds === 'function') {
+        if (typeof canPositionWindow === 'function' && !canPositionWindow()) {
+          const prev = settings.windowBounds || {};
+          nextBounds.x = prev.x;
+          nextBounds.y = prev.y;
+        }
+        persistWindowBounds(intendedWindowBounds(nextBounds));
+      }
+    } catch (_) {}
+  }
+
+  edgeDockController?.stop?.();
+  if (typeof edgeDockPeriodRead !== 'undefined') edgeDockPeriodRead = null;
+  if (typeof scheduleEdgeDockPeriodRollover === 'function') scheduleEdgeDockPeriodRollover(null);
+  notchController?.stop?.({ preserveSummary: false });
+  limitsHistoryController?.dispose?.();
+
+  if (typeof dashboardWindow !== 'undefined' && dashboardWindow && !dashboardWindow.isDestroyed()) {
+    if (typeof persistDashboardWindowBounds === 'function') {
+      try { persistDashboardWindowBounds(dashboardWindow); } catch (_) {}
+    }
+    const dash = dashboardWindow;
+    dashboardWindow = null;
+    if (typeof dashboardWindowReady !== 'undefined') dashboardWindowReady = false;
+    if (typeof dashboardLiveRatesSent !== 'undefined') dashboardLiveRatesSent = null;
+    if (typeof pendingDashboardWindowBounds !== 'undefined') pendingDashboardWindowBounds = null;
+    dash.destroy();
+  }
+  if (typeof antigravityManagerWindow !== 'undefined' && antigravityManagerWindow && !antigravityManagerWindow.isDestroyed()) {
+    const agWin = antigravityManagerWindow;
+    antigravityManagerWindow = null;
+    if (typeof antigravityManagerWindowReady !== 'undefined') antigravityManagerWindowReady = false;
+    if (typeof antigravityManagerService !== 'undefined') antigravityManagerService?.cancelOAuthLogin?.();
+    agWin.destroy();
+  }
+  if (typeof onboardingController !== 'undefined' && onboardingController?.isOpen?.()) {
+    onboardingController.close();
+  }
+  if (typeof pluginRuntime !== 'undefined') pluginRuntime?.closePages?.();
+
+  hibernateMainWindow();
+  mainWindowChrome = { collapsedFloatingBubble: false, windowsTrayPopover: false };
+  if (typeof updateDesktopLiveRate === 'function') updateDesktopLiveRate();
+  if (typeof syncPluginQuotaSurfaceDemand === 'function') syncPluginQuotaSurfaceDemand();
+  applyMacActivationPolicy({ mainWindowVisible: false });
+  updateTrayDisplay({ wakeRenderer: false });
+  if (typeof idleHeapCollector !== 'undefined' && idleHeapCollector?.run) {
+    lightweightGcTimer = setTimeout(() => {
+      lightweightGcTimer = null;
+      if (lightweightActive && !quitRequested) {
+        void idleHeapCollector?.run?.({ includeRenderers: false });
+      }
+    }, 1500);
+    lightweightGcTimer.unref?.();
+  }
+  console.log(`[window] entered lightweight mode (${reason})`);
+  return { ok: true, active: true };
+}
+
+function exitLightweightMode({ revealMain = true, clickPoint = null, summon = false } = {}) {
+  if (quitRequested || screenUiSuspended) return { ok: false, active: lightweightActive };
+  cancelLightweightAutoEnterTimer();
+  clearTimeout(lightweightGcTimer);
+  lightweightGcTimer = null;
+  const wasActive = lightweightActive;
+  lightweightActive = false;
+  if (wasActive) {
+    syncDockSurfaces();
+    if (typeof updateDesktopLiveRate === 'function') updateDesktopLiveRate();
+    updateTrayDisplay({ wakeRenderer: false });
+    console.log('[window] exited lightweight mode');
+  }
+  if (revealMain) {
+    if (settings?.trayMode) {
+      showPopover(clickPoint, summon);
+    } else {
+      applyMacActivationPolicy({ mainWindowVisible: true });
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        createWindow();
+      } else {
+        focusExistingWindow();
+      }
+      if (summon && mainWindow && !mainWindow.isDestroyed()) {
+        sendMainWindowEvent('window:summoned');
+      }
+    }
+  }
+  return { ok: true, active: false };
+}
+
+function scheduleLightweightAutoEnter(reason = 'popover-hide') {
+  cancelLightweightAutoEnterTimer();
+  if (quitRequested || lightweightActive || !isLightweightModeEnabled()) return;
+  lightweightAutoEnterTimer = setTimeout(() => {
+    lightweightAutoEnterTimer = null;
+    if (quitRequested || lightweightActive || !isLightweightModeEnabled()) return;
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) return;
+    if (hasDependentAppWindow()) return;
+    enterLightweightMode(reason);
+  }, LIGHTWEIGHT_AUTO_ENTER_DELAY_MS);
+  lightweightAutoEnterTimer.unref?.();
+}
+
+function maybeAutoEnterLightweightWhenIdle(reason = 'last-window-closed') {
+  if (quitRequested || lightweightActive || !isLightweightModeEnabled()) return;
+  setImmediate(() => {
+    if (quitRequested || lightweightActive || !isLightweightModeEnabled()) return;
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) return;
+    if (hasDependentAppWindow()) return;
+    enterLightweightMode(reason);
+  });
 }
 
 function releaseRendererSnapshots() {
@@ -1337,6 +1524,12 @@ function canStartInTray() {
 }
 
 function startMainWindow() {
+  const onboardingShowing = typeof onboardingDeferredInitialReveal !== 'undefined' && onboardingDeferredInitialReveal === true;
+  if (isLightweightStartEnabled(onboardingShowing)) {
+    lightweightActive = true;
+    mainWindowHibernated = true;
+    return;
+  }
   if (canStartInTray()) mainWindowHibernated = true;
   else createWindow();
 }
@@ -2276,7 +2469,7 @@ function applyMacActivationPolicy(state = {}) {
     ? state.mainWindowVisible
     : mainWindow && !mainWindow.isDestroyed()
       ? mainWindow.isVisible()
-      : true;
+      : !(typeof lightweightActive !== 'undefined' && lightweightActive);
   const mode = macActivationPolicyMode(settings, { mainWindowVisible });
   if (typeof app.setActivationPolicy === 'function') {
     try { app.setActivationPolicy(mode); } catch (_) {}
@@ -4479,6 +4672,7 @@ function latestStatsMatchCurrentSource() {
 // runs on init, so deferring every one of them would only queue a listener per
 // frame against a slow load and then replay a burst of superseded stats.
 function rendererHiddenStatsNeeded() {
+  if (typeof lightweightActive !== 'undefined' && lightweightActive) return false;
   return rendererNeedsStatsWhileHidden({
     trayContent: settings?.trayContent,
     showTrayIcon: settings?.showTrayIcon !== false,
@@ -4665,6 +4859,10 @@ function desktopQuotaStats(stats) {
 
 function syncPluginQuotaSurfaceDemand() {
   if (!pluginRuntime) return;
+  if (typeof lightweightActive !== 'undefined' && lightweightActive) {
+    pluginRuntime.demandLimits(false, 'desktop.native');
+    return;
+  }
   const trayNeeds = settings?.showTrayIcon !== false && (['limitsAllSessions', 'bars', 'barsSession', 'barsWeekly', 'barsAllSessions'].includes(settings?.trayContent)
     || (settings?.trayContent === 'custom' && trayLayoutApi.usesLimits(settings?.trayCustomLayout)));
   const dockNeeds = edgeDockController?.limitsVisible?.() && (settings.edgeDockItems === null || (settings.edgeDockItems || []).some(item => item.type === 'limit'));
@@ -4689,8 +4887,9 @@ function pluginQuotaChanged() {
 
 function updateTrayDisplay({ wakeRenderer = true } = {}) {
   if (!tray || tray.isDestroyed()) return;
+  const inLightweight = typeof lightweightActive !== 'undefined' && lightweightActive;
   // A tray menu can switch to a live bitmap while the main renderer is asleep.
-  if (mainWindowHibernated && settings?.trayMode && !quitRequested && rendererHiddenStatsNeeded()) {
+  if (mainWindowHibernated && settings?.trayMode && !quitRequested && !inLightweight && rendererHiddenStatsNeeded()) {
     const cached = cachedTrayLayoutIcon();
     if (cached) providerTrayIcons.custom = cached;
     else if (wakeRenderer && !screenUiSuspended) createWindow(undefined, { popoverReveal: { requested: false } });
@@ -4709,19 +4908,22 @@ function updateTrayDisplay({ wakeRenderer = true } = {}) {
     showLimitUsed: settings?.showLimitUsed,
     ...compactOptions
   });
-  const barsImageMode = isBarsTrayIconMode(mode) && !limitText && providerTrayIcons[mode];
+  const nativeLightweightFallback = typeof shouldUseNativeTrayFallbackInLightweight === 'function'
+    ? shouldUseNativeTrayFallbackInLightweight({ lightweightActive: inLightweight, trayContent: mode })
+    : (inLightweight && isGeneratedTrayIconMode(mode));
+  const barsImageMode = isBarsTrayIconMode(mode) && !limitText && providerTrayIcons[mode] && !nativeLightweightFallback;
   // A renderer-generated icon is cached in the main process. Only reuse it
   // while the current stats still have quota text; otherwise it can outlive
   // the provider data that generated it.
   const trayImageMode = (mode === 'limitsAllSessions' && Boolean(limitText) || mode === 'liveTokenRate')
-    && providerTrayIcons[mode];
-  const customImageMode = mode === 'custom' && providerTrayIcons.custom;
+    && providerTrayIcons[mode] && !nativeLightweightFallback;
+  const customImageMode = mode === 'custom' && providerTrayIcons.custom && !nativeLightweightFallback;
   const text = trayImageMode || customImageMode ? '' : limitText;
   // Icon: rendered bars image in bar modes, otherwise the app icon.
   let icon = null;
   if (barsImageMode || trayImageMode || customImageMode) {
     icon = providerTrayIcons[mode];
-  } else {
+  } else if (!nativeLightweightFallback) {
     const usageIconId = pickUsageTrayIconId(visibleStats, mode, Object.keys(providerTrayIcons));
     if (usageIconId) icon = providerTrayIcons[usageIconId];
   }
@@ -5022,6 +5224,11 @@ async function startStatsStream(options = {}) {
 
 function showPopover(clickPoint = null, summon = false) {
   if (!tray || quitRequested || screenUiSuspended) return;
+  if (typeof lightweightActive !== 'undefined' && lightweightActive) {
+    exitLightweightMode({ revealMain: true, clickPoint, summon });
+    return;
+  }
+  if (typeof cancelLightweightAutoEnterTimer === 'function') cancelLightweightAutoEnterTimer();
   if (!mainWindow || mainWindow.isDestroyed()) {
     applyMacActivationPolicy();
     createWindow(undefined, { popoverReveal: { requested: true, clickPoint, summon } });
@@ -5089,7 +5296,12 @@ function hidePopover() {
   if (!win || win.isDestroyed() || !win.isVisible()) return;
   pluginWindowActions.hide(win);
   // macOS can change visibility through hide() without emitting 'hide'.
-  if (!win.isDestroyed() && !win.isVisible()) scheduleMainWindowHibernate(win);
+  if (!win.isDestroyed() && !win.isVisible()) {
+    scheduleMainWindowHibernate(win);
+    if (typeof isLightweightModeEnabled === 'function' && isLightweightModeEnabled()) {
+      scheduleLightweightAutoEnter('popover-hide');
+    }
+  }
 }
 
 function togglePopover(clickPoint = null, wasVisibleAtMouseDown = null, blurMatchedAtMouseDown = false, summon = false) {
@@ -5111,6 +5323,11 @@ function togglePopover(clickPoint = null, wasVisibleAtMouseDown = null, blurMatc
 
 function focusExistingWindow() {
   if (quitRequested || screenUiSuspended) return;
+  if (typeof lightweightActive !== 'undefined' && lightweightActive) {
+    exitLightweightMode({ revealMain: true });
+    return;
+  }
+  if (typeof cancelLightweightAutoEnterTimer === 'function') cancelLightweightAutoEnterTimer();
   if (typeof onboardingController !== 'undefined' && onboardingController?.isOpen()) {
     onboardingController.open();
     return;
@@ -5569,6 +5786,7 @@ function edgeDockShowsLiveRate() {
 }
 
 function desktopLiveRateDemand() {
+  if (typeof lightweightActive !== 'undefined' && lightweightActive) return 'none';
   if (settings?.showLiveTokenRate === true) return 'history';
   if (!edgeDockShowsLiveRate()) return 'none';
   const chart = settings?.edgeDockEnabled !== false
@@ -6000,7 +6218,7 @@ function ensureEdgeDockController() {
 
 function syncDockSurfaces(rendererSettings) {
   dockAppearancePreview = null;
-  if (!settings || screenUiSuspended) return;
+  if (!settings || screenUiSuspended || (typeof lightweightActive !== 'undefined' && lightweightActive)) return;
   const stats = edgeDockStats();
   const visibleStats = stats ? electronPresentationStats(stats) : null;
   updateDesktopLiveRate(edgeDockHasCurrentManualStats() || latestStatsMatchCurrentSource() ? stats : null);
@@ -6081,6 +6299,10 @@ function sendAntigravityAccountsPush() {
 }
 
 function handleWindowToggleShortcut() {
+  if (typeof lightweightActive !== 'undefined' && lightweightActive) {
+    exitLightweightMode({ revealMain: true, summon: true });
+    return;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) {
     if (settings?.trayMode) togglePopover(null, null, false, true);
     else if (mainWindowHibernated) focusExistingWindow();
@@ -6099,12 +6321,21 @@ function handleWindowToggleShortcut() {
   });
   if (action === 'togglePopover') return togglePopover(null, null, false, true);
   if (action === 'expandFloatingBubble') expandFloatingBubble();
-  else if (action === 'hideWindow') pluginWindowActions.hide(mainWindow);
-  else focusExistingWindow();
+  else if (action === 'hideWindow') {
+    if (typeof isLightweightModeEnabled === 'function' && isLightweightModeEnabled() && !hasDependentAppWindow()) {
+      enterLightweightMode('shortcut-hide');
+      return;
+    }
+    pluginWindowActions.hide(mainWindow);
+  } else focusExistingWindow();
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) sendMainWindowEvent('window:summoned');
 }
 
 function handleTrayToggle(clickedTray, clickPoint = null, wasVisibleAtMouseDown = null, blurMatchedAtMouseDown = false, pointerActivation = false) {
+  if (typeof lightweightActive !== 'undefined' && lightweightActive) {
+    exitLightweightMode({ revealMain: true, clickPoint, summon: pointerActivation });
+    return;
+  }
   const action = trayToggleAction(settings);
   if (action === 'togglePopover') {
     if (process.platform === 'win32') {
@@ -6170,7 +6401,7 @@ function setTrayContentFromMenu(value) {
   saveSettings();
   // Switching to a usage title also needs fresh provider marks, even though
   // main can format the text itself.
-  if (process.platform === 'darwin' && mainWindowHibernated && !screenUiSuspended && trayUsagePeriod(next)) {
+  if (process.platform === 'darwin' && mainWindowHibernated && !screenUiSuspended && !(typeof lightweightActive !== 'undefined' && lightweightActive) && trayUsagePeriod(next)) {
     createWindow(undefined, { popoverReveal: { requested: false } });
   }
   updateTrayDisplay();
@@ -6185,6 +6416,9 @@ function setTrayContentFromMenu(value) {
 function setEdgeDockFromMenu(patch = {}) {
   Object.assign(settings, edgeDockMenuPatch(settings, patch));
   saveSettings();
+  if (typeof lightweightActive !== 'undefined' && lightweightActive && patch.edgeDockEnabled === true) {
+    exitLightweightMode({ revealMain: false });
+  }
   // Also re-syncs the dock itself (pushSettingsToRenderer → syncEdgeDock).
   pushSettingsToRenderer();
 }
@@ -6192,6 +6426,9 @@ function setEdgeDockFromMenu(patch = {}) {
 function setNotchFromMenu(patch = {}) {
   Object.assign(settings, notchMenuPatch(patch));
   saveSettings();
+  if (typeof lightweightActive !== 'undefined' && lightweightActive && patch.notchEnabled === true) {
+    exitLightweightMode({ revealMain: false });
+  }
   pushSettingsToRenderer();
 }
 
@@ -6249,7 +6486,9 @@ function applySavedTraySettings(change) {
 }
 
 function setWindowPresentationFromMenu(value) {
-  if (value === 'tray' && settings.trayMode && !pendingWindowChange) return;
+  const inLightweight = typeof lightweightActive !== 'undefined' && lightweightActive;
+  if (value === 'tray' && settings.trayMode && !pendingWindowChange && !inLightweight) return;
+  if (inLightweight) exitLightweightMode({ revealMain: false });
   const previous = settings;
   settings = value === 'tray'
     ? { ...previous, trayMode: true }
@@ -6284,6 +6523,7 @@ function openViewFromTray(viewId) {
 
 function openDashboardFromTray() {
   if (screenUiSuspended) return;
+  if (lightweightActive) exitLightweightMode({ revealMain: false });
   createDashboardWindow();
 }
 
@@ -6295,6 +6535,7 @@ const recapInvite = createRecapInvite({
   getHistorySource: () => `${hubModeGeneration}:${settings?.historyEnabled !== false}`,
   openRecap: () => {
     if (screenUiSuspended) return false;
+    if (lightweightActive) exitLightweightMode({ revealMain: false });
     createDashboardWindow({ playRecap: true });
     return true;
   },
@@ -6405,6 +6646,9 @@ function ensureTray() {
         codexSwitching: codex.switching,
         maskAccountEmails: Boolean(settings?.maskLimitAccountEmails),
         antigravityManagerAvailable: true,
+        lightweightAvailable: true,
+        lightweightActive: Boolean(lightweightActive),
+        lightweightMode: Boolean(settings?.lightweightMode),
         edgeDockSupported: edgeDockSupported(process.platform),
         notchSupported: process.platform === 'darwin',
         notchEnabled: settings?.notchEnabled === true,
@@ -6434,8 +6678,16 @@ function ensureTray() {
     onCancelMouseDown: () => { recentPopoverBlur = null; },
     onOpenView: openViewFromTray,
     onOpenDashboard: openDashboardFromTray,
-    onOpenAntigravityManager: () => { if (!screenUiSuspended) createAntigravityManagerWindow(); },
+    onOpenAntigravityManager: () => {
+      if (screenUiSuspended) return;
+      if (lightweightActive) exitLightweightMode({ revealMain: false });
+      createAntigravityManagerWindow();
+    },
     onOpenRecap: () => { recapInvite.open(); },
+    onToggleLightweightMode: () => {
+      if (lightweightActive) exitLightweightMode({ revealMain: true });
+      else enterLightweightMode('tray-menu');
+    },
     onRefresh: () => { void refreshFromTray(); },
     onSetTrayContent: setTrayContentFromMenu,
     onSetWindowPresentation: setWindowPresentationFromMenu,
@@ -7643,7 +7895,10 @@ function createWindow(boundsOverride, options = {}) {
   attachNativeMaterialVisibility(win, () => nativeMaterialOptions());
   applyNativeMaterial();
   win.on('focus', () => {
-    if (win === mainWindow) cancelMainWindowHibernate();
+    if (win === mainWindow) {
+      cancelMainWindowHibernate();
+      cancelLightweightAutoEnterTimer();
+    }
     stopFloatingBubbleAutoCollapseTimer();
   });
   win.on('blur', () => {
@@ -7681,6 +7936,10 @@ function createWindow(boundsOverride, options = {}) {
       hidePopover();
     } else if (action === 'hideWindow') {
       event.preventDefault();
+      if (isLightweightModeEnabled() && !hasDependentAppWindow()) {
+        enterLightweightMode('window-close');
+        return;
+      }
       pluginWindowActions.hide(win);
       applyMacActivationPolicy({ mainWindowVisible: false });
     }
@@ -7697,7 +7956,12 @@ function createWindow(boundsOverride, options = {}) {
   win.on('restore', () => syncPluginWindowVisibility(win));
   win.on('hide', () => scheduleMainWindowHibernate(win));
   for (const event of ['show', 'restore', 'closed']) {
-    win.on(event, () => { if (win === mainWindow) cancelMainWindowHibernate(); });
+    win.on(event, () => {
+      if (win === mainWindow) {
+        cancelMainWindowHibernate();
+        if (event !== 'closed') cancelLightweightAutoEnterTimer();
+      }
+    });
   }
   const widgetContents = win.webContents;
   if (!options.previousWindow) widgetContents.on('did-finish-load', () => {
@@ -7771,7 +8035,7 @@ function replaceMainWindow(bounds, options = {}) {
   const epoch = ++mainWindowReplacementEpoch;
   let transfer;
   mainWindowReplacementTask = mainWindowReplacementTask.then(async () => {
-    if (epoch !== mainWindowReplacementEpoch || screenUiSuspended) return;
+    if (epoch !== mainWindowReplacementEpoch || screenUiSuspended || (typeof lightweightActive !== 'undefined' && lightweightActive)) return;
     const old = mainWindow;
     if (!old || old.isDestroyed()) return;
     if (process.platform === 'win32') {
@@ -8016,6 +8280,9 @@ function createDashboardWindow({ playRecap = false } = {}) {
       dashboardLiveRatesSent = null;
       pendingDashboardWindowBounds = null;
       updateDesktopLiveRate();
+    }
+    if (typeof maybeAutoEnterLightweightWhenIdle === 'function') {
+      maybeAutoEnterLightweightWhenIdle('dashboard-closed');
     }
     quitIfOnlyAuxiliaryWindowsRemain();
   });
@@ -8374,6 +8641,10 @@ function createAntigravityManagerWindow() {
       antigravityManagerWindowReady = false;
       antigravityManagerService?.cancelOAuthLogin?.();
     }
+    if (typeof maybeAutoEnterLightweightWhenIdle === 'function') {
+      maybeAutoEnterLightweightWhenIdle('antigravity-manager-closed');
+    }
+    quitIfOnlyAuxiliaryWindowsRemain();
   });
   managerWindow.loadFile(path.join(__dirname, 'renderer', 'antigravityManager.html'))
     .catch((error) => discardFailedAntigravityManagerWindow(managerWindow, `load failed: ${error.message}`));
@@ -8431,7 +8702,7 @@ function suspendScreenUi() {
   // Electron emits powerMonitor lock-screen/unlock-screen only on macOS and
   // Windows. Windows keeps its retained BaseWindow path, so suspension is
   // macOS-only; Linux keeps the quiet-period hibernate timer.
-  if (screenUiSuspended || quitRequested || !settings?.trayMode
+  if (screenUiSuspended || lightweightActive || quitRequested || !settings?.trayMode
     || process.platform !== 'darwin' || hasDependentAppWindow()) return;
   screenUiSuspended = true;
   dockSessionExpiry.cancel();
@@ -8448,6 +8719,7 @@ function resumeScreenUi() {
   screenUiSuspended = false;
   notchController?.setLocked(false);
   if (!wasSuspended || quitRequested) return;
+  if (lightweightActive) return;
   syncDockSurfaces();
   // Use cached artwork for this refresh. The normal tray update can wake the
   // main renderer later if its selected artwork requires a fresh bitmap.
@@ -8551,7 +8823,18 @@ app.whenReady().then(() => {
   fs.promises.rm(path.join(sharedDataDir(), 'tokscale'), { recursive: true, force: true })
     .catch((error) => console.log(`[tokscale] removing retired npm downloads failed: ${error.message}`));
   ensureTray();
-  if (settings.trayMode) enterTrayMode();
+  if (lightweightActive) {
+    if (!tray || tray.isDestroyed()) {
+      lightweightActive = false;
+      mainWindowHibernated = false;
+      createWindow();
+    } else {
+      applyMacActivationPolicy({ mainWindowVisible: false });
+      updateTrayDisplay({ wakeRenderer: false });
+    }
+  } else if (settings.trayMode) {
+    enterTrayMode();
+  }
   regenerateTokscalePricing();
   if (widgetRuntimeSupported) ensureMacWidgetDemand();
   startMode();
@@ -9129,6 +9412,9 @@ app.whenReady().then(() => {
     }
     if (proxySettingChanged && !runtimeChange.modeStructural && settings.hubMode === 'client' && !sourceLifecycle.pending) {
       void startStatsStream();
+    }
+    if (typeof isLightweightModeEnabled === 'function' && !isLightweightModeEnabled()) {
+      cancelLightweightAutoEnterTimer();
     }
     applySavedTraySettings(windowChange);
     publishSettingsChange(publication);
@@ -10693,6 +10979,8 @@ app.whenReady().then(() => {
     }
     actionWindowForEvent(BrowserWindow, event, mainWindow)?.close();
   });
+  ipcMain.handle('window:enterLightweightMode', () => enterLightweightMode('settings-button'));
+  ipcMain.handle('window:exitLightweightMode', () => exitLightweightMode({ revealMain: true }));
   ipcMain.handle('dashboard:open', () => {
     if (screenUiSuspended) return false;
     createDashboardWindow();
@@ -11140,6 +11428,10 @@ app.whenReady().then(() => {
   ipcMain.handle('antigravityManager:restoreOriginalDevice', () => ensureAntigravityManagerService().restoreOriginalDevice());
   app.on('activate', () => {
     if (screenUiSuspended) return;
+    if (lightweightActive) {
+      exitLightweightMode({ revealMain: true });
+      return;
+    }
     // A parked history window is not owned by the dock or notch, so the normal
     // activation filter would return 'none' and never reach the wake path.
     if (mainWindowHibernated) {
@@ -11167,7 +11459,12 @@ app.whenReady().then(() => {
       pluginRuntime = createPluginRuntime({
         fetchImpl: electronLimitsFetch(),
         onLimitsChanged: pluginQuotaChanged,
-        onPageWindowClosed: quitIfOnlyAuxiliaryWindowsRemain,
+        onPageWindowClosed: () => {
+          if (typeof maybeAutoEnterLightweightWhenIdle === 'function') {
+            maybeAutoEnterLightweightWhenIdle('plugin-page-closed');
+          }
+          quitIfOnlyAuxiliaryWindowsRemain();
+        },
         getAppSettings: settingsForRenderer,
         electron: { app, BrowserWindow, utilityProcess: require('electron').utilityProcess, Notification, ipcMain, nativeImage, nativeTheme, session, shell, dialog },
         userDataDir: app.getPath('userData'),
@@ -11264,7 +11561,7 @@ app.on('second-instance', () => {
   setImmediate(focusExistingWindow);
 });
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' && !mainWindowHibernated) app.quit();
+  if (process.platform !== 'darwin' && !mainWindowHibernated && !(typeof lightweightActive !== 'undefined' && lightweightActive)) app.quit();
 });
 // Every window shares one renderer, so a crash blanks them all. Main is the
 // source of truth and republishes settings and stats on load, so reload each
@@ -11296,6 +11593,11 @@ app.on('before-quit', () => {
   if (typeof approvalAlertRuntime !== 'undefined') void approvalAlertRuntime.stop();
   quitRequested = true;
   cancelMainWindowHibernate();
+  if (typeof cancelLightweightAutoEnterTimer === 'function') cancelLightweightAutoEnterTimer();
+  if (typeof lightweightGcTimer !== 'undefined') {
+    clearTimeout(lightweightGcTimer);
+    lightweightGcTimer = null;
+  }
   idleHeapCollector?.stop();
   limitsHistoryController?.dispose();
   limitsHistoryStore?.closeSync();

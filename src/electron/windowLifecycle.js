@@ -107,6 +107,7 @@ function activateWindowAction(state = {}) {
  * @param {{
  *   quitRequested?: boolean,
  *   mainWindowHibernated?: boolean,
+ *   lightweightActive?: boolean,
  *   platform?: NodeJS.Platform,
  *   windows?: AppWindow[],
  *   isAuxiliary?: (win: AppWindow) => boolean
@@ -114,7 +115,7 @@ function activateWindowAction(state = {}) {
  * @returns {boolean}
  */
 function shouldQuitOnWindowClosed(state = {}) {
-  if (state.quitRequested === true || state.mainWindowHibernated === true || state.platform === 'darwin') {
+  if (state.quitRequested === true || state.mainWindowHibernated === true || state.lightweightActive === true || state.platform === 'darwin') {
     return false;
   }
   const windows = Array.isArray(state.windows) ? state.windows : [];

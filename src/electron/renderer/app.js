@@ -481,6 +481,10 @@ Object.assign(els, {
   viewBackRow: document.getElementById('viewBackRow'),
   backHomeButton: document.getElementById('backHomeButton'),
   systemGlassInputs: Array.from(document.querySelectorAll('input[name="systemGlassOption"]')),
+  lightweightModeInput: document.getElementById('lightweightModeInput'),
+  lightweightModeOptions: document.getElementById('lightweightModeOptions'),
+  lightweightStartInBackgroundInput: document.getElementById('lightweightStartInBackgroundInput'),
+  enterLightweightModeButton: document.getElementById('enterLightweightModeButton'),
   floatingBubbleOptions: document.getElementById('floatingBubbleOptions'),
   notchFeature: document.getElementById('notchFeature'),
   notchInput: document.getElementById('notchInput'),
@@ -1200,7 +1204,11 @@ function settingsSectionSummary(section) {
   }
   if (section === 'window') {
     const behavior = WINDOW_BEHAVIOR_VALUES.includes(state.settings.windowBehavior) ? state.settings.windowBehavior : 'floating';
-    return t(`settings.windowBehavior.${behavior}`);
+    const parts = [t(`settings.windowBehavior.${behavior}`)];
+    if (state.settings.showTrayIcon !== false && state.settings.lightweightMode === true) {
+      parts.push(t('settings.summary.lightweight'));
+    }
+    return parts.join(' · ');
   }
   if (section === 'appearance') {
     return appearanceSummary();
@@ -12063,6 +12071,12 @@ function syncSettingsForm() {
   if (els.showTrayIconInput) els.showTrayIconInput.checked = showTrayIcon;
   els.trayModeInput.disabled = !showTrayIcon;
   els.trayModeInput.checked = showTrayIcon && Boolean(state.settings.trayMode);
+  const lightweightMode = showTrayIcon && state.settings.lightweightMode === true;
+  if (els.lightweightModeInput) els.lightweightModeInput.checked = lightweightMode;
+  if (els.lightweightStartInBackgroundInput) {
+    els.lightweightStartInBackgroundInput.checked = lightweightMode && state.settings.lightweightStartInBackground === true;
+  }
+  els.lightweightModeOptions?.classList.toggle('hidden', !lightweightMode);
   syncHideAppIconControl(showTrayIcon, els.trayModeInput.checked);
   els.trayContentInput.value = ['tokens', 'cost', 'both', 'tokensMonth', 'costMonth', 'bothMonth', 'tokensAll', 'costAll', 'bothAll', 'limitsAllSessions', 'liveTokenRate', 'bars', 'barsSession', 'barsWeekly', 'barsAllSessions', 'icon', 'custom'].includes(state.settings.trayContent) ? state.settings.trayContent : 'tokens';
   els.trayContentInput.disabled = false;
@@ -19951,14 +19965,57 @@ els.showTrayIconInput?.addEventListener('change', () => {
   els.showTrayProviderBadgeInput.disabled = false;
   els.trayIconOptions?.classList.toggle('hidden', !showTrayIcon);
   els.trayOptions?.classList.toggle('hidden', !showTrayIcon || !els.trayModeInput.checked);
-  if (!showTrayIcon) state.settings.hideAppIcon = false;
+  if (!showTrayIcon) {
+    state.settings.hideAppIcon = false;
+    state.settings.lightweightMode = false;
+    state.settings.lightweightStartInBackground = false;
+    if (els.lightweightModeInput) els.lightweightModeInput.checked = false;
+    if (els.lightweightStartInBackgroundInput) els.lightweightStartInBackgroundInput.checked = false;
+    els.lightweightModeOptions?.classList.toggle('hidden', true);
+  }
   syncHideAppIconControl(showTrayIcon, els.trayModeInput.checked);
   refreshTrayComposers();
   saveSettings({
     showTrayIcon,
     trayMode: showTrayIcon ? els.trayModeInput.checked : false,
-    hideAppIcon: showTrayIcon ? Boolean(state.settings.hideAppIcon) : false
+    hideAppIcon: showTrayIcon ? Boolean(state.settings.hideAppIcon) : false,
+    lightweightMode: showTrayIcon ? Boolean(els.lightweightModeInput?.checked) : false,
+    lightweightStartInBackground: showTrayIcon && Boolean(els.lightweightModeInput?.checked)
+      ? Boolean(els.lightweightStartInBackgroundInput?.checked)
+      : false
   });
+});
+els.lightweightModeInput?.addEventListener('change', () => {
+  const enabled = els.lightweightModeInput.checked;
+  state.settings.lightweightMode = enabled;
+  if (enabled && els.showTrayIconInput && !els.showTrayIconInput.checked) {
+    els.showTrayIconInput.checked = true;
+    state.settings.showTrayIcon = true;
+    els.trayModeInput.disabled = false;
+    els.trayIconOptions?.classList.remove('hidden');
+    syncHideAppIconControl(true, els.trayModeInput.checked);
+  }
+  els.lightweightModeOptions?.classList.toggle('hidden', !enabled);
+  const patch = {
+    lightweightMode: enabled,
+    ...(enabled ? { showTrayIcon: true } : {})
+  };
+  void saveSettings(patch);
+});
+els.lightweightStartInBackgroundInput?.addEventListener('change', () => {
+  const enabled = els.lightweightStartInBackgroundInput.checked;
+  state.settings.lightweightStartInBackground = enabled;
+  void saveSettings({ lightweightStartInBackground: enabled });
+});
+els.enterLightweightModeButton?.addEventListener('click', async () => {
+  const button = els.enterLightweightModeButton;
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  try {
+    await window.tokenMonitor.enterLightweightMode?.();
+  } finally {
+    button.disabled = false;
+  }
 });
 els.trayModeInput.addEventListener('change', () => {
   els.trayOptions?.classList.toggle('hidden', !els.showTrayIconInput?.checked || !els.trayModeInput.checked);
