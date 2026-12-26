@@ -6,228 +6,258 @@
     <title>Antigravity Account Manager</title>
     <link rel="stylesheet" href="styles.css" />
     <link rel="stylesheet" href="antigravityManager.css" />
+    <script src="../../shared/clientCatalog.js"></script>
+    <script src="../../shared/vendorPresentation.js"></script>
+    <script src="themePresets.js"></script>
+    <script src="appearanceBoot.js"></script>
   </head>
   <body>
-    <header class="agm-header">
-      <div class="agm-title-wrap">
-        <span class="agm-title" data-i18n="agManager.title">Antigravity Account Manager</span>
-        <span id="agmIsolatedBadge" class="agm-pill agm-pill-muted" data-i18n="agManager.independentBadge">Standalone · Separated from main collector</span>
-      </div>
-      <div class="agm-header-actions">
-        <button id="agmThemeToggle" class="icon-button" type="button" data-i18n-aria-label="agManager.aria.toggleFlat" aria-label="Toggle flat background">◐</button>
-        <button id="agmMinBtn" class="icon-button" type="button" data-i18n-aria-label="agManager.aria.minimize" aria-label="Minimize">−</button>
-        <button id="agmCloseBtn" class="icon-button" type="button" data-i18n-aria-label="agManager.aria.close" aria-label="Close">×</button>
-      </div>
-    </header>
-
-    <section class="agm-summary-bar">
-      <div id="agmStatsPills" class="agm-stats-pills"></div>
-      <div id="agmRuntimeMeta" class="agm-runtime-meta"></div>
-    </section>
-
-    <section class="agm-toolbar">
-      <div class="agm-toolbar-group">
-        <label class="agm-target-select-wrap">
-          <span class="agm-label" data-i18n="agManager.targetClient">Target</span>
-          <select id="agmTargetClient" class="agm-select" data-i18n-aria-label="agManager.aria.targetClient" aria-label="Switch target client">
-            <option value="auto" data-i18n="agManager.target.auto">Auto detect</option>
-            <option value="classic" data-i18n="agManager.target.classic">Antigravity (Classic)</option>
-            <option value="ide" data-i18n="agManager.target.ide">Antigravity IDE</option>
-            <option value="agy" data-i18n="agManager.target.agy">Antigravity CLI (agy)</option>
-            <option value="acp" data-i18n="agManager.target.acp">IDE Plugin (ACP)</option>
-          </select>
-        </label>
-        <button id="agmSwitchBestBtn" class="agm-btn agm-btn-accent" type="button" data-i18n="agManager.switchBest">Switch Best</button>
-        <div class="agm-autoswitch-wrap" id="agmAutoSwitchWrap">
-          <button id="agmAutoSwitchMenuBtn" class="agm-btn agm-btn-autoswitch" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agmAutoSwitchPopover" data-i18n-aria-label="agManager.aria.autoSwitchMenu" aria-label="Auto-switch settings">
-            <span id="agmAutoSwitchBtnLabel" data-i18n="agManager.autoSwitchBtn">Auto-Switch</span>
-            <span aria-hidden="true">▾</span>
-          </button>
-          <div id="agmAutoSwitchPopover" class="agm-popover align-left hidden" role="dialog" data-i18n-aria-label="agManager.aria.autoSwitchPopover" aria-label="Quota limit auto-switch settings">
-            <div class="agm-popover-title" data-i18n="agManager.autoSwitchTitle">Quota Limit Auto-Switch</div>
-            <label class="agm-toggle-row">
-              <span class="agm-toggle-text">
-                <strong data-i18n="agManager.autoSwitchEnable">Auto-switch on 5h / weekly limit</strong>
-                <small data-i18n="agManager.autoSwitchEnableDesc">When local Antigravity hits a 5-hour or weekly quota limit, refresh the pool and switch to the best eligible account.</small>
-              </span>
-              <input id="agmAutoSwitchEnabledInput" type="checkbox" />
-            </label>
-            <label class="agm-field">
-              <span data-i18n="agManager.selectionMode">Selection strategy</span>
-              <select id="agmSelectionModeSelect" class="agm-select">
-                <option value="auto" data-i18n="agManager.selectionMode.auto">Auto best (quota + tier)</option>
-                <option value="weighted" data-i18n="agManager.selectionMode.weighted">Custom account weights</option>
-              </select>
-            </label>
-            <label class="agm-field">
-              <span data-i18n="agManager.autoSwitchScope">Monitored quota pools</span>
-              <select id="agmAutoSwitchScopeSelect" class="agm-select">
-                <option value="primary" data-i18n="agManager.autoSwitchScope.primary">Primary (Gemini / Claude)</option>
-                <option value="any" data-i18n="agManager.autoSwitchScope.any">Any pool (incl. Argon)</option>
-                <option value="all" data-i18n="agManager.autoSwitchScope.all">All pools exhausted</option>
-              </select>
-            </label>
-            <div class="agm-field-grid agm-field-grid-2">
-              <label class="agm-field">
-                <span data-i18n="agManager.autoSwitchThreshold">Trigger at remaining (%)</span>
-                <input id="agmAutoSwitchThresholdInput" type="number" min="0" max="50" value="0" />
-              </label>
-              <label class="agm-field">
-                <span data-i18n="agManager.autoSwitchCooldown">Cooldown (s)</span>
-                <input id="agmAutoSwitchCooldownInput" type="number" min="30" max="3600" step="10" value="180" />
-              </label>
-            </div>
-            <label class="agm-toggle-row agm-toggle-divider">
-              <span class="agm-toggle-text">
-                <strong data-i18n="agManager.autoResumeEnable">Auto-resume interrupted tasks</strong>
-                <small data-i18n="agManager.autoResumeEnableDesc">Automatically send a continue prompt via agentapi to conversations stopped by quota limits or account switch.</small>
-              </span>
-              <input id="agmAutoResumeEnabledInput" type="checkbox" checked />
-            </label>
-            <label class="agm-field">
-              <span data-i18n="agManager.autoResumePrompt">Resume prompt</span>
-              <input id="agmAutoResumePromptInput" type="text" maxlength="500" value="继续" data-i18n-placeholder="agManager.autoResumePromptPlaceholder" placeholder="Continue" />
-            </label>
-            <div class="agm-history agm-toggle-divider">
-              <div class="agm-history-title" data-i18n="agManager.autoSwitchHistoryTitle">Recent auto-switches</div>
-              <ol id="agmAutoSwitchHistory" class="agm-history-list"></ol>
-            </div>
-          </div>
+    <div id="agmShell" class="agm-shell">
+      <header class="agm-header">
+        <div class="agm-header-brand agm-title-wrap">
+          <span class="agm-brand-mark row-icon row-icon-antigravity" aria-hidden="true"></span>
+          <span class="agm-title" data-i18n="agManager.title">Antigravity Account Manager</span>
+          <span id="agmIsolatedBadge" class="agm-pill agm-pill-muted agm-isolated-pill" data-i18n="agManager.independentBadge">Standalone · Separated from main collector</span>
         </div>
-      </div>
 
-      <div class="agm-toolbar-group agm-toolbar-right">
-        <div class="agm-refresh-split" id="agmRefreshSplit">
-          <button id="agmRefreshNowBtn" class="agm-btn agm-btn-primary" type="button">
-            <span id="agmRefreshNowLabel" data-i18n="agManager.refreshAll">Refresh All</span>
-          </button>
-          <button id="agmCancelRefreshBtn" class="agm-btn agm-btn-danger hidden" type="button" data-i18n="agManager.cancel">Cancel</button>
-          <button id="agmRefreshMenuBtn" class="agm-btn agm-btn-split-arrow" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agmRefreshPopover" data-i18n-aria-label="agManager.aria.refreshMenu" aria-label="Auto-refresh settings">▾</button>
-
-          <div id="agmRefreshPopover" class="agm-popover hidden" role="dialog" data-i18n-aria-label="agManager.aria.refreshPopover" aria-label="Refresh and sync settings">
-            <div class="agm-popover-title" data-i18n="agManager.refreshSettingsTitle">Refresh &amp; Sync Settings</div>
-            <label class="agm-toggle-row">
-              <span class="agm-toggle-text">
-                <strong data-i18n="agManager.startupRefresh">Refresh on startup</strong>
-                <small data-i18n="agManager.startupRefreshDesc">Automatically refresh all accounts once when the app starts (default off).</small>
-              </span>
-              <input id="agmStartupRefreshInput" type="checkbox" />
-            </label>
-            <label class="agm-toggle-row">
-              <span class="agm-toggle-text">
-                <strong data-i18n="agManager.autoRefresh">Background auto-refresh</strong>
-                <small data-i18n="agManager.autoRefreshDesc">Periodically refresh quotas in the background (default off).</small>
-              </span>
-              <input id="agmAutoRefreshInput" type="checkbox" />
-            </label>
-            <div class="agm-field-grid">
-              <label class="agm-field">
-                <span data-i18n="agManager.intervalMinutes">Interval (min)</span>
-                <input id="agmIntervalInput" type="number" min="1" max="1440" value="10" />
-              </label>
-              <label class="agm-field">
-                <span data-i18n="agManager.concurrency">Concurrency</span>
-                <input id="agmConcurrencyInput" type="number" min="1" max="20" value="5" />
-              </label>
-              <label class="agm-field">
-                <span data-i18n="agManager.slideDelay">Slide delay (s)</span>
-                <input id="agmSlideDelayInput" type="number" min="0" max="10" step="0.1" value="0.2" />
-              </label>
-            </div>
-            <label class="agm-toggle-row agm-toggle-divider">
-              <span class="agm-toggle-text">
-                <strong data-i18n="agManager.autoBanProbe">Ban-probe healthy accounts on refresh</strong>
-                <small data-i18n="agManager.autoBanProbeDesc">Run a 6h-cooldown data-plane ban probe during quota refresh (default off; banned accounts still verify on refresh).</small>
-              </span>
-              <input id="agmAutoBanProbeInput" type="checkbox" />
-            </label>
-            <label class="agm-toggle-row agm-toggle-divider">
-              <span class="agm-toggle-text">
-                <strong data-i18n="agManager.syncToHub">Sync to Hub (Android view)</strong>
-                <small data-i18n="agManager.syncToHubDesc">Push sanitized quota snapshots (no tokens) to Node Hub for read-only viewing on Android.</small>
-              </span>
-              <input id="agmSyncToHubInput" type="checkbox" />
-            </label>
-            <label class="agm-field agm-toggle-divider">
-              <span data-i18n="agManager.cliPath">AGY CLI path (optional)</span>
-              <input id="agmCliPathInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="agManager.cliPathPlaceholder" placeholder="Auto-detect (agy)" />
-            </label>
+        <div class="agm-header-center">
+          <div id="agmFilterChips" class="agm-filter-chips seg" role="group" data-i18n-aria-label="agManager.aria.filterAccounts" aria-label="Filter accounts">
+            <button class="agm-chip active" type="button" data-filter="all" aria-pressed="true"><span data-i18n="agManager.filter.all">All</span><span class="agm-chip-count" data-count-for="all"></span></button>
+            <button class="agm-chip" type="button" data-filter="ULTRA" aria-pressed="false"><span>Ultra</span><span class="agm-chip-count" data-count-for="ULTRA"></span></button>
+            <button class="agm-chip" type="button" data-filter="PRO" aria-pressed="false"><span>Pro</span><span class="agm-chip-count" data-count-for="PRO"></span></button>
+            <button class="agm-chip hidden" type="button" data-filter="PLUS" aria-pressed="false"><span>Plus</span><span class="agm-chip-count" data-count-for="PLUS"></span></button>
+            <button class="agm-chip hidden" type="button" data-filter="ENTERPRISE" aria-pressed="false"><span>Enterprise</span><span class="agm-chip-count" data-count-for="ENTERPRISE"></span></button>
+            <button class="agm-chip" type="button" data-filter="FREE" aria-pressed="false"><span>Free</span><span class="agm-chip-count" data-count-for="FREE"></span></button>
+            <button class="agm-chip" type="button" data-filter="abnormal" aria-pressed="false"><span data-i18n="agManager.filter.abnormal">Abnormal</span><span class="agm-chip-count" data-count-for="abnormal"></span></button>
           </div>
         </div>
 
-        <div class="agm-warmup-split" id="agmWarmupSplit">
-          <button id="agmWarmupNowBtn" class="agm-btn agm-btn-warmup" type="button" data-i18n-aria-label="agManager.aria.warmupNow" aria-label="Trigger quota reset cycle">
-            <span id="agmWarmupNowLabel" data-i18n="agManager.warmupAll">Kick Quota</span>
+        <div class="agm-header-actions">
+          <button id="agmHeaderRefreshBtn" class="icon-button refresh-button" type="button" data-i18n-aria-label="agManager.refreshAll" aria-label="Refresh All"><span class="refresh-button-icon" aria-hidden="true"></span><span class="refresh-button-spinner" aria-hidden="true"></span></button>
+          <button id="agmThemeToggle" class="icon-button agm-theme-toggle" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleFlat" aria-label="Toggle flat background"></button>
+          <button id="agmMinBtn" class="icon-button agm-win-btn" type="button" data-i18n-aria-label="agManager.aria.minimize" aria-label="Minimize">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><line x1="2.5" y1="6" x2="9.5" y2="6" /></svg>
           </button>
-          <button id="agmCancelWarmupBtn" class="agm-btn agm-btn-danger hidden" type="button" data-i18n="agManager.cancel">Cancel</button>
+          <button id="agmCloseBtn" class="icon-button agm-win-btn agm-win-close" type="button" data-i18n-aria-label="agManager.aria.close" aria-label="Close">
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><line x1="3" y1="3" x2="9" y2="9" /><line x1="9" y1="3" x2="3" y2="9" /></svg>
+          </button>
         </div>
+      </header>
 
-        <button id="agmOpenImportBtn" class="agm-btn" type="button" data-i18n="agManager.openImport">Import</button>
-        <button id="agmExportBtn" class="agm-btn" type="button" data-i18n="agManager.exportJson">Export JSON</button>
-        <button id="agmRestoreDeviceBtn" class="agm-btn hidden" type="button" data-i18n="agManager.restoreDevice">Restore Device</button>
-      </div>
-    </section>
+      <div id="agmStage" class="agm-stage">
+        <div class="agm-container">
+          <section class="agm-summary-bar">
+            <div id="agmStatsPills" class="agm-stats-pills agm-kpi-strip"></div>
+            <div id="agmRuntimeMeta" class="agm-runtime-meta"></div>
+          </section>
 
-    <section class="agm-filters">
-      <div class="agm-search-wrap">
-        <input id="agmSearchInput" class="agm-search" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="agManager.searchPlaceholder" placeholder="Search by email or name..." data-i18n-aria-label="agManager.aria.searchAccounts" aria-label="Search accounts" />
-      </div>
-      <div id="agmFilterChips" class="agm-filter-chips" role="group" data-i18n-aria-label="agManager.aria.filterAccounts" aria-label="Filter accounts">
-        <button class="agm-chip active" type="button" data-filter="all" aria-pressed="true"><span data-i18n="agManager.filter.all">All</span><span class="agm-chip-count" data-count-for="all"></span></button>
-        <button class="agm-chip" type="button" data-filter="ULTRA" aria-pressed="false"><span>Ultra</span><span class="agm-chip-count" data-count-for="ULTRA"></span></button>
-        <button class="agm-chip" type="button" data-filter="PRO" aria-pressed="false"><span>Pro</span><span class="agm-chip-count" data-count-for="PRO"></span></button>
-        <button class="agm-chip hidden" type="button" data-filter="PLUS" aria-pressed="false"><span>Plus</span><span class="agm-chip-count" data-count-for="PLUS"></span></button>
-        <button class="agm-chip hidden" type="button" data-filter="ENTERPRISE" aria-pressed="false"><span>Enterprise</span><span class="agm-chip-count" data-count-for="ENTERPRISE"></span></button>
-        <button class="agm-chip" type="button" data-filter="FREE" aria-pressed="false"><span>Free</span><span class="agm-chip-count" data-count-for="FREE"></span></button>
-        <button class="agm-chip" type="button" data-filter="abnormal" aria-pressed="false"><span data-i18n="agManager.filter.abnormal">Abnormal</span><span class="agm-chip-count" data-count-for="abnormal"></span></button>
-      </div>
-      <label class="agm-sort-wrap">
-        <span class="agm-label" data-i18n="agManager.sortLabel">Sort</span>
-        <select id="agmSortSelect" class="agm-select" data-i18n-aria-label="agManager.aria.sortAccounts" aria-label="Sort accounts">
-          <option value="default" data-i18n="agManager.sort.default">Pool order</option>
-          <option value="quota" data-i18n="agManager.sort.quota">Most quota left</option>
-          <option value="gemini5h" data-i18n="agManager.sort.gemini5h">Gemini 5h quota</option>
-          <option value="geminiWeekly" data-i18n="agManager.sort.geminiWeekly">Gemini Weekly quota</option>
-          <option value="claude5h" data-i18n="agManager.sort.claude5h">Claude 5h quota</option>
-          <option value="claudeWeekly" data-i18n="agManager.sort.claudeWeekly">Claude Weekly quota</option>
-          <option value="tier" data-i18n="agManager.sort.tier">Plan tier</option>
-          <option value="email" data-i18n="agManager.sort.email">Email (A–Z)</option>
-          <option value="updated" data-i18n="agManager.sort.updated">Recently updated</option>
-        </select>
-      </label>
-      <button id="agmToggleModelsBtn" class="agm-btn agm-toggle-models-btn" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleAllModels" aria-label="Expand or collapse all account models">
-        <span class="agm-toggle-models-chevron" aria-hidden="true">▾</span>
-        <span id="agmToggleModelsLabel" data-i18n="agManager.expandAllModels">Expand all models</span>
-      </button>
-      <button id="agmToggleClaudeBtn" class="agm-btn agm-toggle-claude-btn" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleClaudeQuota" aria-label="Show or hide Claude quota">
-        <span id="agmToggleClaudeLabel" data-i18n="agManager.hideClaudeQuota">Hide Claude</span>
-      </button>
-      <div class="agm-batch-bar">
-        <label class="agm-select-all">
-          <input id="agmSelectAllInput" type="checkbox" />
-          <span data-i18n="agManager.selectAll">Select all</span>
-        </label>
-        <span id="agmSelectedCount" class="agm-pill agm-pill-sm agm-pill-accent hidden" aria-live="polite"></span>
-        <button id="agmClearSelectionBtn" class="agm-btn agm-btn-sm hidden" type="button" data-i18n="agManager.clearSelection">Clear</button>
-        <button id="agmBatchDeleteBtn" class="agm-btn agm-btn-sm agm-btn-danger hidden" type="button" data-i18n="agManager.deleteSelected">Delete selected</button>
-      </div>
-    </section>
+          <section class="agm-control-deck">
+            <div class="agm-toolbar">
+              <div class="agm-toolbar-group">
+                <label class="agm-target-select-wrap">
+                  <span class="agm-label" data-i18n="agManager.targetClient">Target</span>
+                  <select id="agmTargetClient" class="agm-select" data-i18n-aria-label="agManager.aria.targetClient" aria-label="Switch target client">
+                    <option value="auto" data-i18n="agManager.target.auto">Auto detect</option>
+                    <option value="classic" data-i18n="agManager.target.classic">Antigravity (Classic)</option>
+                    <option value="ide" data-i18n="agManager.target.ide">Antigravity IDE</option>
+                    <option value="agy" data-i18n="agManager.target.agy">Antigravity CLI (agy)</option>
+                    <option value="acp" data-i18n="agManager.target.acp">IDE Plugin (ACP)</option>
+                  </select>
+                </label>
+                <button id="agmSwitchBestBtn" class="agm-btn agm-btn-accent" type="button" data-i18n="agManager.switchBest">Switch Best</button>
+                <div class="agm-autoswitch-wrap" id="agmAutoSwitchWrap">
+                  <button id="agmAutoSwitchMenuBtn" class="agm-btn agm-btn-autoswitch" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agmAutoSwitchPopover" data-i18n-aria-label="agManager.aria.autoSwitchMenu" aria-label="Auto-switch settings">
+                    <span class="agm-status-dot" aria-hidden="true"></span>
+                    <span id="agmAutoSwitchBtnLabel" data-i18n="agManager.autoSwitchBtn">Auto-Switch</span>
+                    <span class="agm-chevron" aria-hidden="true"></span>
+                  </button>
+                  <div id="agmAutoSwitchPopover" class="agm-popover align-left hidden" role="dialog" data-i18n-aria-label="agManager.aria.autoSwitchPopover" aria-label="Quota limit auto-switch settings">
+                    <div class="agm-popover-title" data-i18n="agManager.autoSwitchTitle">Quota Limit Auto-Switch</div>
+                    <label class="agm-toggle-row">
+                      <span class="agm-toggle-text">
+                        <strong data-i18n="agManager.autoSwitchEnable">Auto-switch on 5h / weekly limit</strong>
+                        <small data-i18n="agManager.autoSwitchEnableDesc">When local Antigravity hits a 5-hour or weekly quota limit, refresh the pool and switch to the best eligible account.</small>
+                      </span>
+                      <input id="agmAutoSwitchEnabledInput" type="checkbox" />
+                    </label>
+                    <label class="agm-field">
+                      <span data-i18n="agManager.selectionMode">Selection strategy</span>
+                      <select id="agmSelectionModeSelect" class="agm-select">
+                        <option value="auto" data-i18n="agManager.selectionMode.auto">Auto best (quota + tier)</option>
+                        <option value="weighted" data-i18n="agManager.selectionMode.weighted">Custom account weights</option>
+                      </select>
+                    </label>
+                    <label class="agm-field">
+                      <span data-i18n="agManager.autoSwitchScope">Monitored quota pools</span>
+                      <select id="agmAutoSwitchScopeSelect" class="agm-select">
+                        <option value="primary" data-i18n="agManager.autoSwitchScope.primary">Primary (Gemini / Claude)</option>
+                        <option value="any" data-i18n="agManager.autoSwitchScope.any">Any pool (incl. Argon)</option>
+                        <option value="all" data-i18n="agManager.autoSwitchScope.all">All pools exhausted</option>
+                      </select>
+                    </label>
+                    <div class="agm-field-grid agm-field-grid-2">
+                      <label class="agm-field">
+                        <span data-i18n="agManager.autoSwitchThreshold">Trigger at remaining (%)</span>
+                        <input id="agmAutoSwitchThresholdInput" type="number" min="0" max="50" value="0" />
+                      </label>
+                      <label class="agm-field">
+                        <span data-i18n="agManager.autoSwitchCooldown">Cooldown (s)</span>
+                        <input id="agmAutoSwitchCooldownInput" type="number" min="30" max="3600" step="10" value="180" />
+                      </label>
+                    </div>
+                    <label class="agm-toggle-row agm-toggle-divider">
+                      <span class="agm-toggle-text">
+                        <strong data-i18n="agManager.autoResumeEnable">Auto-resume interrupted tasks</strong>
+                        <small data-i18n="agManager.autoResumeEnableDesc">Automatically send a continue prompt via agentapi to conversations stopped by quota limits or account switch.</small>
+                      </span>
+                      <input id="agmAutoResumeEnabledInput" type="checkbox" checked />
+                    </label>
+                    <label class="agm-field">
+                      <span data-i18n="agManager.autoResumePrompt">Resume prompt</span>
+                      <input id="agmAutoResumePromptInput" type="text" maxlength="500" value="继续" data-i18n-placeholder="agManager.autoResumePromptPlaceholder" placeholder="Continue" />
+                    </label>
+                    <div class="agm-history agm-toggle-divider">
+                      <div class="agm-history-title" data-i18n="agManager.autoSwitchHistoryTitle">Recent auto-switches</div>
+                      <ol id="agmAutoSwitchHistory" class="agm-history-list"></ol>
+                    </div>
+                  </div>
+                </div>
+              </div>
 
-    <section id="agmSwitchResultBanner" class="agm-switch-result-banner hidden" role="region" data-i18n-aria-label="agManager.aria.switchResultBanner" aria-label="Account switch status"></section>
-    <div id="agmProgressBar" class="agm-progress-banner hidden" role="status" aria-live="polite"></div>
+              <div class="agm-toolbar-group agm-toolbar-right">
+                <div class="agm-refresh-split" id="agmRefreshSplit">
+                  <button id="agmRefreshNowBtn" class="agm-btn agm-btn-primary" type="button">
+                    <span id="agmRefreshNowLabel" data-i18n="agManager.refreshAll">Refresh All</span>
+                  </button>
+                  <button id="agmCancelRefreshBtn" class="agm-btn agm-btn-danger hidden" type="button" data-i18n="agManager.cancel">Cancel</button>
+                  <button id="agmRefreshMenuBtn" class="agm-btn agm-btn-split-arrow" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="agmRefreshPopover" data-i18n-aria-label="agManager.aria.refreshMenu" aria-label="Auto-refresh settings">
+                    <span class="agm-chevron" aria-hidden="true"></span>
+                  </button>
+
+                  <div id="agmRefreshPopover" class="agm-popover hidden" role="dialog" data-i18n-aria-label="agManager.aria.refreshPopover" aria-label="Refresh and sync settings">
+                    <div class="agm-popover-title" data-i18n="agManager.refreshSettingsTitle">Refresh &amp; Sync Settings</div>
+                    <label class="agm-toggle-row">
+                      <span class="agm-toggle-text">
+                        <strong data-i18n="agManager.startupRefresh">Refresh on startup</strong>
+                        <small data-i18n="agManager.startupRefreshDesc">Automatically refresh all accounts once when the app starts (default off).</small>
+                      </span>
+                      <input id="agmStartupRefreshInput" type="checkbox" />
+                    </label>
+                    <label class="agm-toggle-row">
+                      <span class="agm-toggle-text">
+                        <strong data-i18n="agManager.autoRefresh">Background auto-refresh</strong>
+                        <small data-i18n="agManager.autoRefreshDesc">Periodically refresh quotas in the background (default off).</small>
+                      </span>
+                      <input id="agmAutoRefreshInput" type="checkbox" />
+                    </label>
+                    <div class="agm-field-grid">
+                      <label class="agm-field">
+                        <span data-i18n="agManager.intervalMinutes">Interval (min)</span>
+                        <input id="agmIntervalInput" type="number" min="1" max="1440" value="10" />
+                      </label>
+                      <label class="agm-field">
+                        <span data-i18n="agManager.concurrency">Concurrency</span>
+                        <input id="agmConcurrencyInput" type="number" min="1" max="20" value="5" />
+                      </label>
+                      <label class="agm-field">
+                        <span data-i18n="agManager.slideDelay">Slide delay (s)</span>
+                        <input id="agmSlideDelayInput" type="number" min="0" max="10" step="0.1" value="0.2" />
+                      </label>
+                    </div>
+                    <label class="agm-toggle-row agm-toggle-divider">
+                      <span class="agm-toggle-text">
+                        <strong data-i18n="agManager.autoBanProbe">Ban-probe healthy accounts on refresh</strong>
+                        <small data-i18n="agManager.autoBanProbeDesc">Run a 6h-cooldown data-plane ban probe during quota refresh (default off; banned accounts still verify on refresh).</small>
+                      </span>
+                      <input id="agmAutoBanProbeInput" type="checkbox" />
+                    </label>
+                    <label class="agm-toggle-row agm-toggle-divider">
+                      <span class="agm-toggle-text">
+                        <strong data-i18n="agManager.syncToHub">Sync to Hub (Android view)</strong>
+                        <small data-i18n="agManager.syncToHubDesc">Push sanitized quota snapshots (no tokens) to Node Hub for read-only viewing on Android.</small>
+                      </span>
+                      <input id="agmSyncToHubInput" type="checkbox" />
+                    </label>
+                    <label class="agm-field agm-toggle-divider">
+                      <span data-i18n="agManager.cliPath">AGY CLI path (optional)</span>
+                      <input id="agmCliPathInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="agManager.cliPathPlaceholder" placeholder="Auto-detect (agy)" />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="agm-warmup-split" id="agmWarmupSplit">
+                  <button id="agmWarmupNowBtn" class="agm-btn agm-btn-warmup" type="button" data-i18n-aria-label="agManager.aria.warmupNow" aria-label="Trigger quota reset cycle">
+                    <span id="agmWarmupNowLabel" data-i18n="agManager.warmupAll">Kick Quota</span>
+                  </button>
+                  <button id="agmCancelWarmupBtn" class="agm-btn agm-btn-danger hidden" type="button" data-i18n="agManager.cancel">Cancel</button>
+                </div>
+
+                <button id="agmOpenImportBtn" class="agm-btn agm-btn-import" type="button" data-i18n="agManager.openImport">Import</button>
+                <button id="agmExportBtn" class="agm-btn" type="button" data-i18n="agManager.exportJson">Export JSON</button>
+                <button id="agmRestoreDeviceBtn" class="agm-btn hidden" type="button" data-i18n="agManager.restoreDevice">Restore Device</button>
+              </div>
+            </div>
+
+            <div class="agm-filters">
+              <div class="agm-search-wrap">
+                <input id="agmSearchInput" class="agm-search" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="agManager.searchPlaceholder" placeholder="Search by email or name..." data-i18n-aria-label="agManager.aria.searchAccounts" aria-label="Search accounts" />
+              </div>
+              <label class="agm-sort-wrap">
+                <span class="agm-label" data-i18n="agManager.sortLabel">Sort</span>
+                <select id="agmSortSelect" class="agm-select" data-i18n-aria-label="agManager.aria.sortAccounts" aria-label="Sort accounts">
+                  <option value="default" data-i18n="agManager.sort.default">Pool order</option>
+                  <option value="quota" data-i18n="agManager.sort.quota">Most quota left</option>
+                  <option value="gemini5h" data-i18n="agManager.sort.gemini5h">Gemini 5h quota</option>
+                  <option value="geminiWeekly" data-i18n="agManager.sort.geminiWeekly">Gemini Weekly quota</option>
+                  <option value="claude5h" data-i18n="agManager.sort.claude5h">Claude 5h quota</option>
+                  <option value="claudeWeekly" data-i18n="agManager.sort.claudeWeekly">Claude Weekly quota</option>
+                  <option value="tier" data-i18n="agManager.sort.tier">Plan tier</option>
+                  <option value="email" data-i18n="agManager.sort.email">Email (A–Z)</option>
+                  <option value="updated" data-i18n="agManager.sort.updated">Recently updated</option>
+                </select>
+              </label>
+              <button id="agmToggleModelsBtn" class="agm-btn agm-toggle-models-btn" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleAllModels" aria-label="Expand or collapse all account models">
+                <span class="agm-toggle-models-chevron agm-chevron" aria-hidden="true"></span>
+                <span id="agmToggleModelsLabel" data-i18n="agManager.expandAllModels">Expand all models</span>
+              </button>
+              <button id="agmToggleClaudeBtn" class="agm-btn agm-toggle-claude-btn" type="button" aria-pressed="false" data-i18n-aria-label="agManager.aria.toggleClaudeQuota" aria-label="Show or hide Claude quota">
+                <span id="agmToggleClaudeLabel" data-i18n="agManager.hideClaudeQuota">Hide Claude</span>
+              </button>
+              <div class="agm-batch-bar">
+                <label class="agm-select-all">
+                  <input id="agmSelectAllInput" type="checkbox" />
+                  <span data-i18n="agManager.selectAll">Select all</span>
+                </label>
+                <span id="agmSelectedCount" class="agm-pill agm-pill-sm agm-pill-accent hidden" aria-live="polite"></span>
+                <button id="agmClearSelectionBtn" class="agm-btn agm-btn-sm hidden" type="button" data-i18n="agManager.clearSelection">Clear</button>
+                <button id="agmBatchDeleteBtn" class="agm-btn agm-btn-sm agm-btn-danger hidden" type="button" data-i18n="agManager.deleteSelected">Delete selected</button>
+              </div>
+            </div>
+          </section>
+
+          <section id="agmSwitchResultBanner" class="agm-switch-result-banner hidden" role="region" data-i18n-aria-label="agManager.aria.switchResultBanner" aria-label="Account switch status"></section>
+          <div id="agmProgressBar" class="agm-progress-banner hidden" role="status" aria-live="polite"></div>
+
+          <main id="agmAccountList" class="agm-account-list"></main>
+        </div>
+      </div>
+    </div>
+
     <div id="agmToast" class="agm-toast" popover="manual" role="status" aria-live="polite"></div>
-
-    <main id="agmAccountList" class="agm-account-list"></main>
 
     <dialog id="agmImportDialog" class="agm-dialog" aria-labelledby="agmImportTitle">
       <div class="agm-dialog-head">
         <h2 id="agmImportTitle" data-i18n="agManager.importDialogTitle">Import or Add Accounts</h2>
-        <button id="agmCloseImportDialog" class="icon-button" type="button" data-i18n-aria-label="agManager.aria.close" aria-label="Close">×</button>
+        <button id="agmCloseImportDialog" class="icon-button agm-win-btn agm-win-close" type="button" data-i18n-aria-label="agManager.aria.close" aria-label="Close">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><line x1="3" y1="3" x2="9" y2="9" /><line x1="9" y1="3" x2="3" y2="9" /></svg>
+        </button>
       </div>
-      <div class="agm-dialog-tabs" role="tablist">
-        <button id="agmTabBtnJson" class="agm-dialog-tab active" type="button" role="tab" aria-selected="true" aria-controls="agmImportTabJson" tabindex="0" data-import-tab="json" data-i18n="agManager.tab.json">JSON / Tokens</button>
-        <button id="agmTabBtnDb" class="agm-dialog-tab" type="button" role="tab" aria-selected="false" aria-controls="agmImportTabDb" tabindex="-1" data-import-tab="db" data-i18n="agManager.tab.db">Database / Data Dir</button>
-        <button id="agmTabBtnOauth" class="agm-dialog-tab" type="button" role="tab" aria-selected="false" aria-controls="agmImportTabOauth" tabindex="-1" data-import-tab="oauth" data-i18n="agManager.tab.oauth">Google OAuth</button>
+      <div class="agm-dialog-tabs-wrap">
+        <div class="agm-dialog-tabs seg" role="tablist">
+          <button id="agmTabBtnJson" class="agm-dialog-tab active" type="button" role="tab" aria-selected="true" aria-controls="agmImportTabJson" tabindex="0" data-import-tab="json" data-i18n="agManager.tab.json">JSON / Tokens</button>
+          <button id="agmTabBtnDb" class="agm-dialog-tab" type="button" role="tab" aria-selected="false" aria-controls="agmImportTabDb" tabindex="-1" data-import-tab="db" data-i18n="agManager.tab.db">Database / Data Dir</button>
+          <button id="agmTabBtnOauth" class="agm-dialog-tab" type="button" role="tab" aria-selected="false" aria-controls="agmImportTabOauth" tabindex="-1" data-import-tab="oauth" data-i18n="agManager.tab.oauth">Google OAuth</button>
+        </div>
       </div>
       <div id="agmImportStatus" class="agm-dialog-status hidden" role="status" aria-live="polite"></div>
 
@@ -313,14 +343,14 @@
     <dialog id="agmDeviceDialog" class="agm-dialog" aria-labelledby="agmDeviceTitle">
       <div class="agm-dialog-head">
         <h2 id="agmDeviceTitle" data-i18n="agManager.deviceDialogTitle">Device Fingerprint Binding</h2>
-        <button id="agmCloseDeviceDialog" class="icon-button" type="button" data-i18n-aria-label="agManager.aria.close" aria-label="Close">×</button>
+        <button id="agmCloseDeviceDialog" class="icon-button agm-win-btn agm-win-close" type="button" data-i18n-aria-label="agManager.aria.close" aria-label="Close">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><line x1="3" y1="3" x2="9" y2="9" /><line x1="9" y1="3" x2="3" y2="9" /></svg>
+        </button>
       </div>
       <div id="agmDeviceBody" class="agm-dialog-body"></div>
     </dialog>
 
-    <script src="../../shared/clientCatalog.js"></script>
-    <script src="../../shared/vendorPresentation.js"></script>
-    <script src="themePresets.js"></script>
+    <script src="rowIconMasks.js"></script>
     <script src="i18n.js"></script>
     <script src="../../shared/fontSettings.js"></script>
     <script src="../motionPreference.js"></script>

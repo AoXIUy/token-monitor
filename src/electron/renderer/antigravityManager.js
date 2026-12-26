@@ -59,6 +59,9 @@ const cleanupFns = [];
 
 const els = {
   body: document.body,
+  shell: document.getElementById('agmShell'),
+  stage: document.getElementById('agmStage'),
+  headerRefreshBtn: document.getElementById('agmHeaderRefreshBtn'),
   themeToggle: document.getElementById('agmThemeToggle'),
   minBtn: document.getElementById('agmMinBtn'),
   closeBtn: document.getElementById('agmCloseBtn'),
@@ -99,6 +102,7 @@ const els = {
   exportBtn: document.getElementById('agmExportBtn'),
   restoreDeviceBtn: document.getElementById('agmRestoreDeviceBtn'),
   searchInput: document.getElementById('agmSearchInput'),
+  filterChipsWrap: document.getElementById('agmFilterChips'),
   filterChips: Array.from(document.querySelectorAll('#agmFilterChips .agm-chip')),
   chipCounts: Array.from(document.querySelectorAll('[data-count-for]')),
   sortSelect: document.getElementById('agmSortSelect'),
@@ -118,6 +122,7 @@ const els = {
   importDialog: document.getElementById('agmImportDialog'),
   closeImportDialog: document.getElementById('agmCloseImportDialog'),
   importStatus: document.getElementById('agmImportStatus'),
+  importTabsWrap: document.querySelector('#agmImportDialog .agm-dialog-tabs') || document.querySelector('.agm-dialog-tabs'),
   importTabs: Array.from(document.querySelectorAll('[data-import-tab]')),
   importTabJson: document.getElementById('agmImportTabJson'),
   importTabDb: document.getElementById('agmImportTabDb'),
@@ -206,15 +211,75 @@ function applyAppearance(settings) {
     root.setProperty('--ui-font', fonts.interfaceFont);
     root.setProperty('--display-font', fonts.displayFont);
   }
+  if (fontSettingsApi?.textScaleForSize) {
+    root.setProperty('--ui-text-scale', String(fontSettingsApi.textScaleForSize(settings?.textSize)));
+  }
+  const paletteKey = themePresetsApi?.themePaletteKey
+    ? themePresetsApi.themePaletteKey(settings, nativeMaterialState?.colorScheme)
+    : 'themeColors';
+  const resolvedColors = themePresetsApi?.themePalette
+    ? themePresetsApi.themePalette(settings, paletteKey)
+    : settings?.themeColors;
   if (themePresetsApi?.themeCssVarEntries) {
-    for (const { name, value } of themePresetsApi.themeCssVarEntries(settings?.themeColors)) {
+    for (const { name, value } of themePresetsApi.themeCssVarEntries(resolvedColors)) {
       if (value) root.setProperty(name, value);
       else root.removeProperty(name);
     }
   }
-  const isLight = Boolean(themePresetsApi?.isLightHex?.(settings?.themeColors?.bg));
+  const isLight = Boolean(themePresetsApi?.isLightHex?.(resolvedColors?.bg));
   document.documentElement.classList.toggle('agm-light', isLight);
+  state.flat = settings?.dashboardBackdrop === 'solid'
+    || (settings?.dashboardBackdrop == null && settings?.dashboardFlat === true);
   els.body.classList.toggle('flat', state.flat);
+  els.themeToggle?.classList.toggle('is-active', state.flat);
+  els.themeToggle?.setAttribute('aria-pressed', String(state.flat));
+}
+
+function prefersReducedMotion() {
+  if (motionPreferenceApi?.shouldReduceMotion) {
+    return motionPreferenceApi.shouldReduceMotion(state.settings?.reduceMotion, reducedMotionMedia?.matches);
+  }
+  return Boolean(reducedMotionMedia?.matches);
+}
+
+function syncSegIndicator(container, { animate = true } = {}) {
+  if (!container) return;
+  if (container.classList?.contains('hidden')) {
+    container.querySelector?.(':scope > .seg-indicator')?.classList.remove('is-ready');
+    return;
+  }
+  const active = container.querySelector?.('.agm-chip.active, .agm-dialog-tab.active, .seg-btn.active');
+  let indicator = container.querySelector?.(':scope > .seg-indicator');
+  if (!indicator) {
+    indicator = document.createElement('span');
+    indicator.className = 'seg-indicator';
+    indicator.setAttribute('aria-hidden', 'true');
+    container.prepend(indicator);
+  }
+  container.classList.add('has-indicator');
+  if (!active || active.offsetWidth <= 0) {
+    indicator.classList.remove('is-ready');
+    return;
+  }
+  const width = `${active.offsetWidth}px`;
+  const transform = `translate3d(${active.offsetLeft}px, 0px, 0px)`;
+  if (indicator.classList.contains('is-ready') && indicator.style.width === width && indicator.style.transform === transform) return;
+  const instant = !animate || prefersReducedMotion() || !indicator.classList.contains('is-ready');
+  if (instant) indicator.classList.add('is-instant');
+  indicator.style.width = width;
+  indicator.style.transform = transform;
+  indicator.classList.add('is-ready');
+  if (instant) {
+    void indicator.offsetWidth;
+    indicator.classList.remove('is-instant');
+  }
+}
+
+function syncAllSegIndicators({ animate = true } = {}) {
+  syncSegIndicator(els.filterChipsWrap, { animate });
+  if (els.importDialog?.open) {
+    syncSegIndicator(els.importTabsWrap, { animate });
+  }
 }
 
 function hideToast() {
@@ -552,13 +617,6 @@ function iconMore() {
   ], 12, '', true);
 }
 
-function iconClock() {
-  return makeSvgIcon([
-    ['circle', { cx: 12, cy: 12, r: 9 }],
-    ['polyline', { points: '12 7 12 12 15.5 14' }]
-  ], 10);
-}
-
 function iconGemini() {
   return makeSvgIcon([
     ['path', { d: 'M12 2L14.6 9.4L22 12L14.6 14.6L12 22L9.4 14.6L2 12L9.4 9.4Z' }]
@@ -821,10 +879,23 @@ function renderSummaryAndControls() {
     if (a.hasToken && !a.disabled && !a.banned && !a.validationBlocked) hasSwitchable = true;
   }
 
+  const makeKpiItem = (labelText, value, tone = '') => {
+    const item = document.createElement('div');
+    item.className = `agm-kpi-item${tone ? ` is-${tone}` : ''}`;
+    const valueEl = document.createElement('span');
+    valueEl.className = 'agm-kpi-value';
+    valueEl.textContent = String(value);
+    const labelEl = document.createElement('span');
+    labelEl.className = 'agm-kpi-label';
+    labelEl.textContent = labelText;
+    item.append(valueEl, labelEl);
+    return item;
+  };
   els.statsPills.replaceChildren(
-    makePill(`${t('agManager.statTotal')}: ${counts.total}`),
-    makePill(`${t('agManager.statAvailable')}: ${counts.available}`, 'ok'),
-    ...(counts.lowQuota > 0 ? [makePill(`${t('agManager.statLowQuota')}: ${counts.lowQuota}`, 'danger')] : [])
+    makeKpiItem(t('agManager.statTotal'), counts.total),
+    makeKpiItem(t('agManager.statAvailable'), counts.available, 'ok'),
+    makeKpiItem(t('agManager.statLowQuota'), counts.lowQuota, counts.lowQuota > 0 ? 'danger' : 'muted'),
+    makeKpiItem(t('agManager.filter.abnormal'), counts.abnormal, counts.abnormal > 0 ? 'warn' : 'muted')
   );
 
   const chipCountMap = {
@@ -855,6 +926,9 @@ function renderSummaryAndControls() {
     if (fKey === 'abnormal') {
       chip.classList.toggle('has-alert', counts.abnormal > 0);
     }
+  }
+  if (typeof syncSegIndicator === 'function') {
+    syncSegIndicator(els.filterChipsWrap, { animate: false });
   }
 
   const metaNodes = [];
@@ -978,6 +1052,10 @@ function renderSummaryAndControls() {
   els.refreshNowLabel.textContent = refreshing
     ? t('agManager.refreshing')
     : (selectedCount > 0 ? t('agManager.refreshSelected', { count: selectedCount }) : t('agManager.refreshAll'));
+  if (els.headerRefreshBtn) {
+    els.headerRefreshBtn.disabled = refreshing || accounts.length === 0;
+    els.headerRefreshBtn.classList.toggle('is-refreshing', refreshing);
+  }
   els.cancelRefreshBtn.classList.toggle('hidden', mgr.isRefreshing !== true);
 
   if (els.warmupNowBtn) {
@@ -1406,9 +1484,6 @@ function renderQuotaGridCell({
     cell.setAttribute('aria-label', ariaLabel);
   }
 
-  const top = document.createElement('div');
-  top.className = 'agm-quota-cell-top';
-
   const label = document.createElement('div');
   label.className = 'agm-quota-cell-label';
   if (icon) label.appendChild(icon);
@@ -1419,13 +1494,24 @@ function renderQuotaGridCell({
     titleEl.textContent = labelText;
     label.appendChild(titleEl);
   }
+  if (stateTag) {
+    const tagEl = document.createElement('span');
+    tagEl.className = 'agm-quota-state-tag';
+    tagEl.textContent = stateTag;
+    label.appendChild(tagEl);
+  }
+  cell.appendChild(label);
 
-  const pctEl = document.createElement('span');
-  pctEl.className = `agm-quota-pct${toneCls ? ` ${toneCls}` : ''}`;
-  pctEl.textContent = disabled ? t('agManager.bucketDisabled') : `${clamped}%`;
-
-  top.append(label, pctEl);
-  cell.appendChild(top);
+  const effectiveResetTone = disabled || clamped >= 100 || resetText === '—'
+    ? 'muted'
+    : (clamped <= 15 ? 'low' : resetTone);
+  const reset = document.createElement('span');
+  reset.className = `agm-quota-reset${effectiveResetTone ? ` is-${effectiveResetTone}` : ''}`;
+  const resetVal = document.createElement('span');
+  resetVal.className = 'agm-quota-reset-value';
+  resetVal.textContent = resetText;
+  reset.appendChild(resetVal);
+  cell.appendChild(reset);
 
   if (!disabled) {
     const meter = document.createElement('div');
@@ -1437,29 +1523,11 @@ function renderQuotaGridCell({
     cell.appendChild(meter);
   }
 
-  const foot = document.createElement('div');
-  foot.className = 'agm-quota-cell-foot';
+  const pctEl = document.createElement('span');
+  pctEl.className = `agm-quota-pct${toneCls ? ` ${toneCls}` : ''}`;
+  pctEl.textContent = disabled ? t('agManager.bucketDisabled') : `${clamped}%`;
+  cell.appendChild(pctEl);
 
-  const effectiveResetTone = disabled || clamped >= 100 || resetText === '—'
-    ? 'muted'
-    : (clamped <= 15 ? 'low' : resetTone);
-  const reset = document.createElement('span');
-  reset.className = `agm-quota-reset${effectiveResetTone ? ` is-${effectiveResetTone}` : ''}`;
-  reset.appendChild(iconClock());
-  const resetVal = document.createElement('span');
-  resetVal.className = 'agm-quota-reset-value';
-  resetVal.textContent = resetText;
-  reset.appendChild(resetVal);
-  foot.appendChild(reset);
-
-  if (stateTag) {
-    const tagEl = document.createElement('span');
-    tagEl.className = 'agm-quota-state-tag';
-    tagEl.textContent = stateTag;
-    foot.appendChild(tagEl);
-  }
-
-  cell.appendChild(foot);
   return cell;
 }
 
@@ -2067,7 +2135,6 @@ function renderAccountCard(acc, activeAccounts) {
     const toggleChevron = document.createElement('span');
     toggleChevron.className = 'agm-models-toggle-chevron';
     toggleChevron.setAttribute('aria-hidden', 'true');
-    toggleChevron.textContent = '▾';
     modelsToggleBtn.append(toggleText, toggleChevron);
     modelsToggleBtn.addEventListener('click', (ev) => {
       setAccountModelsExpanded(acc.id, !modelsExpanded);
@@ -2396,12 +2463,17 @@ function positionOpenMoreMenu() {
   const menu = els.accountList?.querySelector('.agm-more-menu');
   if (!menu) return;
   menu.classList.remove('is-below');
+  const stageRect = els.stage?.getBoundingClientRect?.();
   const listRect = els.accountList.getBoundingClientRect();
+  const viewportTop = stageRect ? Math.max(stageRect.top, 0) : Math.max(listRect.top, 0);
+  const viewportBottom = stageRect
+    ? Math.min(stageRect.bottom, window.innerHeight || stageRect.bottom)
+    : Math.min(listRect.bottom, window.innerHeight || listRect.bottom);
   const menuRect = menu.getBoundingClientRect();
-  if (menuRect.top < listRect.top + 4) {
+  if (menuRect.top < viewportTop + 4) {
     const triggerRect = menu.parentElement?.getBoundingClientRect();
-    const spaceBelow = triggerRect ? (listRect.bottom - triggerRect.bottom) : 0;
-    const spaceAbove = triggerRect ? (triggerRect.top - listRect.top) : 0;
+    const spaceBelow = triggerRect ? (viewportBottom - triggerRect.bottom) : 0;
+    const spaceAbove = triggerRect ? (triggerRect.top - viewportTop) : 0;
     if (spaceBelow > spaceAbove) {
       menu.classList.add('is-below');
     }
@@ -2538,6 +2610,7 @@ function clearAccountFilters() {
     c.classList.toggle('active', active);
     c.setAttribute('aria-pressed', String(active));
   }
+  syncSegIndicator(els.filterChipsWrap);
   state.sort = 'default';
   if (els.sortSelect) els.sortSelect.value = 'default';
   renderAccounts();
@@ -2577,6 +2650,10 @@ function openImportModal() {
     resetOAuthManualUi();
   }
   els.importDialog.showModal();
+  syncSegIndicator(els.importTabsWrap, { animate: false });
+  requestAnimationFrame(() => {
+    if (els.importDialog?.open) syncSegIndicator(els.importTabsWrap, { animate: false });
+  });
 }
 
 function openDeviceDialog(acc) {
@@ -2792,6 +2869,7 @@ function setImportTab(target, { focus = false } = {}) {
   els.importTabJson.classList.toggle('hidden', target !== 'json');
   els.importTabDb.classList.toggle('hidden', target !== 'db');
   els.importTabOauth.classList.toggle('hidden', target !== 'oauth');
+  syncSegIndicator(els.importTabsWrap);
 }
 
 function closeRefreshPopover({ restoreFocus = false } = {}) {
@@ -2872,10 +2950,14 @@ async function runImportAction(button, invoke, successText) {
 }
 
 function wireEvents() {
-  els.themeToggle.addEventListener('click', () => {
+  els.themeToggle?.addEventListener('click', () => {
     state.flat = !state.flat;
+    const nextBackdrop = state.flat ? 'solid' : 'inherit';
+    state.settings = { ...(state.settings || {}), dashboardBackdrop: nextBackdrop };
     els.body.classList.toggle('flat', state.flat);
-    window.tokenMonitor.updateSettings?.({ dashboardFlat: state.flat });
+    els.themeToggle.classList.toggle('is-active', state.flat);
+    els.themeToggle.setAttribute('aria-pressed', String(state.flat));
+    window.tokenMonitor.updateSettings?.({ dashboardBackdrop: nextBackdrop });
   });
   els.minBtn.addEventListener('click', () => agmApi().minimize());
   els.closeBtn.addEventListener('click', () => agmApi().close());
@@ -2909,7 +2991,8 @@ function wireEvents() {
     }
   });
 
-  els.refreshNowBtn.addEventListener('click', async () => {
+  const triggerRefresh = async () => {
+    if (state.refreshClickBusy || state.manager?.isRefreshing === true || (state.manager?.accounts || []).length === 0) return;
     state.refreshClickBusy = true;
     renderSummaryAndControls();
     const revBefore = state.stateRevision;
@@ -2929,7 +3012,9 @@ function wireEvents() {
       if (state.stateRevision === revBefore) await loadState();
       else renderAll();
     }
-  });
+  };
+  els.refreshNowBtn.addEventListener('click', triggerRefresh);
+  els.headerRefreshBtn?.addEventListener('click', triggerRefresh);
 
   els.cancelRefreshBtn.addEventListener('click', () => {
     void agmApi().cancelRefresh();
@@ -3064,9 +3149,16 @@ function wireEvents() {
     positionRefreshPopover();
     positionAutoSwitchPopover();
     if (state.openMoreId) positionOpenMoreMenu();
+    syncAllSegIndicators({ animate: false });
   };
   window.addEventListener('resize', onWindowResize);
   registerCleanup(() => window.removeEventListener('resize', onWindowResize));
+
+  const onStageScroll = () => {
+    if (state.openMoreId) positionOpenMoreMenu();
+  };
+  els.stage?.addEventListener('scroll', onStageScroll, { passive: true });
+  registerCleanup(() => els.stage?.removeEventListener('scroll', onStageScroll));
 
   els.autoSwitchEnabledInput.addEventListener('change', () => {
     void persistConfigPatch({ autoSwitchEnabled: els.autoSwitchEnabledInput.checked });
@@ -3179,6 +3271,7 @@ function wireEvents() {
         c.classList.toggle('active', active);
         c.setAttribute('aria-pressed', String(active));
       }
+      syncSegIndicator(els.filterChipsWrap);
       renderAccounts();
     });
   }
@@ -3605,12 +3698,16 @@ async function boot() {
   const settings = fetchedSettings || {};
   state.settings = settings;
   state.locale = i18n.resolveLocale(settings.locale || settings.language, navigator.languages);
-  state.flat = settings.dashboardFlat === true;
+  state.flat = settings.dashboardBackdrop === 'solid'
+    || (settings.dashboardBackdrop == null && settings.dashboardFlat === true);
 
   registerCleanup(window.tokenMonitor.onSettingsPush?.((next) => {
     if (!next) return;
     state.settings = { ...(state.settings || {}), ...next };
-    if ('dashboardFlat' in next) state.flat = next.dashboardFlat === true;
+    if ('dashboardBackdrop' in next || 'dashboardFlat' in next) {
+      state.flat = state.settings.dashboardBackdrop === 'solid'
+        || (state.settings.dashboardBackdrop == null && state.settings.dashboardFlat === true);
+    }
     const nextLocale = i18n.resolveLocale(state.settings.locale || state.settings.language, navigator.languages);
     if (state.locale !== nextLocale) {
       state.locale = nextLocale;
@@ -3618,6 +3715,7 @@ async function boot() {
       renderAll();
     }
     applyAppearance(state.settings);
+    syncAllSegIndicators({ animate: false });
   }));
 
   const onReducedMotionChange = () => applyAppearance(state.settings);
@@ -3664,6 +3762,8 @@ async function boot() {
   wireEvents();
   if (initialManagerState) applyManagerState(initialManagerState);
   else await loadState();
+  syncAllSegIndicators({ animate: false });
+  document.fonts?.ready?.then?.(() => syncAllSegIndicators({ animate: false })).catch(() => {});
   agmApi().windowReady();
 }
 

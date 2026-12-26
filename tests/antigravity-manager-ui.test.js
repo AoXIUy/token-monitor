@@ -1329,3 +1329,474 @@ test('antigravityManager unifies failure messages across all 3 switch entry poin
   assert.equal(findById(bannerEl, 'agmRestorePreviousBtn'), null, 'old restore button must not appear after restore');
   assert.ok(collectText(bannerEl).includes('已恢复原账号（未导入）'));
 });
+
+test('antigravityManager.html loads appearanceBoot, rowIconMasks, and dashboard-twin shell controls', () => {
+  const html = readRenderer('antigravityManager.html');
+  const scripts = [...html.matchAll(/<script\s+src="([^"]+)"/g)].map((m) => m[1]);
+
+  const idxTheme = scripts.indexOf('themePresets.js');
+  const idxBoot = scripts.indexOf('appearanceBoot.js');
+  const idxMasks = scripts.indexOf('rowIconMasks.js');
+  const idxMain = scripts.indexOf('antigravityManager.js');
+
+  assert.ok(idxBoot > idxTheme && idxBoot < idxMain, 'appearanceBoot.js must load after themePresets.js and before antigravityManager.js');
+  assert.ok(idxMasks >= 0 && idxMasks < idxMain, 'rowIconMasks.js must load before antigravityManager.js');
+  assert.equal(fs.existsSync(path.resolve(rendererDir, 'appearanceBoot.js')), true);
+  assert.equal(fs.existsSync(path.resolve(rendererDir, 'rowIconMasks.js')), true);
+
+  assert.match(html, /id="agmShell"/);
+  assert.match(html, /id="agmStage"/);
+  assert.match(html, /id="agmHeaderRefreshBtn"[^>]*data-i18n-aria-label="agManager\.refreshAll"/);
+  assert.match(html, /id="agmFilterChips"[^>]*class="[^"]*\bseg\b[^"]*"/);
+  assert.match(html, /class="[^"]*\bagm-dialog-tabs\b[^"]*\bseg\b[^"]*"/);
+});
+
+test('antigravityManager applyAppearance resolves Follow-System palettes, text scale, dashboardBackdrop, and syncSegIndicator', () => {
+  const js = readRenderer('antigravityManager.js');
+  const themePresets = require('../src/electron/renderer/themePresets');
+  const fontSettings = require('../src/shared/fontSettings');
+  const glassRendering = require('../src/electron/renderer/glassRendering');
+  const motionPreference = require('../src/electron/motionPreference');
+
+  const snippet = extractFunction(js, 'function applyAppearance(', '\nfunction hideToast(');
+
+  function makeClassList(initial = []) {
+    const set = new Set(initial);
+    return {
+      add: (...cls) => cls.forEach((c) => c && set.add(c)),
+      remove: (...cls) => cls.forEach((c) => set.delete(c)),
+      toggle: (c, force) => {
+        const on = force === undefined ? !set.has(c) : Boolean(force);
+        if (on) set.add(c);
+        else set.delete(c);
+        return on;
+      },
+      contains: (c) => set.has(c)
+    };
+  }
+
+  const rootProps = new Map();
+  const rootClasses = makeClassList();
+  const bodyClasses = makeClassList();
+  const toggleClasses = makeClassList();
+  const toggleAttrs = new Map();
+  const docEl = {
+    dataset: {},
+    classList: rootClasses,
+    style: {
+      setProperty: (k, v) => rootProps.set(k, v),
+      removeProperty: (k) => rootProps.delete(k)
+    }
+  };
+  const bodyEl = { classList: bodyClasses };
+  const themeToggleEl = {
+    classList: toggleClasses,
+    setAttribute: (k, v) => toggleAttrs.set(k, v)
+  };
+
+  function makeSegNode(tag, cls = '') {
+    const classes = makeClassList(cls.split(/\s+/).filter(Boolean));
+    const attrs = new Map();
+    const children = [];
+    const node = {
+      tagName: tag.toUpperCase(),
+      style: {},
+      offsetWidth: 0,
+      offsetLeft: 0,
+      classList: classes,
+      children,
+      get className() { return ''; },
+      set className(val) {
+        for (const c of String(val || '').split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      setAttribute: (k, v) => attrs.set(k, v),
+      getAttribute: (k) => attrs.get(k),
+      prepend: (child) => { children.unshift(child); },
+      querySelector: (sel) => {
+        if (sel === ':scope > .seg-indicator') {
+          return children.find((c) => c.classList.contains('seg-indicator')) || null;
+        }
+        if (sel.includes('.agm-chip.active')) {
+          return children.find((c) => (c.classList.contains('agm-chip') || c.classList.contains('agm-dialog-tab')) && c.classList.contains('active')) || null;
+        }
+        return null;
+      }
+    };
+    return node;
+  }
+
+  const ctx = {
+    themePresetsApi: themePresets,
+    fontSettingsApi: fontSettings,
+    glassRenderingApi: {
+      ...glassRendering,
+      applyNativeMaterialClasses: (mat) => glassRendering.applyNativeMaterialClasses(mat, docEl, bodyEl)
+    },
+    motionPreferenceApi: motionPreference,
+    reducedMotionMedia: { matches: false },
+    navigator: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' },
+    nativeMaterialState: { type: 'transparent', colorScheme: 'light', reducedTransparency: false, highContrast: false },
+    state: { flat: false, settings: {} },
+    els: { body: bodyEl, themeToggle: themeToggleEl },
+    document: {
+      documentElement: docEl,
+      body: bodyEl,
+      createElement: (tag) => makeSegNode(tag)
+    }
+  };
+  vm.runInNewContext(snippet, ctx);
+
+  // Follow-System Light resolves light preset (#ffffff) and enables .agm-light
+  ctx.applyAppearance({ textSize: 'larger', dashboardBackdrop: 'solid' });
+  assert.equal(rootClasses.contains('agm-light'), true);
+  assert.equal(rootProps.get('--glass-rgb'), '255, 255, 255');
+  assert.equal(rootProps.get('color-scheme'), 'light');
+  assert.equal(rootProps.get('--ui-text-scale'), '1.1');
+  assert.equal(ctx.state.flat, true);
+  assert.equal(bodyClasses.contains('flat'), true);
+  assert.equal(toggleClasses.contains('is-active'), true);
+  assert.equal(toggleAttrs.get('aria-pressed'), 'true');
+
+  // Follow-System Dark resolves dark preset (#121212) and removes .agm-light
+  ctx.nativeMaterialState = { type: 'transparent', colorScheme: 'dark', reducedTransparency: false, highContrast: false };
+  ctx.applyAppearance({ textSize: 'largest', dashboardBackdrop: 'inherit', dashboardFlat: true });
+  assert.equal(rootClasses.contains('agm-light'), false);
+  assert.equal(rootProps.get('--glass-rgb'), '18, 18, 18');
+  assert.equal(rootProps.has('color-scheme'), false);
+  assert.equal(rootProps.get('--ui-text-scale'), '1.2');
+  assert.equal(ctx.state.flat, false, 'explicit dashboardBackdrop=inherit must override legacy dashboardFlat');
+  assert.equal(bodyClasses.contains('flat'), false);
+  assert.equal(toggleClasses.contains('is-active'), false);
+  assert.equal(toggleAttrs.get('aria-pressed'), 'false');
+
+  // Manual themeColors with macGlassFollowSystem=false + legacy dashboardFlat fallback
+  ctx.applyAppearance({
+    macGlassFollowSystem: false,
+    themeColors: { bg: '#ffffff', text: '#1f1e1c' },
+    textSize: 'standard',
+    dashboardFlat: true
+  });
+  assert.equal(rootClasses.contains('agm-light'), true);
+  assert.equal(rootProps.get('--glass-rgb'), '255, 255, 255');
+  assert.equal(rootProps.get('--ui-text-scale'), '1');
+  assert.equal(ctx.state.flat, true, 'legacy dashboardFlat=true must still work when dashboardBackdrop is unset');
+  assert.equal(bodyClasses.contains('flat'), true);
+  assert.equal(toggleClasses.contains('is-active'), true);
+  assert.equal(toggleAttrs.get('aria-pressed'), 'true');
+
+  // syncSegIndicator prepends .seg-indicator and positions it over the active chip
+  const seg = makeSegNode('div', 'agm-filter-chips seg');
+  const activeChip = makeSegNode('button', 'agm-chip active');
+  activeChip.offsetWidth = 64;
+  activeChip.offsetLeft = 48;
+  seg.children.push(activeChip);
+  ctx.syncSegIndicator(seg, { animate: false });
+  assert.equal(seg.classList.contains('has-indicator'), true);
+  const indicator = seg.children[0];
+  assert.equal(indicator.classList.contains('seg-indicator'), true);
+  assert.equal(indicator.getAttribute('aria-hidden'), 'true');
+  assert.equal(indicator.classList.contains('is-ready'), true);
+  assert.equal(indicator.classList.contains('is-instant'), false);
+  assert.equal(indicator.style.width, '64px');
+  assert.equal(indicator.style.transform, 'translate3d(48px, 0px, 0px)');
+
+  // Source wiring invariants
+  assert.match(js, /updateSettings\?\.\(\{\s*dashboardBackdrop:\s*nextBackdrop\s*\}\)/);
+  assert.doesNotMatch(js, /updateSettings\?\.\(\{\s*dashboardFlat:/);
+  assert.match(js, /headerRefreshBtn:\s*document\.getElementById\('agmHeaderRefreshBtn'\)/);
+  assert.match(js, /els\.headerRefreshBtn\?\.addEventListener\('click',\s*triggerRefresh\)/);
+  assert.match(js, /stage:\s*document\.getElementById\('agmStage'\)/);
+  assert.match(js, /els\.stage\?\.getBoundingClientRect/);
+  assert.doesNotMatch(js, /function iconClock\(/);
+  assert.doesNotMatch(js, /toggleChevron\.textContent\s*=\s*['"]▾['"]/);
+});
+
+test('antigravityManager emits 4 KPI cells, header refresh state, and flat 4-column subgrid quota cells', () => {
+  const js = readRenderer('antigravityManager.js');
+
+  function makeDomNode(tag) {
+    const classes = new Set();
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      textContent: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      dataset: {},
+      style: {},
+      children: [],
+      get className() { return [...classes].join(' '); },
+      set className(val) {
+        classes.clear();
+        for (const c of String(val || '').split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      classList: {
+        add: (...c) => c.forEach((x) => x && classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, on) => {
+          const next = on === undefined ? !classes.has(c) : Boolean(on);
+          if (next) classes.add(c);
+          else classes.delete(c);
+          return next;
+        },
+        contains: (c) => classes.has(c)
+      },
+      setAttribute: (k, v) => attrs.set(k, v),
+      getAttribute: (k) => attrs.get(k),
+      appendChild(child) { this.children.push(child); return child; },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = [...nodes]; }
+    };
+    return node;
+  }
+
+  // 1. Verify renderSummaryAndControls emits 4 .agm-kpi-item cells & syncs headerRefreshBtn
+  const summarySnippet = [
+    extractFunction(js, 'function isAbnormalAccount(', '\nfunction filteredAccounts('),
+    extractFunction(js, 'function filteredAccounts(', '\nconst SVG_NS'),
+    extractFunction(js, 'function renderSummaryAndControls(', '\nfunction renderAutoSwitchHistory(')
+  ].join('\n');
+
+  const statsPills = makeDomNode('div');
+  const headerRefreshBtn = makeDomNode('button');
+  const summaryCtx = {
+    document: { activeElement: null, createElement: (tag) => makeDomNode(tag) },
+    state: {
+      locale: 'en',
+      search: '',
+      filter: 'all',
+      sort: 'default',
+      selectedIds: new Set(),
+      refreshClickBusy: false,
+      switchBestBusy: false,
+      switchingId: '',
+      reverifyBusy: false,
+      restoreBusy: false,
+      batchDeleteConfirm: false,
+      lastAutoSwitchSeenAt: 0,
+      manager: {
+        isRefreshing: true,
+        isWarming: false,
+        config: {},
+        activeAccounts: {},
+        accounts: [
+          { id: 'a1', email: 'ok@example.test', subscriptionTier: 'ULTRA', hasToken: true, quota: { groups: [{ buckets: [{ remainingFraction: 0.8 }] }] } },
+          { id: 'a2', email: 'low@example.test', subscriptionTier: 'PRO', hasToken: true, quota: { groups: [{ buckets: [{ remainingFraction: 0.1 }] }] } },
+          { id: 'a3', email: 'bad@example.test', subscriptionTier: 'FREE', hasToken: true, banned: true, quota: { groups: [] } }
+        ]
+      }
+    },
+    els: {
+      statsPills,
+      runtimeMeta: makeDomNode('div'),
+      filterChips: [],
+      chipCounts: [],
+      targetClient: makeDomNode('select'),
+      autoSwitchMenuBtn: makeDomNode('button'),
+      autoSwitchBtnLabel: makeDomNode('span'),
+      autoSwitchEnabledInput: makeDomNode('input'),
+      selectionModeSelect: makeDomNode('select'),
+      autoSwitchScopeSelect: makeDomNode('select'),
+      autoSwitchThresholdInput: makeDomNode('input'),
+      autoSwitchCooldownInput: makeDomNode('input'),
+      autoResumeEnabledInput: makeDomNode('input'),
+      autoResumePromptInput: makeDomNode('input'),
+      startupRefreshInput: makeDomNode('input'),
+      autoRefreshInput: makeDomNode('input'),
+      intervalInput: makeDomNode('input'),
+      concurrencyInput: makeDomNode('input'),
+      slideDelayInput: makeDomNode('input'),
+      autoBanProbeInput: makeDomNode('input'),
+      syncToHubInput: makeDomNode('input'),
+      cliPathInput: makeDomNode('input'),
+      restoreDeviceBtn: makeDomNode('button'),
+      refreshNowBtn: makeDomNode('button'),
+      refreshNowLabel: makeDomNode('span'),
+      headerRefreshBtn,
+      cancelRefreshBtn: makeDomNode('button'),
+      warmupNowBtn: makeDomNode('button'),
+      warmupNowLabel: makeDomNode('span'),
+      cancelWarmupBtn: makeDomNode('button'),
+      warmupSplit: makeDomNode('div'),
+      toggleClaudeBtn: makeDomNode('button'),
+      toggleClaudeLabel: makeDomNode('span'),
+      switchBestBtn: makeDomNode('button'),
+      exportBtn: makeDomNode('button'),
+      selectedCount: makeDomNode('span'),
+      clearSelectionBtn: makeDomNode('button'),
+      batchDeleteBtn: makeDomNode('button')
+    },
+    t: (k) => k,
+    formatInconsistentCredentialTargets: () => '',
+    formatSwitchFailureMessage: () => '',
+    formatSlotLabel: (s) => s,
+    renderAutoSwitchHistory: () => {},
+    renderSwitchResultBanner: () => {},
+    isAnyWarmupInFlight: () => false,
+    isAnySwitchInFlight: () => false,
+    showToast: () => {}
+  };
+  vm.runInNewContext(summarySnippet, summaryCtx);
+  summaryCtx.renderSummaryAndControls();
+
+  assert.equal(statsPills.children.length, 4);
+  const kpis = statsPills.children.map((item) => ({
+    className: item.className,
+    value: item.children[0]?.textContent,
+    valueClass: item.children[0]?.className,
+    label: item.children[1]?.textContent,
+    labelClass: item.children[1]?.className
+  }));
+  assert.deepEqual(kpis, [
+    { className: 'agm-kpi-item', value: '3', valueClass: 'agm-kpi-value', label: 'agManager.statTotal', labelClass: 'agm-kpi-label' },
+    { className: 'agm-kpi-item is-ok', value: '2', valueClass: 'agm-kpi-value', label: 'agManager.statAvailable', labelClass: 'agm-kpi-label' },
+    { className: 'agm-kpi-item is-danger', value: '1', valueClass: 'agm-kpi-value', label: 'agManager.statLowQuota', labelClass: 'agm-kpi-label' },
+    { className: 'agm-kpi-item is-warn', value: '1', valueClass: 'agm-kpi-value', label: 'agManager.filter.abnormal', labelClass: 'agm-kpi-label' }
+  ]);
+  assert.equal(headerRefreshBtn.disabled, true);
+  assert.equal(headerRefreshBtn.classList.contains('is-refreshing'), true);
+
+  // Zero lowQuota and abnormal switch to muted tone, and idle state clears headerRefreshBtn
+  summaryCtx.state.manager.isRefreshing = false;
+  summaryCtx.state.manager.accounts = [summaryCtx.state.manager.accounts[0]];
+  summaryCtx.renderSummaryAndControls();
+  assert.equal(statsPills.children[2].className, 'agm-kpi-item is-muted');
+  assert.equal(statsPills.children[3].className, 'agm-kpi-item is-muted');
+  assert.equal(headerRefreshBtn.disabled, false);
+  assert.equal(headerRefreshBtn.classList.contains('is-refreshing'), false);
+
+  // 2. Verify renderQuotaGridCell emits flat 4-column subgrid children without iconClock
+  const quotaSnippet = [
+    extractFunction(js, 'function pctToneClass(', '\nfunction renderQuotaGridCell('),
+    extractFunction(js, 'function renderQuotaGridCell(', '\nfunction renderQuotaGroups(')
+  ].join('\n');
+  const quotaCtx = {
+    document: { createElement: (tag) => makeDomNode(tag) },
+    t: (k) => k
+  };
+  vm.runInNewContext(quotaSnippet, quotaCtx);
+
+  const cell = quotaCtx.renderQuotaGridCell({
+    periodLabel: '5h',
+    resetText: '3h 20m',
+    resetIso: '2026-12-26T15:20:00Z',
+    resetTone: '5h',
+    pct: 42,
+    stateTag: 'Paused',
+    superseded: true,
+    ariaBase: 'Gemini 5h: 42%'
+  });
+  assert.equal(cell.dataset.resetIso, '2026-12-26T15:20:00Z');
+  assert.equal(cell.dataset.ariaBase, 'Gemini 5h: 42%');
+  assert.equal(cell.getAttribute('aria-label'), 'Gemini 5h: 42% (3h 20m)');
+  assert.equal(cell.children.length, 4, 'enabled quota cell must emit 4 direct subgrid children');
+  assert.equal(cell.children[0].className, 'agm-quota-cell-label');
+  assert.deepEqual(cell.children[0].children.map((n) => n.className), ['agm-quota-cell-title', 'agm-quota-state-tag']);
+  assert.equal(cell.children[1].className, 'agm-quota-reset is-5h');
+  assert.deepEqual(cell.children[1].children.map((n) => n.className), ['agm-quota-reset-value']);
+  assert.equal(cell.children[1].children[0].textContent, '3h 20m');
+  assert.equal(cell.children[2].className, 'agm-meter');
+  assert.equal(cell.children[2].children[0].className, 'agm-meter-fill is-warn');
+  assert.equal(cell.children[2].children[0].style.width, '42%');
+  assert.equal(cell.children[3].className, 'agm-quota-pct is-warn');
+  assert.equal(cell.children[3].textContent, '42%');
+
+  const disabledCell = quotaCtx.renderQuotaGridCell({
+    periodLabel: 'Weekly',
+    resetText: '—',
+    disabled: true
+  });
+  assert.equal(disabledCell.children.length, 3, 'disabled quota cell omits .agm-meter');
+  assert.deepEqual(
+    disabledCell.children.map((n) => n.className),
+    ['agm-quota-cell-label', 'agm-quota-reset is-muted', 'agm-quota-pct is-disabled']
+  );
+});
+
+test('main.js gives antigravityManagerWindow zoom and dashboard backdrop parity', () => {
+  const { EventEmitter } = require('node:events');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'electron', 'main.js'), 'utf8');
+
+  // 1. setZoomFactor, settings:update, appearance:preview, and applyNativeMaterial include antigravityManagerWindow
+  const setZoomSrc = main.slice(main.indexOf('function setZoomFactor('), main.indexOf('function adjustZoom('));
+  const agmZoomMatches = setZoomSrc.match(/applyZoomFactor\(antigravityManagerWindow\)/g) || [];
+  assert.equal(agmZoomMatches.length, 2, 'setZoomFactor must update antigravityManagerWindow in both preview-reset and save branches');
+
+  const applyMatSrc = main.slice(main.indexOf('function applyNativeMaterial('), main.indexOf('function withHistoryPreview('));
+  assert.match(applyMatSrc, /if \(agWindow\) syncDashboardWindowsBackdrop\(agWindow, source\);/);
+  assert.doesNotMatch(applyMatSrc, /if \(agWindow\) syncWindowsBackdrop\(agWindow/);
+
+  const settingsStart = main.indexOf("ipcMain.handle('settings:update'");
+  const previewStart = main.indexOf("ipcMain.handle('appearance:preview'", settingsStart);
+  const previewEnd = main.indexOf("ipcMain.on('window:viewState'", previewStart);
+  assert.match(main.slice(settingsStart, previewStart), /applyZoomFactor\(antigravityManagerWindow\)/);
+  assert.match(main.slice(previewStart, previewEnd), /applyZoomFactor\(antigravityManagerWindow,\s*zoomFactor\)/);
+
+  // 2. Execute createAntigravityManagerWindow in VM to verify zoomFactor, did-finish-load, before-input-event, and syncDashboardWindowsBackdrop
+  const createStart = main.indexOf('function createAntigravityManagerWindow(');
+  const createEnd = main.indexOf('\nconst approvalAlertRuntime =', createStart);
+  assert.ok(createStart >= 0 && createEnd > createStart);
+  const createSrc = main.slice(createStart, createEnd);
+
+  const zoomApplies = [];
+  const shortcutCalls = [];
+  const dashboardBackdropCalls = [];
+  const rawBackdropCalls = [];
+
+  class MockWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.webContents = new EventEmitter();
+      this.webContents.setWindowOpenHandler = () => {};
+    }
+    isDestroyed() { return false; }
+    loadFile() { return Promise.resolve(); }
+  }
+
+  const ctx = vm.createContext({
+    antigravityManagerWindow: null,
+    antigravityManagerWindowReady: false,
+    antigravityManagerService: null,
+    settings: { zoomFactor: 1.25, dashboardBackdrop: 'solid' },
+    previewZoomFactor: null,
+    process: { platform: 'win32' },
+    path,
+    __dirname: path.join(__dirname, '..', 'src', 'electron'),
+    BrowserWindow: MockWindow,
+    ensureAntigravityManagerService: () => {},
+    showDashboardWindow: () => {},
+    appWindowIcon: () => ({}),
+    clampZoom: (v) => Number(v || 1),
+    applyZoomFactor: (win, z) => zoomApplies.push([win, z]),
+    handleZoomShortcut: (ev, input, win) => shortcutCalls.push([ev, input, win]),
+    applyWindowsChrome: () => {},
+    suppressLinuxSystemContextMenu: () => {},
+    syncDashboardWindowsBackdrop: (win) => dashboardBackdropCalls.push(win),
+    syncWindowsBackdrop: (win) => rawBackdropCalls.push(win),
+    attachNativeMaterialVisibility: () => {},
+    syncNativeMaterialVisibility: () => {},
+    nativeMaterialOptions: () => ({}),
+    isAllowedExternalUrl: () => false,
+    shell: { openExternal: () => {} },
+    discardFailedAntigravityManagerWindow: () => {}
+  });
+  vm.runInContext(createSrc, ctx);
+
+  const win = ctx.createAntigravityManagerWindow();
+  assert.equal(win.options.webPreferences.zoomFactor, 1.25);
+  assert.equal(dashboardBackdropCalls.length, 1);
+  assert.equal(dashboardBackdropCalls[0], win);
+  assert.equal(rawBackdropCalls.length, 0);
+
+  win.webContents.emit('did-finish-load');
+  assert.equal(zoomApplies.length, 1);
+  assert.deepEqual(zoomApplies[0], [win, 1.25]);
+
+  const fakeEvent = {};
+  const fakeInput = { type: 'keyDown', key: '=', control: true };
+  win.webContents.emit('before-input-event', fakeEvent, fakeInput);
+  assert.equal(shortcutCalls.length, 1);
+  assert.deepEqual(shortcutCalls[0], [fakeEvent, fakeInput, win]);
+});

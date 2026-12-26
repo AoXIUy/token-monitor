@@ -1806,6 +1806,7 @@ function setZoomFactor(value) {
     previewZoomFactor = null;
     applyZoomFactor();
     applyZoomFactor(dashboardWindow);
+    applyZoomFactor(antigravityManagerWindow);
     pushSettingsToRenderer();
     return;
   }
@@ -1814,6 +1815,7 @@ function setZoomFactor(value) {
   saveSettings();
   applyZoomFactor();
   applyZoomFactor(dashboardWindow);
+  applyZoomFactor(antigravityManagerWindow);
   pushSettingsToRenderer();
   if (notchController?.isRunning()) {
     const stats = edgeDockStats();
@@ -2428,7 +2430,7 @@ function applyNativeMaterial(source = (typeof settingsWithOnboardingPreview === 
   const previousFallback = windowsBackdropFallback(mainWindow);
   syncWindowsBackdrop(mainWindow, windowsMaterial);
   syncDashboardWindowsBackdrop(dashboardWindow, source);
-  if (agWindow) syncWindowsBackdrop(agWindow, windowsMaterial);
+  if (agWindow) syncDashboardWindowsBackdrop(agWindow, source);
   limitsHistoryController?.syncMaterial();
   return previousBackdrop !== windowsAppliedBackdrop(mainWindow) || previousFallback !== windowsBackdropFallback(mainWindow);
 }
@@ -8337,15 +8339,18 @@ function createAntigravityManagerWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      zoomFactor: clampZoom(previewZoomFactor ?? settings.zoomFactor)
     }
   };
   const managerWindow = new BrowserWindow(windowOptions);
   antigravityManagerWindow = managerWindow;
   antigravityManagerWindowReady = false;
+  managerWindow.webContents.once('did-finish-load', () => applyZoomFactor(managerWindow, previewZoomFactor ?? settings.zoomFactor));
+  managerWindow.webContents.on('before-input-event', (event, input) => handleZoomShortcut(event, input, managerWindow));
   applyWindowsChrome(managerWindow, { round: true });
   suppressLinuxSystemContextMenu(managerWindow);
-  syncWindowsBackdrop(managerWindow, { enabled: nativeBlurEnabled() });
+  syncDashboardWindowsBackdrop(managerWindow);
   attachNativeMaterialVisibility(managerWindow, () => nativeMaterialOptions(settings, true));
   syncNativeMaterialVisibility(managerWindow, nativeMaterialOptions(settings, true));
   managerWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -9063,6 +9068,7 @@ app.whenReady().then(() => {
       previewZoomFactor = null;
       applyZoomFactor();
       applyZoomFactor(dashboardWindow);
+      applyZoomFactor(antigravityManagerWindow);
     }
     const publication = planSettingsPublication(previousRuntimeSettings, settings, patch);
     if (publication.ratesTouched) {
@@ -9139,6 +9145,7 @@ app.whenReady().then(() => {
       for (const target of [mainWindow, dashboardWindow]) {
         if (target && !target.isDestroyed()) target.webContents.setZoomFactor(zoomFactor);
       }
+      applyZoomFactor(antigravityManagerWindow, zoomFactor);
     }
     if (patch && patch.edgeDockCustomScale !== undefined && edgeDockController?.isRunning()) {
       edgeDockController.previewScale(patch.edgeDockCustomScale);
