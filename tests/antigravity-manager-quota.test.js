@@ -445,6 +445,9 @@ test('quota removes direct v1internal warmup exports and ranks AGY CLI candidate
   assert.ok(quota.warmupCandidateRank('gemini-3.8-flash') < quota.warmupCandidateRank('gemini-4-hydrogen-low'));
   assert.ok(quota.warmupCandidateRank('gemini-4-hydrogen-low') < quota.warmupCandidateRank('gemini-4-neon-low'));
   assert.ok(quota.warmupCandidateRank('gemini-4-neon-low') < quota.warmupCandidateRank('gemini-4-carbon-high'));
+  assert.ok(quota.warmupCandidateRank('gemini-4-carbon-high') < quota.warmupCandidateRank('gemini-3.5-flash-lite'));
+  assert.ok(quota.warmupCandidateRank('gemini-4-carbon-high') < quota.warmupCandidateRank('gemini-3.8-flash-tiered'));
+  assert.ok(quota.warmupCandidateRank('gemini-3.5-flash-lite') < quota.warmupCandidateRank('gemini-pro-orchestrator-neon'));
   assert.ok(quota.warmupCandidateRank('gemini-4-carbon-high') < quota.warmupCandidateRank('gemini-pro-orchestrator-neon'));
   assert.ok(quota.warmupCandidateRank('claude-sonnet-5-5-low') < quota.warmupCandidateRank('claude-opus-5-5-high'));
 

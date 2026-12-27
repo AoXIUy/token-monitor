@@ -1887,6 +1887,9 @@ function warmupCandidateRank(nameLower) {
   if (m.includes('image') || m.includes('imagen')) return 9;
   if (m.includes('orchestrator')) return 8;
   if (m.includes('thinking')) return 7;
+  // Internal backend aliases (`*-tiered`, `*-lite`) are commonly rejected by the
+  // standalone `agy` CLI `--model` selector; try standard CLI models first.
+  if (m.includes('-tiered') || m.endsWith('tiered') || m.endsWith('-lite') || m.includes('-lite-')) return 6.5;
 
   const isXHigh = m.endsWith('-xhigh') || m.includes('-xhigh-');
   const isHigh = !isXHigh && (m.endsWith('-high') || m.includes('-high-'));

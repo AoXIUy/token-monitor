@@ -755,6 +755,7 @@ test('service warmup lock blocks overlapping warmups/switches and auto-switch du
   await lookupPromise;
 
   // While resolveAgyCliExecutable is still pending, lock must already reject overlaps and skip auto-switch
+  assert.equal(service.getState().isWarming, true);
   const overlappingWarmup = await service.warmupAccount(accId);
   assert.equal(overlappingWarmup.ok, false);
   assert.equal(overlappingWarmup.error, 'warmup_in_progress');

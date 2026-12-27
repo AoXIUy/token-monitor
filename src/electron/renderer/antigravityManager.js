@@ -333,8 +333,9 @@ function hideProgressBar() {
   els.progressBar.textContent = '';
 }
 
-function showProgress(text, current, total) {
+function showProgress(text, current, total, opts = {}) {
   if (!els.progressBar) return;
+  const indeterminate = opts?.indeterminate === true;
   const totalNum = Number(total);
   const curNum = Number(current);
   const pct = Number.isFinite(totalNum) && totalNum > 0 && Number.isFinite(curNum)
@@ -346,8 +347,8 @@ function showProgress(text, current, total) {
   const track = document.createElement('span');
   track.className = 'agm-progress-track';
   const fill = document.createElement('span');
-  fill.className = 'agm-progress-fill';
-  fill.style.width = `${pct}%`;
+  fill.className = `agm-progress-fill${indeterminate ? ' is-indeterminate' : ''}`;
+  if (!indeterminate) fill.style.width = `${pct}%`;
   track.appendChild(fill);
   els.progressBar.classList.remove('hidden');
   els.progressBar.replaceChildren(label, track);
@@ -1066,8 +1067,8 @@ function renderSummaryAndControls() {
       ? t('agManager.warming')
       : (selectedCount > 0 ? t('agManager.warmupSelected', { count: selectedCount }) : t('agManager.warmupAll'));
   }
-  els.cancelWarmupBtn?.classList.toggle('hidden', mgr.isWarming !== true);
-  els.warmupSplit?.classList.toggle('has-cancel', mgr.isWarming === true);
+  els.cancelWarmupBtn?.classList.toggle('hidden', !warming);
+  els.warmupSplit?.classList.toggle('has-cancel', warming);
 
   const hideClaudeGpt = cfg.hideClaudeGptQuota === true;
   if (els.toggleClaudeBtn) {
@@ -2271,6 +2272,12 @@ function renderAccountCard(acc, activeAccounts) {
   warmupBtn.addEventListener('click', async () => {
     if (isAnyWarmupInFlight() || isAnySwitchInFlight()) return;
     state.warmingIds.add(acc.id);
+    showProgress(
+      t('agManager.warmupProgress', { current: 1, total: 1, email: acc.email || acc.id }),
+      1,
+      1,
+      { indeterminate: true }
+    );
     renderAll();
     const revBefore = state.stateRevision;
     try {
@@ -2279,6 +2286,8 @@ function renderAccountCard(acc, activeAccounts) {
         showToast(t('agManager.toast.warmupAlreadyActive', { email: acc.email || acc.id }));
       } else if (res?.ok) {
         showToast(t('agManager.toast.warmupOneOk', { email: acc.email || acc.id, count: res.succeeded || 0 }));
+      } else if (res?.aborted) {
+        showToast(t('agManager.toast.warmupCancelled'));
       } else if (res?.reason === 'agy_cli_not_found') {
         showToast(t('agManager.toast.warmupCliNotFound'), true);
       } else {
@@ -2288,6 +2297,7 @@ function renderAccountCard(acc, activeAccounts) {
       showToast(err?.message || t('agManager.toast.warmupFailed'), true);
     } finally {
       state.warmingIds.delete(acc.id);
+      hideProgressBar();
       if (state.stateRevision === revBefore) await loadState();
       else renderAll();
     }
@@ -3034,6 +3044,8 @@ function wireEvents() {
           skipped: res.skipped ?? 0,
           failed: res.failed ?? 0
         }));
+      } else if (res?.aborted) {
+        showToast(t('agManager.toast.warmupCancelled'));
       } else if (res?.reason === 'agy_cli_not_found') {
         showToast(t('agManager.toast.warmupCliNotFound'), true);
       } else if (res?.error) {

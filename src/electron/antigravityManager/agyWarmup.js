@@ -92,6 +92,10 @@ function buildAgyWarmupEnv({ baseEnv = process.env, platform = process.platform,
     HOME: tmpHome,
     GEMINI_HOME: geminiDir,
     GEMINI_CLI_HOME: geminiDir,
+    // Prevent `agy` from spawning a detached `--bg-updater` child on Windows/macOS/Linux;
+    // on Windows a detached updater inherits stdout/stderr pipe handles and locks updater/update.lock,
+    // stalling `child.on('close')` and temp profile cleanup.
+    AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
     // Prevent `agy` from invoking the host OS browser (rundll32/open/xdg-open) when silent auth fails;
     // it prints `ANTIGRAVITY_OPEN_URL:` instead so `runAgyPrintCommand` terminates it immediately.
     ANTIGRAVITY_VSCODE_HOST: '1'
@@ -174,6 +178,50 @@ function parseAgyPrintJsonOutput(stdout) {
 }
 
 /**
+ * Extract CLI-reported available model IDs when `agy` rejects an invalid/unavailable model name.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function extractAvailableModelsFromOutput(text) {
+  const normalized = String(text || '').replace(ANSI_CSI_RE, '');
+  const idx = normalized.search(/available models:/i);
+  if (idx < 0) return [];
+  const tail = normalized.slice(idx + 'available models:'.length);
+  const lines = tail.split(/\r?\n/);
+  /** @type {string[]} */
+  const collected = [];
+  const firstLine = (lines[0] || '').trim();
+  if (firstLine) {
+    collected.push(firstLine);
+  } else {
+    for (let i = 1; i < lines.length && i <= 40; i += 1) {
+      const line = lines[i].trim();
+      if (!line) {
+        if (collected.length > 0) break;
+        continue;
+      }
+      if (/^[a-z][a-z0-9 _-]+:/i.test(line)) break;
+      collected.push(line);
+    }
+  }
+  const seen = new Set();
+  /** @type {string[]} */
+  const out = [];
+  for (const chunk of collected) {
+    for (const rawToken of chunk.split(/[,\s]+/)) {
+      const token = rawToken.trim().replace(/^[-*•('"[]+|[)'".,;\]]+$/g, '').toLowerCase();
+      if (!token || !token.includes('-') || !/^[a-z0-9][a-z0-9._-]{3,}$/.test(token)) continue;
+      if (!seen.has(token)) {
+        seen.add(token);
+        out.push(token);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Classify `agy -p` output and exit status into normalized warmup outcome.
  *
  * @param {{
@@ -196,6 +244,7 @@ function parseAgyPrintJsonOutput(stdout) {
  *   authRequired?: boolean,
  *   invalidGrant?: boolean,
  *   isRetired?: boolean,
+ *   availableModels?: string[],
  *   quotaExhausted?: boolean,
  *   timedOut?: boolean,
  *   classification?: any,
@@ -298,9 +347,11 @@ function classifyAgyWarmupResult({
   }
 
   if (RETIRED_OR_UNAVAILABLE_MODEL_RE.test(combined)) {
+    const availableModels = extractAvailableModelsFromOutput(combined);
     return {
       ok: false,
       isRetired: true,
+      ...(availableModels.length > 0 ? { availableModels } : {}),
       classification: {
         kind: 'modelForbidden',
         modelScope: String(modelName || '').trim().toLowerCase()
@@ -452,6 +503,8 @@ function terminateChildProcess(child, graceMs = 1000, opts = {}) {
  *   cwd?: string,
  *   env?: NodeJS.ProcessEnv,
  *   timeoutMs?: number,
+ *   hardTimeoutMs?: number,
+ *   exitCloseGraceMs?: number,
  *   signal?: AbortSignal,
  *   spawnFn?: typeof spawn,
  *   platform?: NodeJS.Platform
@@ -464,6 +517,8 @@ function runAgyPrintCommand({
   cwd,
   env,
   timeoutMs = DEFAULT_AGY_WARMUP_TIMEOUT_MS,
+  hardTimeoutMs: explicitHardTimeoutMs,
+  exitCloseGraceMs = 1500,
   signal,
   spawnFn,
   platform = process.platform
@@ -477,6 +532,7 @@ function runAgyPrintCommand({
   const spawner = spawnFn || spawn;
   const effectiveEnv = env || process.env;
   const invocation = resolveCommandInvocation(agyExePath, args, platform, effectiveEnv);
+  const effectiveExitCloseGraceMs = Math.max(50, Number(exitCloseGraceMs) || 1500);
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -484,10 +540,16 @@ function runAgyPrintCommand({
     let stderr = '';
     let authPromptDetected = false;
     let timedOut = false;
+    /** @type {number | null} */
+    let exitedCode = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let deadlineTimer = null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let killEscalationTimer = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let exitCloseGraceTimer = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let forceSettleTimer = null;
 
     const clearKillTimer = () => {
       if (killEscalationTimer) {
@@ -500,6 +562,14 @@ function runAgyPrintCommand({
       if (deadlineTimer) {
         clearTimeout(deadlineTimer);
         deadlineTimer = null;
+      }
+      if (exitCloseGraceTimer) {
+        clearTimeout(exitCloseGraceTimer);
+        exitCloseGraceTimer = null;
+      }
+      if (forceSettleTimer) {
+        clearTimeout(forceSettleTimer);
+        forceSettleTimer = null;
       }
       if (clearKill) {
         clearKillTimer();
@@ -544,9 +614,27 @@ function runAgyPrintCommand({
       return;
     }
 
+    const destroyStreams = () => {
+      try { child.stdout?.destroy?.(); } catch (_) {}
+      try { child.stderr?.destroy?.(); } catch (_) {}
+    };
+
+    /** @param {number} delayMs */
+    const scheduleForceSettle = (delayMs) => {
+      if (settled || forceSettleTimer) return;
+      forceSettleTimer = setTimeout(() => {
+        forceSettleTimer = null;
+        destroyStreams();
+        finishResult(exitedCode);
+      }, delayMs);
+      forceSettleTimer.unref?.();
+    };
+
     const killOpts = { platform, killTree: !spawnFn && platform === 'win32' };
     const onAbort = () => {
       killEscalationTimer = terminateChildProcess(child, 500, killOpts);
+      destroyStreams();
+      child.once?.('exit', clearKillTimer);
       child.once?.('close', clearKillTimer);
       child.once?.('error', clearKillTimer);
       const err = new Error('Aborted');
@@ -555,10 +643,15 @@ function runAgyPrintCommand({
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    const hardTimeoutMs = Math.max(5_000, (Number(timeoutMs) || DEFAULT_AGY_WARMUP_TIMEOUT_MS) + 10_000);
+    const hardTimeoutMs = Number.isFinite(Number(explicitHardTimeoutMs)) && Number(explicitHardTimeoutMs) > 0
+      ? Math.max(50, Number(explicitHardTimeoutMs))
+      : Math.max(5_000, (Number(timeoutMs) || DEFAULT_AGY_WARMUP_TIMEOUT_MS) + 10_000);
     deadlineTimer = setTimeout(() => {
       timedOut = true;
       killEscalationTimer = terminateChildProcess(child, 1000, killOpts);
+      // Guard against orphaned grandchildren on Windows holding inherited stdout/stderr handles
+      // after `agy.exe` has already exited (which prevents `'close'` from ever firing).
+      scheduleForceSettle(Math.max(1500, effectiveExitCloseGraceMs));
     }, hardTimeoutMs);
     deadlineTimer.unref?.();
 
@@ -569,6 +662,7 @@ function runAgyPrintCommand({
         if (!killEscalationTimer) {
           killEscalationTimer = terminateChildProcess(child, 500, killOpts);
         }
+        scheduleForceSettle(Math.max(1000, effectiveExitCloseGraceMs));
       }
     });
     child.stderr?.on('data', (/** @type {Buffer | string} */ chunk) => {
@@ -578,13 +672,26 @@ function runAgyPrintCommand({
         if (!killEscalationTimer) {
           killEscalationTimer = terminateChildProcess(child, 500, killOpts);
         }
+        scheduleForceSettle(Math.max(1000, effectiveExitCloseGraceMs));
       }
     });
     child.on('error', (/** @type {unknown} */ err) => {
       finishError(err);
     });
+    child.on('exit', (/** @type {number | null} */ code) => {
+      exitedCode = typeof code === 'number' ? code : null;
+      if (settled || exitCloseGraceTimer) return;
+      // Allow pipes to drain normally; if a detached grandchild inherited stdout/stderr handles
+      // (e.g. a Windows helper process), close the pipes and settle instead of hanging forever.
+      exitCloseGraceTimer = setTimeout(() => {
+        exitCloseGraceTimer = null;
+        destroyStreams();
+        finishResult(exitedCode);
+      }, effectiveExitCloseGraceMs);
+      exitCloseGraceTimer.unref?.();
+    });
     child.on('close', (/** @type {number | null} */ code) => {
-      finishResult(typeof code === 'number' ? code : null);
+      finishResult(typeof code === 'number' ? code : exitedCode);
     });
   });
 }
@@ -839,11 +946,23 @@ async function warmupModelViaAgyCli({
   deps = {}
 }) {
   const platform = deps.platform || process.platform;
-  const env = buildAgyWarmupEnv({
+  let env = buildAgyWarmupEnv({
     baseEnv: deps.baseEnv || process.env,
     platform,
     tmpHome: staged.tmpHome
   });
+  if (typeof deps.resolveLimitsCliEnv === 'function') {
+    try {
+      const resolvedEnv = await deps.resolveLimitsCliEnv(env, signal);
+      if (resolvedEnv && typeof resolvedEnv === 'object') {
+        env = resolvedEnv;
+      }
+    } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw error;
+      }
+    }
+  }
 
   /**
    * @param {boolean} includeDisableSlashCommands
@@ -912,6 +1031,7 @@ module.exports = {
   buildAgyWarmupEnv,
   classifyAgyWarmupResult,
   createAgyCredentialSession,
+  extractAvailableModelsFromOutput,
   parseAgyPrintJsonOutput,
   resolveAgyCliExecutable,
   resolveCommandInvocation,

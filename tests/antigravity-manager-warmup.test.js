@@ -309,6 +309,7 @@ test('agyWarmup builds isolated env/args, parses JSON, classifies all outcomes, 
   assert.equal(linuxEnv.ANTIGRAVITY_LS_ADDRESS, undefined);
   assert.equal(linuxEnv.ANTIGRAVITY_CSRF_TOKEN, undefined);
   assert.equal(linuxEnv.ANTIGRAVITY_VSCODE_HOST, '1');
+  assert.equal(linuxEnv.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
   assert.equal(linuxEnv.GEMINI_API_KEY, undefined);
   assert.equal(linuxEnv.AGY_ADC_AUTH, undefined);
   assert.equal(linuxEnv.GNOME_KEYRING_CONTROL, undefined);
@@ -324,7 +325,8 @@ test('agyWarmup builds isolated env/args, parses JSON, classifies all outcomes, 
       home: 'C:\\Users\\old',
       gemini_home: 'C:\\Users\\old\\.gemini',
       Antigravity_Csrf_Token: 'csrf-lower',
-      ANTIGRAVITY_PROJECT_ID: 'p1'
+      ANTIGRAVITY_PROJECT_ID: 'p1',
+      agy_cli_disable_auto_update: 'false'
     }
   });
   assert.equal(winEnv.USERPROFILE, 'C:\\Temp\\agy-iso');
@@ -334,9 +336,11 @@ test('agyWarmup builds isolated env/args, parses JSON, classifies all outcomes, 
   assert.equal('userprofile' in winEnv, false);
   assert.equal('home' in winEnv, false);
   assert.equal('gemini_home' in winEnv, false);
+  assert.equal('agy_cli_disable_auto_update' in winEnv, false);
   assert.equal('Antigravity_Csrf_Token' in winEnv, false);
   assert.equal(winEnv.ANTIGRAVITY_PROJECT_ID, undefined);
   assert.equal(winEnv.ANTIGRAVITY_VSCODE_HOST, '1');
+  assert.equal(winEnv.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
 
   // parseAgyPrintJsonOutput extracts pure JSON, trailing single-line JSON, ANSI-wrapped JSON, and trailing multi-line JSON
   assert.equal(agyWarmup.parseAgyPrintJsonOutput('noise line\n{"status":"SUCCESS","conversation_id":"c1"}\n')?.status, 'SUCCESS');
@@ -571,6 +575,98 @@ test('agyWarmup builds isolated env/args, parses JSON, classifies all outcomes, 
 
   // Unused tmp cleanup check
   void t;
+});
+
+test('agyWarmup forwards Windows proxy env, parses available models, and never deadlocks when detached grandchildren hold stdout/stderr pipes', async () => {
+  // 1. warmupModelViaAgyCli applies resolveLimitsCliEnv so Windows system/app proxy reaches agy.exe
+  let observedEnv = null;
+  const proxyRes = await agyWarmup.warmupModelViaAgyCli({
+    agyExePath: 'C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe',
+    staged: { tmpHome: 'C:\\Temp\\agy-proxy', cwd: 'C:\\Temp\\agy-proxy\\work' },
+    modelName: 'gemini-4-hydrogen-low',
+    deps: {
+      platform: 'win32',
+      baseEnv: { PATH: 'C:\\Windows\\System32' },
+      resolveLimitsCliEnv: async (env) => ({
+        ...env,
+        HTTP_PROXY: 'http://127.0.0.1:7890',
+        HTTPS_PROXY: 'http://127.0.0.1:7890'
+      }),
+      runAgyPrint: async ({ env }) => {
+        observedEnv = env;
+        return { exitCode: 0, stdout: JSON.stringify({ status: 'SUCCESS', conversation_id: 'c-proxy' }), stderr: '' };
+      }
+    }
+  });
+  assert.equal(proxyRes.ok, true);
+  assert.equal(observedEnv.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+  assert.equal(observedEnv.ANTIGRAVITY_VSCODE_HOST, '1');
+  assert.equal(observedEnv.HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(observedEnv.HTTPS_PROXY, 'http://127.0.0.1:7890');
+
+  // 2. extractAvailableModelsFromOutput & classifyAgyWarmupResult parse CLI available models
+  const parsedRetired = agyWarmup.classifyAgyWarmupResult({
+    exitCode: 1,
+    parsed: null,
+    stdout: '',
+    stderr: 'Error: invalid model "gemini-3.5-flash-lite".\nAvailable models:\n  - gemini-4-neon-low\n  - gemini-4-hydrogen-low\n  - claude-sonnet-5-5-low\n',
+    modelName: 'gemini-3.5-flash-lite'
+  });
+  assert.equal(parsedRetired.isRetired, true);
+  assert.deepEqual(parsedRetired.availableModels, [
+    'gemini-4-neon-low',
+    'gemini-4-hydrogen-low',
+    'claude-sonnet-5-5-low'
+  ]);
+
+  // 3. runAgyPrintCommand settles after child exit even when a detached grandchild prevents 'close' from ever firing
+  let destroyedStdout = 0;
+  let destroyedStderr = 0;
+  const leakRes = await agyWarmup.runAgyPrintCommand({
+    agyExePath: 'C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe',
+    args: ['-p', 'hi'],
+    timeoutMs: 10_000,
+    exitCloseGraceMs: 60,
+    platform: 'win32',
+    spawnFn: () => {
+      const child = new EventEmitter();
+      child.stdout = Object.assign(new EventEmitter(), { destroy: () => { destroyedStdout += 1; } });
+      child.stderr = Object.assign(new EventEmitter(), { destroy: () => { destroyedStderr += 1; } });
+      child.kill = () => {};
+      setImmediate(() => {
+        child.stdout.emit('data', Buffer.from(JSON.stringify({ status: 'SUCCESS', conversation_id: 'c-leak' })));
+        // Simulate Windows detached --bg-updater holding pipes open: 'exit' fires, 'close' NEVER fires
+        child.emit('exit', 0);
+      });
+      return child;
+    }
+  });
+  assert.equal(leakRes.exitCode, 0);
+  assert.equal(leakRes.timedOut, false);
+  assert.equal(agyWarmup.parseAgyPrintJsonOutput(leakRes.stdout)?.conversation_id, 'c-leak');
+  assert.equal(destroyedStdout, 1);
+  assert.equal(destroyedStderr, 1);
+
+  // 4. runAgyPrintCommand settles on hardTimeoutMs even when neither 'exit' nor 'close' ever fires
+  let timedOutKills = 0;
+  let timedOutDestroyed = 0;
+  const timeoutRes = await agyWarmup.runAgyPrintCommand({
+    agyExePath: 'C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe',
+    args: ['-p', 'hi'],
+    hardTimeoutMs: 60,
+    exitCloseGraceMs: 60,
+    platform: 'win32',
+    spawnFn: () => {
+      const child = new EventEmitter();
+      child.stdout = Object.assign(new EventEmitter(), { destroy: () => { timedOutDestroyed += 1; } });
+      child.stderr = Object.assign(new EventEmitter(), { destroy: () => { timedOutDestroyed += 1; } });
+      child.kill = () => { timedOutKills += 1; };
+      return child;
+    }
+  });
+  assert.equal(timeoutRes.timedOut, true);
+  assert.ok(timedOutKills >= 1);
+  assert.equal(timedOutDestroyed, 2);
 });
 
 test('createAgyCredentialSession isolates Linux file credentials and safely snapshots/restores OS keyring on Darwin/Win32', async (t) => {

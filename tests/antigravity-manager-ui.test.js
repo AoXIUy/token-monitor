@@ -958,11 +958,15 @@ test('antigravityManager strips retired GPT models in visibleModelsForAccount an
   assert.equal(/\bGPT\b/.test(html), false);
   assert.match(html, /id="agmCliPathInput"/);
   assert.match(js, /warmupCliNotFound/);
+  assert.match(js, /warmupCancelled/);
   assert.match(js, /function isAnyWarmupInFlight\(/);
   const renderSummaryFn = extractFunction(js, 'function renderSummaryAndControls(', '\nfunction renderAutoSwitchHistory(');
   assert.match(renderSummaryFn, /const warming = isAnyWarmupInFlight\(\)/);
+  assert.match(renderSummaryFn, /els\.cancelWarmupBtn\?\.classList\.toggle\('hidden', !warming\)/);
   const warmupClickBlock = extractFunction(js, "els.warmupNowBtn?.addEventListener('click'", '\n  els.cancelWarmupBtn?.addEventListener');
   assert.match(warmupClickBlock, /renderAll\(\);/);
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'electron', 'main.js'), 'utf8');
+  assert.match(mainSource, /warmupDeps:\s*\{\s*resolveLimitsCliEnv\s*\}/);
   const { MESSAGES } = require('../src/electron/renderer/i18n');
   const keys = [
     'agManager.autoSwitchScope.primary',

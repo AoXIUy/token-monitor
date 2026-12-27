@@ -8534,6 +8534,7 @@ function ensureAntigravityManagerService() {
     getLatestLocalLimits: () => settingsLocalLimits?.limits || lastCollectedDevice?.limits || null,
     getLocalModelCatalog: () => latestLocalAntigravityModelCatalog,
     probeLocalLimits: (opts) => probeLocalAntigravityLimitsForManager(opts),
+    warmupDeps: { resolveLimitsCliEnv },
     desktopIdentity: createDesktopIdentityVerifier({ probe: antigravityProbe }),
     onAutoSwitchCompleted: (result) => {
       if (result?.ok) {
