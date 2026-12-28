@@ -159,6 +159,8 @@ async function resolveCompleteHistoryWithDevices(options = {}) {
     icloudSync,
     localDevice,
     secret,
+    // False asks the Hub to leave sessions out, which are most of its answer.
+    sessions = true,
     timeoutMs = 15_000
   } = options;
   const aggregate = typeof aggregateHistory === 'function' ? aggregateHistory : () => parseCompleteHistory(null);
@@ -182,7 +184,7 @@ async function resolveCompleteHistoryWithDevices(options = {}) {
     default: {
       const effectiveFetch = fetchImpl || createHubClientFetch({ caCertPem, defaultTimeoutMs: timeoutMs });
       if (typeof effectiveFetch !== 'function') throw new Error('Device History fetch is unavailable');
-      const url = `${String(hubUrl).replace(/\/$/, '')}/api/devices`;
+      const url = `${String(hubUrl).replace(/\/$/, '')}/api/devices${sessions ? '' : '?sessions=0'}`;
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
       try {

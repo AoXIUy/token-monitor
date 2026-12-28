@@ -32,6 +32,15 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     } = patch || {};
     return ipcRenderer.invoke('settings:update', safePatch);
   },
+  leaderboard: async (action, ...args) => {
+    const result = await ipcRenderer.invoke('leaderboard:call', action, ...args);
+    return result.ok ? result.value : Promise.reject({ code: result.code, message: result.code });
+  },
+  onLeaderboardPush: (callback) => {
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on('leaderboard:push', listener);
+    return () => ipcRenderer.removeListener('leaderboard:push', listener);
+  },
   // Subscriptions are shared across devices when a hub is configured, so they
   // have their own channel: the write is a network round trip main.js has to
   // await, and it can fail in ways a settings write cannot.
@@ -82,16 +91,20 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
     copyImage: (dataUrl) => ipcRenderer.invoke('dashboard:copyImage', dataUrl),
     saveImage: (payload) => ipcRenderer.invoke('dashboard:saveImage', payload)
   },
+  widgetInvite: {
+    due: () => ipcRenderer.invoke('widgetInvite:due'),
+    leaderboardShown: () => ipcRenderer.send('widgetInvite:leaderboardShown'),
+    dismissLeaderboard: () => ipcRenderer.send('widgetInvite:dismissLeaderboard'),
+    onSettled: (callback) => {
+      const listener = (_event, kind) => callback(kind);
+      ipcRenderer.on('widgetInvite:settled', listener);
+      return () => ipcRenderer.removeListener('widgetInvite:settled', listener);
+    }
+  },
   recap: {
-    due: () => ipcRenderer.invoke('recap:due'),
     open: () => ipcRenderer.invoke('recap:open'),
     later: () => ipcRenderer.send('recap:later'),
     seen: () => ipcRenderer.send('recap:seen'),
-    onSettled: (callback) => {
-      const listener = () => { try { callback(); } catch (_) {} };
-      ipcRenderer.on('recap:settled', listener);
-      return () => ipcRenderer.removeListener('recap:settled', listener);
-    },
     onPlay: (callback) => {
       const listener = () => { try { callback(); } catch (_) {} };
       ipcRenderer.on('recap:play', listener);

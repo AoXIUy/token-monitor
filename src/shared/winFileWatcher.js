@@ -28,6 +28,9 @@ const MAX_SETTLE_RETRIES = 20;
 const keyOf = file => path.win32.normalize(file).toLowerCase();
 /** @param {unknown} error */
 const codeOf = error => String(/** @type {NodeJS.ErrnoException} */ (error)?.code);
+// NTFS file ids exceed 2^53, so as numbers two directories made one after the
+// other can look like the same one. Every stat here is therefore a BigInt one.
+const EXACT = /** @type {const} */ ({ bigint: true });
 /** @param {FileStats} a @param {FileStats} b */
 const sameFile = (a, b) => a.ino !== 0n && a.ino === b.ino && a.dev === b.dev;
 
@@ -119,9 +122,9 @@ class WinFileWatcher extends EventEmitter {
     let link;
     let stats;
     try {
-      link = fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
+      link = fs.lstatSync(file, { ...EXACT, throwIfNoEntry: false });
       if (!link) return this.remove(key);
-      stats = link.isSymbolicLink() ? fs.statSync(file, { bigint: true }) : link;
+      stats = link.isSymbolicLink() ? fs.statSync(file, EXACT) : link;
     } catch (error) {
       // Short-lived sidecars frequently vanish before the first stat. This
       // says nothing about their siblings, even for a rename notification.
@@ -177,7 +180,7 @@ class WinFileWatcher extends EventEmitter {
       }
       for (const child of missing) this.remove(child);
     } else if (this.ready && (notified || !previous || !sameFile(previous, stats)
-      || previous.size !== stats.size || previous.mtimeMs !== stats.mtimeMs || previous.ctimeMs !== stats.ctimeMs)) {
+      || previous.size !== stats.size || previous.mtimeNs !== stats.mtimeNs || previous.ctimeNs !== stats.ctimeNs)) {
       this.settle(key, entry, previous ? 'change' : 'add');
     }
   }
@@ -240,7 +243,7 @@ class WinFileWatcher extends EventEmitter {
         // Windows reports EPERM when a watched directory is deleted.
         if (codeOf(error) === 'EPERM') {
           try {
-            if (sameFile(fs.statSync(file, { bigint: true }), stats)) {
+            if (sameFile(fs.statSync(file, EXACT), stats)) {
               if (isRoot) return this.fail(error);
               return this.remove(key);
             }
@@ -285,7 +288,7 @@ class WinFileWatcher extends EventEmitter {
     };
     const check = () => {
       let stats;
-      try { stats = fs.statSync(entry.file, { bigint: true }); } catch (error) {
+      try { stats = fs.statSync(entry.file, EXACT); } catch (error) {
         if (GONE.has(codeOf(error))) this.remove(key);
         else if (entry.pending) {
           entry.pending.retries += 1;

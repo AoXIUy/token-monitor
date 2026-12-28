@@ -97,6 +97,7 @@ test('collector routes forced Antigravity rescans to the explicit budget while k
     runAntigravitySync: async (syncOpts) => { budgets.push(syncOpts.timeoutMs); }
   };
 
+  let step = 0;
   for (const selection of [
     {},
     { sourceSelfSync: ['antigravity'] },
@@ -105,7 +106,8 @@ test('collector routes forced Antigravity rescans to the explicit budget while k
     { forceSelfSync: ['cursor'], sourceSelfSync: ['antigravity'] },
     { forceSelfSync: ['antigravity'], selfSyncTimeoutMs: 4321 }
   ]) {
-    t.mock.method(Date, 'now', () => 5_000_000 + budgets.length * 1_000_000);
+    const now = 5_000_000 + ++step * 1_000_000;
+    t.mock.method(Date, 'now', () => now);
     await collectUsageOnce({ ...baseOptions, ...selection });
   }
 
