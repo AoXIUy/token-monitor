@@ -570,8 +570,11 @@ export function adoptHomepageHistory(now, cache, openingDay) {
 export function demoStats(now, previous, activityAt = now, activityDay) {
   var bucket = historyBucket(now, activityDay || activityAt);
   if (cachedHistory?.bucket !== bucket) cachedHistory = { bucket, byDevice: new Map() };
-  var records = demoPayloads(now, cachedHistory.byDevice, activityAt, activityDay || activityAt).map(function (payload) {
-    return usage.mergeSyncDeviceRecord(undefined, Object.assign({}, payload, { receivedAt: now.toISOString() }), { preserveSessionTitles: true });
+  var records = demoPayloads(now, cachedHistory.byDevice, activityAt, activityDay || activityAt).map(function ({ history, ...payload }) {
+    // historyFor already normalized this immutable demo archive. Only the live
+    // fields need to go through Hub ingestion again on each four-second tick.
+    var record = usage.mergeSyncDeviceRecord(undefined, { ...payload, receivedAt: now.toISOString() }, { preserveSessionTitles: true });
+    return { ...record, history };
   });
   var stats = usage.aggregateDevices(records, 30 * 60000, now.getTime());
   stats.staleAfterMs = 30 * 60000;

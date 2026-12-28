@@ -1119,7 +1119,11 @@ test("a background archive is reused without replacing newer work or advancing t
   assert.deepEqual(tick.stats.historyPreview, expected.stats.historyPreview);
   assert.equal(tick.sampleAt, expected.sampleAt);
   adoptHomepageHistory(now, structuredClone(archive));
-  assert.equal(homepageDemoStats(now, 4000, tick).history, archive.history);
+  const nextTick = homepageDemoStats(now, 4000, tick);
+  assert.equal(nextTick.history, archive.history);
+  for (const record of nextTick.records) {
+    assert.equal(record.history, archive.byDevice.get(record.deviceId).history);
+  }
 });
 
 test("post-midnight worker preparation reuses the visitor's current-day archive", async t => {
