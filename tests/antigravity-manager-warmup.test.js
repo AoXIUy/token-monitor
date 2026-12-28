@@ -577,7 +577,7 @@ test('agyWarmup builds isolated env/args, parses JSON, classifies all outcomes, 
   void t;
 });
 
-test('agyWarmup forwards Windows proxy env, parses available models, and never deadlocks when detached grandchildren hold stdout/stderr pipes', async () => {
+test('agyWarmup forwards Windows proxy env, parses available models, and never deadlocks when detached grandchildren hold stdout/stderr pipes', async (t) => {
   // 1. warmupModelViaAgyCli applies resolveLimitsCliEnv so Windows system/app proxy reaches agy.exe
   let observedEnv = null;
   const proxyRes = await agyWarmup.warmupModelViaAgyCli({
@@ -620,9 +620,11 @@ test('agyWarmup forwards Windows proxy env, parses available models, and never d
   ]);
 
   // 3. runAgyPrintCommand settles after child exit even when a detached grandchild prevents 'close' from ever firing
+  // EventEmitter pipes have no OS handles to keep Node alive for unref'ed timers.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let destroyedStdout = 0;
   let destroyedStderr = 0;
-  const leakRes = await agyWarmup.runAgyPrintCommand({
+  const leakPending = agyWarmup.runAgyPrintCommand({
     agyExePath: 'C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe',
     args: ['-p', 'hi'],
     timeoutMs: 10_000,
@@ -641,6 +643,12 @@ test('agyWarmup forwards Windows proxy env, parses available models, and never d
       return child;
     }
   });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(59);
+  assert.equal(destroyedStdout, 0);
+  assert.equal(destroyedStderr, 0);
+  t.mock.timers.tick(1);
+  const leakRes = await leakPending;
   assert.equal(leakRes.exitCode, 0);
   assert.equal(leakRes.timedOut, false);
   assert.equal(agyWarmup.parseAgyPrintJsonOutput(leakRes.stdout)?.conversation_id, 'c-leak');
@@ -650,7 +658,7 @@ test('agyWarmup forwards Windows proxy env, parses available models, and never d
   // 4. runAgyPrintCommand settles on hardTimeoutMs even when neither 'exit' nor 'close' ever fires
   let timedOutKills = 0;
   let timedOutDestroyed = 0;
-  const timeoutRes = await agyWarmup.runAgyPrintCommand({
+  const timeoutPending = agyWarmup.runAgyPrintCommand({
     agyExePath: 'C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe',
     args: ['-p', 'hi'],
     hardTimeoutMs: 60,
@@ -664,8 +672,14 @@ test('agyWarmup forwards Windows proxy env, parses available models, and never d
       return child;
     }
   });
-  assert.equal(timeoutRes.timedOut, true);
+  t.mock.timers.tick(59);
+  assert.equal(timedOutKills, 0);
+  t.mock.timers.tick(1);
   assert.ok(timedOutKills >= 1);
+  assert.equal(timedOutDestroyed, 0);
+  t.mock.timers.tick(1500);
+  const timeoutRes = await timeoutPending;
+  assert.equal(timeoutRes.timedOut, true);
   assert.equal(timedOutDestroyed, 2);
 });
 
