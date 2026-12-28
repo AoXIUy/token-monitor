@@ -912,15 +912,29 @@ function createAntigravityManagerService(options) {
       const results = [];
 
       const staged = await opts.credentialSession.stageAccount(token);
+      /** @type {Set<string>} */
+      const knownCliAvailableModels = new Set();
+      const MAX_SERIES_ATTEMPTS = 5;
       try {
         for (const candidate of candidates) {
           if (opts.signal?.aborted) break;
-          const fallbacks = Array.isArray(candidate.fallbackModels) ? candidate.fallbackModels.slice(0, 2) : [];
-          const modelsToTry = [candidate.model, ...fallbacks];
+          const remaining = [
+            candidate.model,
+            ...(Array.isArray(candidate.fallbackModels) ? candidate.fallbackModels : [])
+          ].filter(Boolean);
           let abortAccount = false;
+          let seriesAttempts = 0;
 
-          for (const tryModel of modelsToTry) {
+          while (remaining.length > 0 && seriesAttempts < MAX_SERIES_ATTEMPTS) {
             if (opts.signal?.aborted) break;
+            let nextIdx = 0;
+            if (knownCliAvailableModels.size > 0) {
+              const matchedIdx = remaining.findIndex((m) => knownCliAvailableModels.has(String(m).toLowerCase()));
+              if (matchedIdx >= 0) nextIdx = matchedIdx;
+            }
+            const tryModel = remaining.splice(nextIdx, 1)[0];
+            if (!tryModel) continue;
+            seriesAttempts += 1;
             attempted += 1;
             const res = await agyWarmup.warmupModelViaAgyCli({
               agyExePath: opts.agyExePath,
@@ -929,6 +943,11 @@ function createAntigravityManagerService(options) {
               signal: opts.signal,
               deps: opts.warmupDeps
             });
+            if (Array.isArray(res.availableModels) && res.availableModels.length > 0) {
+              for (const avail of res.availableModels) {
+                knownCliAvailableModels.add(String(avail).toLowerCase());
+              }
+            }
             results.push({
               seriesKey: candidate.seriesKey,
               model: tryModel,
@@ -1041,7 +1060,8 @@ function createAntigravityManagerService(options) {
     const warmupDepsObj = buildWarmupDeps();
     /** @type {ReturnType<typeof agyWarmup.createAgyCredentialSession> | null} */
     let credentialSession = null;
-    let shouldNotifyDone = false;
+    const shouldNotifyDone = true;
+    notifyStateChanged(false);
 
     try {
       const agyExePath = await agyWarmup.resolveAgyCliExecutable(warmupDepsObj);
@@ -1061,8 +1081,6 @@ function createAntigravityManagerService(options) {
       }
 
       credentialSession = agyWarmup.createAgyCredentialSession(warmupDepsObj);
-      shouldNotifyDone = true;
-      notifyStateChanged(false);
 
       return await warmupSingleAccountInternal(accountId, {
         signal: controller.signal,
@@ -1124,7 +1142,8 @@ function createAntigravityManagerService(options) {
     const warmupDepsObj = buildWarmupDeps();
     /** @type {ReturnType<typeof agyWarmup.createAgyCredentialSession> | null} */
     let credentialSession = null;
-    let shouldNotifyDone = false;
+    const shouldNotifyDone = true;
+    notifyStateChanged(false);
 
     let skipped = 0;
     let attemptedModels = 0;
@@ -1155,8 +1174,6 @@ function createAntigravityManagerService(options) {
       }
 
       credentialSession = agyWarmup.createAgyCredentialSession(warmupDepsObj);
-      shouldNotifyDone = true;
-      notifyStateChanged(false);
 
       let orderedTargets = targets;
       if (credentialSession.usesSystemKeyring) {
