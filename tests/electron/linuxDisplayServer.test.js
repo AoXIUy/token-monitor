@@ -39,7 +39,7 @@ test('shouldUseXWayland never overrides an explicit --ozone-platform launch swit
   assert.equal(shouldUseXWayland({ platform: 'linux', env: waylandSession, argv: ['--ozone-platform', 'auto'] }), false);
 });
 
-function launchFixture({ packaged = false, env = waylandSession, argv = ['electron', '.'], spawnError } = {}) {
+function launchFixture({ packaged = false, env = waylandSession, argv = ['electron', '.'], spawnError, markCloseOnExec } = {}) {
   const child = new EventEmitter();
   const calls = [];
   child.unref = () => calls.push(['unref']);
@@ -47,10 +47,41 @@ function launchFixture({ packaged = false, env = waylandSession, argv = ['electr
   startWithXWayland({
     app, platform: 'linux', env, argv, execPath: '/runtime/electron',
     start: () => calls.push(['start']), warn: (message) => calls.push(['warn', message]),
+    ...(markCloseOnExec ? { markCloseOnExec } : { markCloseOnExec: () => ({ supported: false, marked: 0, skipped: 0 }) }),
     spawn: (...args) => { calls.push(['spawn', ...args]); if (spawnError) throw spawnError; return child; }
   });
   return { child, calls };
 }
+
+test('packaged AppImage relaunch marks FDs close-on-exec and strips stacked AppImage env overlays', () => {
+  const order = [];
+  const { child, calls } = launchFixture({
+    packaged: true,
+    env: {
+      ...waylandSession,
+      APPIMAGE: '/app/Token-Monitor-0.128.0-arm64.AppImage',
+      APPDIR: '/tmp/.mount_Token-first',
+      LD_LIBRARY_PATH: '/tmp/.mount_Token-first/usr/lib:/opt/libs',
+      PATH: '/tmp/.mount_Token-first:/tmp/.mount_Token-first/usr/sbin:/usr/bin'
+    },
+    markCloseOnExec: (opts) => {
+      order.push(['markCloseOnExec', opts.platform]);
+      return { supported: true, marked: 3, skipped: 3 };
+    }
+  });
+  assert.deepEqual(order, [['markCloseOnExec', 'linux']]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'spawn');
+  assert.equal(calls[0][1], '/app/Token-Monitor-0.128.0-arm64.AppImage');
+  assert.deepEqual(calls[0][2], ['.', '--ozone-platform=x11']);
+  assert.equal(calls[0][3].detached, true);
+  assert.equal(calls[0][3].stdio, 'ignore');
+  assert.equal(Object.hasOwn(calls[0][3].env, 'APPDIR'), false);
+  assert.equal(calls[0][3].env.LD_LIBRARY_PATH, '/opt/libs');
+  assert.equal(calls[0][3].env.PATH, '/usr/bin');
+  child.emit('spawn');
+  assert.deepEqual(calls.slice(1), [['unref'], ['exit', 0]]);
+});
 
 test('packaged launcher waits for spawn before detaching and exiting', () => {
   const { child, calls } = launchFixture({ packaged: true, env: { ...waylandSession, APPIMAGE: '/app/Token Monitor.AppImage' } });

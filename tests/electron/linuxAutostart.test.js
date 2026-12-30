@@ -11,7 +11,10 @@ const {
   desktopFilePath,
   desktopFileContents,
   isAutostartEnabled,
-  setAutostartEnabled
+  parseExecTarget,
+  refreshStaleAutostart,
+  setAutostartEnabled,
+  updateAutostartPath
 } = require('../../src/electron/linuxAutostart');
 
 function tmpConfigHome() {
@@ -93,4 +96,70 @@ test('setAutostartEnabled(true) without an AppImage path reports failure', () =>
   const env = { XDG_CONFIG_HOME: configHome };
   assert.equal(setAutostartEnabled(true, { env }), false);
   assert.equal(isAutostartEnabled({ env }), false);
+});
+
+test('parseExecTarget round-trips quoted Desktop Entry Exec paths with special characters', () => {
+  for (const sample of [
+    '/opt/apps/Token Monitor.AppImage',
+    '/home/a"b/$HOME/`x`/App\\Image.AppImage',
+    '/opt/apps/Token Monitor 100%.AppImage'
+  ]) {
+    const execLine = desktopFileContents(sample).split('\n').find((line) => line.startsWith('Exec='));
+    assert.equal(parseExecTarget(execLine), sample);
+  }
+});
+
+test('isAutostartEnabled respects Hidden=true and X-GNOME-Autostart-enabled=false', () => {
+  const configHome = tmpConfigHome();
+  const env = { XDG_CONFIG_HOME: configHome, APPIMAGE: '/opt/Token-Monitor-0.128.0.AppImage' };
+  const filePath = desktopFilePath({ env });
+  setAutostartEnabled(true, { env });
+  assert.equal(isAutostartEnabled({ env }), true);
+
+  fs.writeFileSync(filePath, desktopFileContents(env.APPIMAGE) + 'Hidden=true\n', 'utf8');
+  assert.equal(isAutostartEnabled({ env }), false);
+
+  fs.writeFileSync(filePath, desktopFileContents(env.APPIMAGE).replace('X-GNOME-Autostart-enabled=true', 'X-GNOME-Autostart-enabled=false'), 'utf8');
+  assert.equal(isAutostartEnabled({ env }), false);
+});
+
+test('updateAutostartPath updates an enabled entry when an AppImage updates to a new versioned filename', () => {
+  const configHome = tmpConfigHome();
+  const oldEnv = { XDG_CONFIG_HOME: configHome, APPIMAGE: '/home/user/Token-Monitor-0.126.1-arm64.AppImage' };
+  const newPath = '/home/user/Token-Monitor-0.128.0-arm64.AppImage';
+  const newEnv = { XDG_CONFIG_HOME: configHome, APPIMAGE: newPath };
+
+  // No-op when autostart was not enabled.
+  assert.equal(updateAutostartPath(newPath, { env: oldEnv }), false);
+  assert.equal(fs.existsSync(desktopFilePath({ env: oldEnv })), false);
+
+  setAutostartEnabled(true, { env: oldEnv });
+  assert.equal(updateAutostartPath(newPath, { env: oldEnv }), true);
+  assert.equal(isAutostartEnabled({ env: newEnv }), true);
+});
+
+test('refreshStaleAutostart migrates an entry whose old AppImage was removed while preserving existing or disabled entries', () => {
+  const configHome = tmpConfigHome();
+  const oldPath = path.join(configHome, 'Token-Monitor-0.126.1-arm64.AppImage');
+  const newPath = path.join(configHome, 'Token-Monitor-0.128.0-arm64.AppImage');
+  const oldEnv = { XDG_CONFIG_HOME: configHome, APPIMAGE: oldPath };
+  const newEnv = { XDG_CONFIG_HOME: configHome, APPIMAGE: newPath };
+
+  setAutostartEnabled(true, { env: oldEnv });
+  // While the old AppImage still exists on disk, do not silently overwrite the entry.
+  fs.writeFileSync(oldPath, 'stub', 'utf8');
+  assert.equal(refreshStaleAutostart({ env: newEnv }), false);
+  assert.equal(isAutostartEnabled({ env: newEnv }), false);
+
+  // Once the old AppImage is gone (e.g. replaced during upgrade), migrate Exec= to the running AppImage.
+  fs.rmSync(oldPath);
+  assert.equal(refreshStaleAutostart({ env: newEnv }), true);
+  assert.equal(isAutostartEnabled({ env: newEnv }), true);
+
+  // Respect explicitly disabled entries even when their previous target no longer exists.
+  setAutostartEnabled(true, { env: oldEnv });
+  const filePath = desktopFilePath({ env: newEnv });
+  fs.writeFileSync(filePath, desktopFileContents(oldPath) + 'Hidden=true\n', 'utf8');
+  assert.equal(refreshStaleAutostart({ env: newEnv }), false);
+  assert.equal(isAutostartEnabled({ env: newEnv }), false);
 });

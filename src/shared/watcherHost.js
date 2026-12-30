@@ -22,6 +22,10 @@
 
 const { fork } = require('node:child_process');
 const { EventEmitter } = require('node:events');
+const {
+  markInheritedFdsCloseOnExec,
+  sanitizeAppImageEnv
+} = require('./linuxProcessHygiene');
 
 const WORKER_PATH = require.resolve('./watcherWorker');
 
@@ -35,10 +39,15 @@ const TERMINATE_CONFIRM_MS = 10000;
 class WatcherProcess extends EventEmitter {
   constructor(modulePath) {
     super();
-    const env = { ...process.env };
+    const baseEnv = { ...process.env };
+    const env = sanitizeAppImageEnv(baseEnv, { preserveCurrentAppDir: true }) || baseEnv;
     // Under Electron, fork runs the app's own binary (its Helper on macOS, so
     // no Dock icon); this makes it plain Node, as the tokscale fallback does.
     if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1';
+    // Chromium leaves cache, lock and AppImage FUSE descriptors without
+    // O_CLOEXEC in the main process; mark them close-on-exec before fork so
+    // the watcher never inherits unrelated handles or pins old AppImage mounts.
+    markInheritedFdsCloseOnExec();
     this.exited = false;
     this.child = fork(modulePath, [], {
       env,

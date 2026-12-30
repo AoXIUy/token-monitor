@@ -390,6 +390,10 @@ const {
   shouldStartInLightweightMode,
   shouldUseNativeTrayFallbackInLightweight
 } = require('./lightweightMode.mts');
+const {
+  markInheritedFdsCloseOnExec,
+  prepareLinuxProcessEnvForRelaunch
+} = require('../shared/linuxProcessHygiene');
 const { SERVICE_STATUS_PROVIDERS, createServiceStatusClient } = require('./serviceStatus');
 const { createCodexResetForecastClient } = require('./providers/codex/resetForecast');
 const { createUpdateInstallQuitGuard, observeUpdateInstallHandoff } = require('./updateInstallQuit');
@@ -2364,6 +2368,9 @@ function applyLoginItem(startAtLogin) {
 
 function syncLoginItemSettingFromOs() {
   if (!settings) return;
+  if (process.platform === 'linux' && loginItemEnabledHere()) {
+    linuxAutostart.refreshStaleAutostart();
+  }
   const actual = currentLoginItemState();
   if (settings.startAtLogin === actual) return;
   settings.startAtLogin = actual;
@@ -4934,21 +4941,17 @@ function updateTrayDisplay({ wakeRenderer = true } = {}) {
     if (usageIconId) icon = providerTrayIcons[usageIconId];
   }
   icon ||= getDefaultTrayIcon();
-  if (process.platform === 'darwin') {
-    const previous = appliedMacTrayAppearance.get(tray);
-    if (previous && previous.text === text && previous.icon === icon) return;
-    if (previous?.text !== text) tray.setTitle(text);
-    if (!previous) tray.setToolTip('');
-    if (!previous || previous.icon !== icon) tray.setImage(icon);
-    appliedMacTrayAppearance.set(tray, { text, icon });
-    return;
-  }
-  if (trayShowsTitle(process.platform)) tray.setTitle(text);
-  tray.setToolTip('');
-  tray.setImage(icon);
+  const showTitle = trayShowsTitle(process.platform);
+  const titleText = showTitle ? text : '';
+  const previous = appliedTrayAppearance.get(tray);
+  if (previous && previous.text === titleText && previous.icon === icon) return;
+  if (showTitle && previous?.text !== titleText) tray.setTitle(titleText);
+  if (!previous) tray.setToolTip('');
+  if (!previous || previous.icon !== icon) tray.setImage(icon);
+  appliedTrayAppearance.set(tray, { text: titleText, icon });
 }
 
-const appliedMacTrayAppearance = new WeakMap();
+const appliedTrayAppearance = new WeakMap();
 
 function recordDiagnosticEvent(event) {
   diagnosticJournal.record({
@@ -6634,6 +6637,10 @@ function ensureTray() {
   tray = createTray({
     onPluginMenu: (id, action) => { void pluginRuntime?.trayAction(id, action).catch(error => console.warn(`[plugins] Tray action: ${error.message}`)); },
     onRestartPluginsSafe: () => {
+      if (process.platform === 'linux') {
+        if (typeof markInheritedFdsCloseOnExec === 'function') markInheritedFdsCloseOnExec();
+        if (typeof prepareLinuxProcessEnvForRelaunch === 'function') prepareLinuxProcessEnvForRelaunch();
+      }
       app.relaunch({ args: [...process.argv.slice(1).filter(arg => arg !== '--plugins-safe-mode'), '--plugins-safe-mode'] });
       requestAppQuit();
     },
@@ -7352,6 +7359,11 @@ function configureNativeAppUpdater() {
     const latest = latestFromUpdaterInfo(info);
     setNativeAppUpdateState({ phase: 'downloaded', version: latest?.version || info?.version || appUpdateNativeState.version || null, progress: 100, error: null });
   });
+  autoUpdater.on('appimage-filename-updated', (nextAppImagePath) => {
+    if (process.platform === 'linux' && typeof nextAppImagePath === 'string' && nextAppImagePath) {
+      linuxAutostart.updateAutostartPath(nextAppImagePath);
+    }
+  });
   // The hand-off is emitted on Electron's own autoUpdater, not electron-updater's:
   // BaseUpdater re-emits it there to mimic what Squirrel does natively. Losing it
   // is not merely losing a confirmation, so the flag records a verified
@@ -7714,11 +7726,16 @@ async function installDownloadedAppUpdate() {
     }
     return deriveAppUpdateState();
   }
+  const restoreRelaunchEnv = process.platform === 'linux'
+    ? prepareLinuxProcessEnvForRelaunch()
+    : null;
   try {
+    if (process.platform === 'linux') markInheritedFdsCloseOnExec();
     // isSilent: skip the NSIS installer UI on Windows so the update feels seamless
     // (per-user install needs no elevation); isForceRunAfter relaunches the app.
     autoUpdater.quitAndInstall(true, true);
   } catch (error) {
+    restoreRelaunchEnv?.();
     // The abort above ended the attempt this call had just made, so unlike the
     // updater's own error handler there is nothing else this failure could belong
     // to, and the same recovery applies.

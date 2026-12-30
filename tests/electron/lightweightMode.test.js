@@ -745,3 +745,40 @@ test('displaySettings renders Lightweight Mode card on Main tab and localizes pl
   assert.equal(mainPage.children.length, 2, 'Main tab should include Window card and Lightweight Mode card');
   assert.equal(mainPage.children[1].querySelector('.settings-group-header').children[0].textContent, '轻量模式');
 });
+
+for (const platform of ['linux', 'win32']) {
+  test(`updateTrayDisplay skips redundant setImage and setToolTip calls on ${platform} when tray appearance is unchanged`, () => {
+    let tooltipCalls = 0;
+    const run = createLifecycleFixture(platform, (ctx) => {
+      ctx.settings.trayContent = 'icon';
+      ctx.tray.setToolTip = () => { tooltipCalls += 1; };
+    });
+    const { context } = run;
+    context.enterLightweightMode('manual');
+    const imagesAfterEnter = run.trayImages.length;
+    const tooltipsAfterEnter = tooltipCalls;
+    assert.equal(imagesAfterEnter, 1);
+    assert.equal(tooltipsAfterEnter, 1);
+
+    // Repeated stats pushes while the tray icon is static must not rewrite the tray icon or tooltip.
+    context.updateTrayDisplay();
+    context.updateTrayDisplay();
+    context.updateTrayDisplay();
+    assert.equal(run.trayImages.length, imagesAfterEnter);
+    assert.equal(tooltipCalls, tooltipsAfterEnter);
+
+    // Exiting lightweight mode into a different icon updates setImage once without re-sending setToolTip.
+    context.settings.trayContent = 'bars';
+    context.exitLightweightMode({ revealMain: false });
+    assert.equal(run.trayImages.length, imagesAfterEnter + 1);
+    assert.equal(run.trayImages.at(-1), 'bars-icon');
+    assert.equal(tooltipCalls, tooltipsAfterEnter);
+  });
+}
+
+test('main.js wires Linux AppImage updater FD hygiene and autostart migration hooks', () => {
+  assert.match(mainSource, /autoUpdater\.on\('appimage-filename-updated'/);
+  assert.match(mainSource, /linuxAutostart\.updateAutostartPath\(/);
+  assert.match(mainSource, /linuxAutostart\.refreshStaleAutostart\(\)/);
+  assert.match(mainSource, /prepareLinuxProcessEnvForRelaunch\(\)[\s\S]*markInheritedFdsCloseOnExec\(\)[\s\S]*autoUpdater\.quitAndInstall\(/);
+});

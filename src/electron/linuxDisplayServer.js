@@ -45,6 +45,11 @@ function canPositionWindow({ platform = process.platform, env = process.env, arg
   return !env.WAYLAND_DISPLAY || backend === 'x11';
 }
 
+const {
+  markInheritedFdsCloseOnExec,
+  sanitizeAppImageEnv
+} = require('../shared/linuxProcessHygiene');
+
 function startWithXWayland({
   app, start,
   spawn = require('node:child_process').spawn,
@@ -52,7 +57,8 @@ function startWithXWayland({
   env = process.env,
   argv = process.argv,
   execPath = process.execPath,
-  warn = console.warn
+  warn = console.warn,
+  markCloseOnExec = markInheritedFdsCloseOnExec
 }) {
   if (!shouldUseXWayland({ platform, env, argv })) return start();
   const packaged = app.isPackaged;
@@ -65,12 +71,21 @@ function startWithXWayland({
   const args = argv.slice(1);
   const end = args.indexOf('--');
   args.splice(end === -1 ? args.length : end, 0, '--ozone-platform=x11');
+  // Prevent the relaunched process (especially a packaged AppImage) from
+  // inheriting Chromium/AppImage FDs without O_CLOEXEC or stacked $APPDIR
+  // path overlays, which otherwise pin the first AppImage FUSE mount forever.
+  markCloseOnExec({ platform });
+  const cleanEnv = packaged && env.APPIMAGE
+    ? sanitizeAppImageEnv(env, { platform })
+    : undefined;
+  const spawnOptions = {
+    detached: packaged,
+    stdio: packaged ? 'ignore' : 'inherit',
+    ...(cleanEnv ? { env: cleanEnv } : {})
+  };
   let child;
   try {
-    child = spawn(executable, args, {
-      detached: packaged,
-      stdio: packaged ? 'ignore' : 'inherit'
-    });
+    child = spawn(executable, args, spawnOptions);
   } catch (error) {
     failed(error);
     return;
