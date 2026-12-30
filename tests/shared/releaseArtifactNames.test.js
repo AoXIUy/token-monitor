@@ -47,7 +47,7 @@ test('release artifact templates use GitHub-safe names', () => {
   ];
   assert.deepEqual(patterns, [
     'Token-Monitor-${version}-${arch}.${ext}',
-    'Token-Monitor-${version}-amd64.${ext}',
+    'Token-Monitor-${version}-${arch}.${ext}',
     'Token-Monitor-${version}-${arch}.${ext}',
     'Token-Monitor-Setup-${version}.${ext}',
     'Token-Monitor-${version}.${ext}'
@@ -68,11 +68,13 @@ test('release body template carries every localized release-note section', () =>
   }
 });
 
-test('release builds Windows x64, separate Debian and AppImage packages and Apple Silicon', () => {
+test('release builds Windows x64, separate x64/arm64 Debian and AppImage packages and Apple Silicon', () => {
   const { load } = require('js-yaml');
   const workflow = load(fs.readFileSync(path.join(__dirname, '..', '..', '.github', 'workflows', 'release.yml'), 'utf8'));
   const matrix = workflow.jobs.build.strategy.matrix.include;
-  assert.deepEqual(matrix.map(({ target }) => target), ['win', 'linux', 'linux-appimage', 'mac-arm64']);
+  assert.deepEqual(matrix.map(({ target }) => target), [
+    'win', 'linux', 'linux-appimage', 'linux-arm64', 'linux-appimage-arm64', 'mac-arm64'
+  ]);
   assert.deepEqual(rootPackage.build.linux.target, [{ target: 'deb', arch: ['x64'] }]);
   assert.deepEqual(rootPackage.build.win.target, [
     { target: 'nsis', arch: ['x64'] }, { target: 'portable', arch: ['x64'] }
@@ -80,6 +82,20 @@ test('release builds Windows x64, separate Debian and AppImage packages and Appl
   assert.match(matrix.find(({ target }) => target === 'linux').artifact_path, /dist\/\*\.deb/);
   assert.match(matrix.find(({ target }) => target === 'linux-appimage').artifact_path, /dist\/\*\.AppImage/);
   assert.match(rootPackage.scripts['dist:linux:appimage'], /--linux AppImage --x64 --publish never/);
+  const linuxArm64 = matrix.find(({ target }) => target === 'linux-arm64');
+  assert.equal(linuxArm64.os, 'ubuntu-24.04-arm');
+  assert.equal(linuxArm64.dist_script, 'dist:linux:arm64');
+  assert.match(linuxArm64.artifact_path, /dist\/\*-arm64\.deb/);
+  assert.match(linuxArm64.artifact_path, /dist\/latest-linux-arm64\.yml/);
+  assert.match(rootPackage.scripts['dist:linux:arm64'], /--platform=linux-arm64 .*--linux deb --arm64 --publish never/);
+  const linuxAppImageArm64 = matrix.find(({ target }) => target === 'linux-appimage-arm64');
+  assert.equal(linuxAppImageArm64.os, 'ubuntu-24.04-arm');
+  assert.equal(linuxAppImageArm64.dist_script, 'dist:linux:appimage:arm64');
+  assert.match(linuxAppImageArm64.artifact_path, /dist\/\*-arm64\.AppImage/);
+  assert.match(linuxAppImageArm64.artifact_path, /dist\/latest-linux-arm64\.yml/);
+  assert.match(rootPackage.scripts['dist:linux:appimage:arm64'], /--platform=linux-arm64 .*--linux AppImage --arm64 --publish never/);
+  const linuxArm64Verify = workflow.jobs.build.steps.find(step => step.name === 'Verify Linux arm64 package and native binaries');
+  assert.ok(linuxArm64Verify && linuxArm64Verify.run.includes('bash scripts/verify-linux-arm64.sh'));
   const mac = matrix.find(({ target }) => target === 'mac-arm64');
   assert.match(mac.os, /^macos-\d+-intel$/);
   assert.equal(mac.dist_script, 'dist:mac');

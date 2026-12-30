@@ -74,6 +74,22 @@ jobs:
               dist/*.AppImage
               dist/latest-linux.yml
               dist/*.blockmap
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            dist_script: dist:linux:arm64
+            artifact_name: token-monitor-linux-arm64
+            artifact_path: |
+              dist/*-arm64.deb
+              dist/latest-linux-arm64.yml
+              dist/*.blockmap
+          - os: ubuntu-24.04-arm
+            target: linux-appimage-arm64
+            dist_script: dist:linux:appimage:arm64
+            artifact_name: token-monitor-linux-appimage-arm64
+            artifact_path: |
+              dist/*-arm64.AppImage
+              dist/latest-linux-arm64.yml
+              dist/*.blockmap
           - os: macos-26-intel
             target: mac-arm64
             dist_script: dist:mac
@@ -123,7 +139,7 @@ jobs:
           npm run ${{ matrix.dist_script }} -- --config.npmRebuild=false
           bash scripts/verify-macos-arm64.sh
       - name: Build Linux package
-        if: matrix.target == 'linux' || matrix.target == 'linux-appimage'
+        if: matrix.target == 'linux' || matrix.target == 'linux-appimage' || matrix.target == 'linux-arm64' || matrix.target == 'linux-appimage-arm64'
         run: npm run ${{ matrix.dist_script }}
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -136,6 +152,9 @@ jobs:
           test "$(dpkg-deb -f "$deb" Package)" = token-monitor
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+      - name: Verify Linux arm64 package and native binaries
+        if: matrix.target == 'linux-arm64' || matrix.target == 'linux-appimage-arm64'
+        run: bash scripts/verify-linux-arm64.sh ${{ matrix.target == 'linux-arm64' && 'deb' || 'appimage' }}
       - name: Build unsigned Windows installer and portable application
         if: matrix.target == 'win'
         run: npm run ${{ matrix.dist_script }}
@@ -157,8 +176,8 @@ jobs:
       - name: Verify packaged update repository
         shell: bash
         env:
-          LINUX_PACKAGE_TYPE: ${{ matrix.target == 'linux' && 'deb' || matrix.target == 'linux-appimage' && 'AppImage' || '' }}
-          UPDATE_CONFIG: ${{ matrix.target == 'win' && 'dist/win-unpacked/resources/app-update.yml' || matrix.target == 'mac-arm64' && 'dist/mac-arm64/Token Monitor.app/Contents/Resources/app-update.yml' || 'dist/linux-unpacked/resources/app-update.yml' }}
+          LINUX_PACKAGE_TYPE: ${{ (matrix.target == 'linux' || matrix.target == 'linux-arm64') && 'deb' || (matrix.target == 'linux-appimage' || matrix.target == 'linux-appimage-arm64') && 'AppImage' || '' }}
+          UPDATE_CONFIG: ${{ matrix.target == 'win' && 'dist/win-unpacked/resources/app-update.yml' || matrix.target == 'mac-arm64' && 'dist/mac-arm64/Token Monitor.app/Contents/Resources/app-update.yml' || (matrix.target == 'linux-arm64' || matrix.target == 'linux-appimage-arm64') && 'dist/linux-arm64-unpacked/resources/app-update.yml' || 'dist/linux-unpacked/resources/app-update.yml' }}
         run: |
           node <<'NODE'
           const fs = require('node:fs');
@@ -232,13 +251,18 @@ jobs:
               exit 1
             fi
             cp "$file" "release-artifacts/$name"
-          done < <(find artifacts -mindepth 2 -type f ! -name 'latest-linux.yml' -print0)
+          done < <(find artifacts -mindepth 2 -type f ! -name 'latest-linux.yml' ! -name 'latest-linux-arm64.yml' -print0)
           node scripts/merge-linux-updater-metadata.js release-artifacts/latest-linux.yml artifacts/token-monitor-linux-appimage/latest-linux.yml artifacts/token-monitor-linux/latest-linux.yml
+          node scripts/merge-linux-updater-metadata.js release-artifacts/latest-linux-arm64.yml artifacts/token-monitor-linux-appimage-arm64/latest-linux-arm64.yml artifacts/token-monitor-linux-arm64/latest-linux-arm64.yml
           node scripts/verify-updater-artifact-names.js release-artifacts
           version=$(node -p "require('./package.json').version")
           for suffix in dmg zip zip.blockmap; do
             test -s "release-artifacts/Token-Monitor-$version-arm64.$suffix"
           done
+          test -s "release-artifacts/Token-Monitor-$version-arm64.deb"
+          test -s "release-artifacts/Token-Monitor-$version-arm64.AppImage"
+          test -s release-artifacts/latest-linux.yml
+          test -s release-artifacts/latest-linux-arm64.yml
           test -s release-artifacts/latest-mac.yml
       - name: Prepare reviewed release notes
         id: version
@@ -255,7 +279,7 @@ jobs:
           fs.writeFileSync(path.join(dir, 'SHA256SUMS'), assets.map(a => a.sha256+'  '+a.name).join('\n')+'\n');
           fs.writeFileSync(path.join(dir, 'release-metadata.json'), JSON.stringify({version: require('./package.json').version,
             tag: 'v'+require('./package.json').version, commit: process.env.GITHUB_SHA,
-            platforms: ['windows-x64', 'linux-deb-amd64', 'linux-appimage-x86_64', 'macos-arm64'],
+            platforms: ['windows-x64', 'linux-deb-amd64', 'linux-appimage-x86_64', 'linux-deb-arm64', 'linux-appimage-arm64', 'macos-arm64'],
             windowsSigning: 'unsigned', macSigning: 'ad-hoc', macNotarized: false, assets}, null, 2)+'\n');
           NODE
       - name: Create or resume source-matched draft

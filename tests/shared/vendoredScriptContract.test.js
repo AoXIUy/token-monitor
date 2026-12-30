@@ -20,7 +20,9 @@ const runtimeScripts = [
   'dist:win',
   'dist:win:dir',
   'dist:linux',
-  'dist:linux:appimage'
+  'dist:linux:arm64',
+  'dist:linux:appimage',
+  'dist:linux:appimage:arm64'
 ];
 
 test('runtime and packaging scripts explicitly ensure vendored tokscale', () => {
@@ -31,6 +33,8 @@ test('runtime and packaging scripts explicitly ensure vendored tokscale', () => 
   assert.match(packageJson.scripts['pack:mac:widget:x64'], /--platform=darwin-x64/);
   assert.match(packageJson.scripts['dist:win:dir'], /--platform=win32-x64/);
   assert.match(packageJson.scripts['dist:linux'], /--platform=linux-x64/);
+  assert.match(packageJson.scripts['dist:linux:arm64'], /--platform=linux-arm64/);
+  assert.match(packageJson.scripts['dist:linux:appimage:arm64'], /--platform=linux-arm64/);
 });
 
 test('agent CLI ensures the pinned binary before starting collection', () => {
@@ -57,7 +61,7 @@ test('only the mac-widget CI structural build opts out of a strict cross-arch en
   // real cross-arch build has to fail the build, not silently ship without
   // the pinned binary.
   assert.match(packageJson.scripts['pack:mac:widget:x64'], /--allow-missing-target-package/);
-  for (const name of ['dist:mac:x64', 'dist:mac:widget:x64', 'dist:mac', 'dist:mac:widget', 'dist:win', 'dist:win:dir', 'dist:linux', 'dist:linux:appimage', 'pack', 'pack:mac:widget']) {
+  for (const name of ['dist:mac:x64', 'dist:mac:widget:x64', 'dist:mac', 'dist:mac:widget', 'dist:win', 'dist:win:dir', 'dist:linux', 'dist:linux:arm64', 'dist:linux:appimage', 'dist:linux:appimage:arm64', 'pack', 'pack:mac:widget']) {
     assert.doesNotMatch(packageJson.scripts[name], /--allow-missing-target-package/, name);
   }
 });

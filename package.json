@@ -35,13 +35,15 @@
     "dist:win:prepackaged": "electron-builder --prepackaged dist/win-unpacked --win nsis portable --x64 --publish never",
     "dist:win:prepackaged:installer": "electron-builder --prepackaged dist/win-unpacked --win nsis --x64 --publish never",
     "dist:linux": "npm run ensure:tokscale -- --platform=linux-x64 && electron-builder --config scripts/electron-builder.config.js --linux --x64 --publish never",
+    "dist:linux:arm64": "npm run ensure:tokscale -- --platform=linux-arm64 && electron-builder --config scripts/electron-builder.config.js --linux deb --arm64 --publish never",
     "verify:release-artifact-names": "node scripts/verify-updater-artifact-names.js dist",
     "benchmark:hub-bandwidth": "node scripts/benchmark-hub-bandwidth.js",
     "lint": "eslint .",
     "typecheck": "tsc --project tsconfig.json",
     "verify": "npm run lint && npm run typecheck && npm test",
     "verify:plugins": "electron scripts/test-plugin-icons.cjs && electron scripts/test-plugin-trusted.cjs && electron scripts/test-plugin-trusted-runtime.cjs && electron scripts/test-plugin-trusted-app.cjs && electron scripts/test-plugin-trusted-surfaces.cjs && electron scripts/test-plugin-dashboard.cjs && electron scripts/test-plugin-dashboard.cjs --kit && electron scripts/test-plugin-dashboard.cjs --intelligence",
-    "dist:linux:appimage": "npm run ensure:tokscale -- --platform=linux-x64 && electron-builder --config scripts/electron-builder.config.js --linux AppImage --x64 --publish never"
+    "dist:linux:appimage": "npm run ensure:tokscale -- --platform=linux-x64 && electron-builder --config scripts/electron-builder.config.js --linux AppImage --x64 --publish never",
+    "dist:linux:appimage:arm64": "npm run ensure:tokscale -- --platform=linux-arm64 && electron-builder --config scripts/electron-builder.config.js --linux AppImage --arm64 --publish never"
   },
   "build": {
     "beforePack": "scripts/build-windows-dock.js",
@@ -134,7 +136,7 @@
       "verifyUpdateCodeSignature": false
     },
     "linux": {
-      "artifactName": "Token-Monitor-${version}-amd64.${ext}",
+      "artifactName": "Token-Monitor-${version}-${arch}.${ext}",
       "target": [
         {
           "target": "deb",

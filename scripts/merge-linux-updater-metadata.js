@@ -21,10 +21,28 @@ function parseMetadata(contents, extension) {
   return info;
 }
 
+function linuxArchForFile(url, extension) {
+  if (url.endsWith(`-arm64.${extension}`)) return 'arm64';
+  if (extension === 'AppImage' && url.endsWith('-x86_64.AppImage')) return 'x64';
+  if (extension === 'deb' && url.endsWith('-amd64.deb')) return 'x64';
+  return 'unknown';
+}
+
+function resolveFeedArch(info, extension) {
+  const arches = new Set(info.files.map(file => linuxArchForFile(file.url, extension)));
+  if (arches.size !== 1 || arches.has('unknown')) {
+    throw new Error(`Unsupported or mixed ${extension} updater architecture`);
+  }
+  return [...arches][0];
+}
+
 function mergeLinuxUpdaterMetadata(appImageContents, debianContents) {
   const image = parseMetadata(appImageContents, 'AppImage');
   const debian = parseMetadata(debianContents, 'deb');
   if (image.version !== debian.version) throw new Error('Linux updater versions differ');
+  const imageArch = resolveFeedArch(image, 'AppImage');
+  const debianArch = resolveFeedArch(debian, 'deb');
+  if (imageArch !== debianArch) throw new Error('Linux updater architectures differ');
   const files = [...image.files, ...debian.files];
   if (new Set(files.map(file => file.url)).size !== files.length) throw new Error('Duplicate Linux updater files');
   // AppImage remains the legacy primary; current updaters select their own file
@@ -36,7 +54,16 @@ if (require.main === module) {
   const [output, image, debian] = process.argv.slice(2);
   if (!output || !image || !debian) throw new Error('Usage: merge-linux-updater-metadata <output> <AppImage.yml> <deb.yml>');
   const contents = mergeLinuxUpdaterMetadata(fs.readFileSync(image, 'utf8'), fs.readFileSync(debian, 'utf8'));
-  if (yaml.load(contents).version !== require('../package.json').version) throw new Error('Linux metadata version differs from source');
+  const parsed = yaml.load(contents);
+  if (parsed.version !== require('../package.json').version) throw new Error('Linux metadata version differs from source');
+  const baseName = path.basename(output);
+  const feedArch = resolveFeedArch({ files: parsed.files.filter(file => file.url.endsWith('.AppImage')) }, 'AppImage');
+  if (baseName === 'latest-linux-arm64.yml' && feedArch !== 'arm64') {
+    throw new Error('latest-linux-arm64.yml must reference arm64 artifacts');
+  }
+  if (baseName === 'latest-linux.yml' && feedArch !== 'x64') {
+    throw new Error('latest-linux.yml must reference x64 artifacts');
+  }
   fs.writeFileSync(output, contents);
 }
 

@@ -1,10 +1,10 @@
 # 此分支的正式桌面发布
 
-发布仓库和应用内更新源均为 `AoXIUy/token-monitor`。此分支发布 Windows x64 安装版和便携版、Linux amd64 `.deb` 和 x86_64 AppImage、macOS arm64 DMG 和 ZIP。原作者与 MIT 版权保持不变。
+发布仓库和应用内更新源均为 `AoXIUy/token-monitor`。此分支发布 Windows x64 安装版和便携版、Linux amd64 / arm64 `.deb` 与 x86_64 / arm64 AppImage、macOS arm64 DMG 和 ZIP。原作者与 MIT 版权保持不变。
 
 发布源码必须通过 `npm run verify`，并有匹配的稳定版本 `package.json`、锁文件和 `docs/releases/<version>.md`。从 **Actions → Release → Run workflow → main** 手动发布，或推送 `v<version>` 标签，每次只选一种方式。手动发布按源码版本创建标签；已有标签必须指向当前源码提交。不要移动已发布标签或覆盖公开附件；新源码使用新版本。
 
-工作流先在 Node 22 / 24 执行完整校验，然后在 Windows、Ubuntu 和 macOS runner 打包。发布前检查 Windows 未签名状态、Debian 包名 / 版本 / amd64 架构、打包内的更新仓库和更新元数据引用。它生成 `SHA256SUMS` 与记录源码 SHA、平台、Windows 和 macOS 签名状态及公证状态的 `release-metadata.json`，先上传到草稿，确认所有附件上传完整后才公开并标记 latest。已公开的版本拒绝再次发布；仅允许相同源码的草稿恢复上传。
+工作流先在 Node 22 / 24 执行完整校验，然后在 Windows、Ubuntu x64 / arm64 和 macOS runner 打包。发布前检查 Windows 未签名状态、Debian 包名 / 版本 / amd64 与 arm64 架构、arm64 ELF 与原生扫描器执行、打包内的更新仓库和更新元数据引用。它生成 `SHA256SUMS` 与记录源码 SHA、平台、Windows 和 macOS 签名状态及公证状态的 `release-metadata.json`，先上传到草稿，确认所有附件上传完整后才公开并标记 latest。已公开的版本拒绝再次发布；仅允许相同源码的草稿恢复上传。
 
 ## Windows 签名与更新
 
@@ -14,7 +14,9 @@
 
 ## Linux 安装包
 
-运行 `npm run dist:linux` 构建 `Token-Monitor-<version>-amd64.deb`；维护者字段使用仓库维护者的 GitHub noreply 地址。下载后用 `sudo apt install ./Token-Monitor-<version>-amd64.deb` 安装。应用检查本仓库的 `latest-linux.yml`，通过“查看 release”下载更新并重新安装。AppImage 使用 `npm run dist:linux:appimage` 单独构建，输出 `Token-Monitor-<version>-x86_64.AppImage`，赋予执行权限后运行，支持应用内下载更新。两种 Linux 包在独立 runner 构建，避免 Debian 的 `package-type` 文件进入 AppImage；发布时合并两份 `latest-linux.yml`，保留各自文件名、大小和 SHA-512。
+- **x86_64 / amd64**：运行 `npm run dist:linux` 构建 `Token-Monitor-<version>-amd64.deb`（`sudo apt install ./Token-Monitor-<version>-amd64.deb` 安装）；运行 `npm run dist:linux:appimage` 单独构建 `Token-Monitor-<version>-x86_64.AppImage`。发布时合并两份 `latest-linux.yml`，保留各自文件名、大小和 SHA-512。
+- **arm64 / aarch64**：在原生 `ubuntu-24.04-arm` runner 上运行 `npm run dist:linux:arm64` 构建 `Token-Monitor-<version>-arm64.deb`（`sudo apt install ./Token-Monitor-<version>-arm64.deb` 安装）；运行 `npm run dist:linux:appimage:arm64` 单独构建 `Token-Monitor-<version>-arm64.AppImage`。通过 `bash scripts/verify-linux-arm64.sh <deb|appimage>` 校验 Debian 元数据、Electron / `tokscale` / `koffi` 的 `AArch64` ELF 架构并在原生 arm64 环境执行验证；发布时合并两份 `latest-linux-arm64.yml`。
+- 两种架构的 `.deb` 与 AppImage 均在独立 runner 构建，避免 Debian 的 `package-type` 文件进入 AppImage；维护者字段使用仓库维护者的 GitHub noreply 地址。AppImage 赋予执行权限后运行并支持应用内下载更新，`.deb` 通过“查看 release”下载更新并重新安装。
 
 ## macOS Apple Silicon
 
