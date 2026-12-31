@@ -5,6 +5,7 @@ import { FIXED_RANGE_HEADER, FIXED_RANGE_VERSION, legacyFixedRangeView, rangesMa
 import { publicLimits, projectLimitPlanLabels } from './shared/limits/core.js';
 import subscriptionDisplay from './shared/subscriptionDisplay.js';
 import currency from './shared/currency.js';
+import systemReadings from './shared/system/readings.js';
 import syncContent from './shared/syncContent.js';
 import {
   aggregateDevices,
@@ -224,6 +225,7 @@ function sortJsonObjectKeys(_key, value) {
 export class HubDO {
   constructor(state, env) {
     this.state = state;
+    this.systemReadings = systemReadings.createReadings();
     this.uploadBaselines = uploadDelta.createUploadBaselines();
     this.fixedRangeUploads = fixedRangeUploads.createFixedRangeUploads();
     this.projectUploads = projectPages.createProjectUploads();
@@ -929,6 +931,20 @@ export class HubDO {
     }
 
     await this.ensureTitlePrivacy();
+
+    if (url.pathname === '/api/system') {
+      if (request.method === 'GET' || request.method === 'HEAD') {
+        return jsonResponse(200, { devices: this.systemReadings.list() }, {}, request);
+      }
+      if (request.method === 'PUT') {
+        try {
+          if (this.systemReadings.put(await readBoundedJson(request, 4096))) return jsonResponse(200, { ok: true, watched: this.systemReadings.watched() });
+        } catch (error) {
+          if (error.status === 413) return jsonResponse(413, { error: 'payload_too_large' });
+        }
+        return jsonResponse(400, { error: 'invalid_reading' });
+      }
+    }
 
     if (url.pathname === '/api/all-time-projects') return this.handleProjectPages(request, url);
     if (url.pathname === '/api/fixed-ranges') return this.handleFixedRanges(request, url);

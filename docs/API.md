@@ -6,7 +6,7 @@ The hub exposes a small JSON HTTP API.
 
 Authentication requirements apply across both the Node hub and the Cloudflare Worker. `GET /api/health` is always available without authentication (returning a minimal `{ "ok": true }` payload when unauthenticated and full deployment/build metadata when authenticated), and the Worker can also serve `GET /api/public/stats` without a secret when `PUBLIC_STATS_ENABLED=1` (see [the Worker README](../worker/README.md)); every other data endpoint requires authentication.
 
-Without a configured secret, both the Cloudflare Worker and the Node hub refuse protected routes with `503` (`{ "error": "secret_required" }`). On the Node hub, an unauthenticated loopback-only instance requires explicit opt-in via `--allow-insecure-local-no-auth` (`TOKEN_MONITOR_ALLOW_INSECURE_LOCAL_NO_AUTH=1`), and non-loopback binds require a secret of at least 24 characters. The Node hub also supports optional scoped tokens (`TOKEN_MONITOR_READ_SECRET`, `TOKEN_MONITOR_INGEST_SECRET`, `TOKEN_MONITOR_ADMIN_SECRET`), per-IP authentication failure rate limiting (`429` with `Retry-After`), `Host` header validation, and native HTTPS (`--tls-cert`/`--tls-key` or `--tls-pfx` with zero-downtime `SIGHUP`/file-watch reload and HSTS).
+Without a configured secret, both the Cloudflare Worker and the Node hub refuse protected routes with `503` (`{ "error": "secret_required" }`). On the Node hub, an unauthenticated loopback-only instance requires explicit opt-in via `--allow-insecure-local-no-auth` (`TOKEN_MONITOR_ALLOW_INSECURE_LOCAL_NO_AUTH=1`) — though `/api/system` still requires a configured secret and returns `403` — and non-loopback binds require a secret of at least 24 characters. The Node hub also supports optional scoped tokens (`TOKEN_MONITOR_READ_SECRET`, `TOKEN_MONITOR_INGEST_SECRET`, `TOKEN_MONITOR_ADMIN_SECRET`), per-IP authentication failure rate limiting (`429` with `Retry-After`), `Host` header validation, and native HTTPS (`--tls-cert`/`--tls-key` or `--tls-pfx` with zero-downtime `SIGHUP`/file-watch reload and HSTS).
 
 Send the secret in a request header:
 
@@ -23,6 +23,16 @@ X-Token-Monitor-Secret: <secret>
 The Node hub is header-only. On the Cloudflare Worker, `?secret=` is disabled by default and only accepted on `GET` / `HEAD /api/stats` when `ALLOW_QUERY_SECRET=1` is explicitly enabled for legacy widget runtimes that cannot set `Authorization`.
 
 During Node Hub shutdown, new requests are rejected with `503`, `{ "error": "hub_stopping" }` and `Connection: close`, including requests completed on previously connected sockets. A client still sending a request body may instead observe a closed or reset connection before it receives the response. Already-admitted uploads can finish during the drain period; remaining HTTP connections are force-closed after a five-second timer target. Pending usage is saved before and after draining. This lifecycle response does not apply to the Cloudflare Worker.
+
+## `PUT /api/system` and `GET /api/system`
+
+Both routes require a configured Hub secret. A Node Hub without a secret returns 503 (or 403 when `--allow-insecure-local-no-auth` is enabled). A Worker without a secret returns 503. Desktop users can opt in to sharing in Sync settings for the current Hub URL and device ID. Headless agents can set `TOKEN_MONITOR_SYSTEM=1` with an authenticated Hub. One-shot and dry-run agents never publish readings.
+
+The shared Hub secret grants access to read and publish live readings for any device ID. The Hub accepts the ID supplied by the publisher without verifying device ownership. A viewer can fetch the entire live list even when it has local sharing turned off. Use HTTPS or an encrypted tunnel for both GET and PUT on untrusted networks. Plain HTTP exposes the Hub secret and readings in either direction. A plain HTTP GET can expose readings that other devices published over HTTPS.
+
+PUT accepts a JSON object up to 4096 bytes with a nonblank `deviceId` (up to 200 characters), positive `total` memory bytes and `ram` bytes in use. Optional `cpu` and `gpu` are percentages from 0 to 100. Optional `rx`, `tx`, `read` and `write` are nonnegative bytes per second. Missing measurements are null. Successful writes return `{"ok":true,"watched":<boolean>}`, where `watched` reports whether any client has read the list in the last 15 seconds. Invalid readings return 400 and oversized bodies return 413.
+
+GET returns `{"devices":[...]}` with the latest reading and Hub-provided `ageMs` for each reporting device. Publishers send every ten seconds while `watched` is true and every 30 seconds while it is false; a Hub that omits the field gets the ten-second cadence. Each Hub instance stores the latest readings for at most 128 devices in memory. GET removes readings that were received 45 seconds or more ago before returning the list. On an idle Hub those readings may remain in memory until the next GET, replacement, capacity eviction, restart or Worker eviction. Process names and PIDs stay local. Accounting, public stats, history and SSE do not carry these readings.
 
 ## `GET /api/health`
 

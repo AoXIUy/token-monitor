@@ -1847,6 +1847,7 @@ function createHub({
     if (auth.scope === 'ingest') {
       if (method === 'POST' && (pathname === '/api/ingest' || pathname === '/api/ingest/delta' || pathname === '/api/ingest/compact')) return true;
       if (method === 'PUT' && pathname === '/api/fixed-ranges') return true;
+      if (method === 'PUT' && pathname === '/api/system') return true;
       if (method === 'GET' && pathname === '/api/sync/content') return true;
       if (method === 'PUT' && /^\/api\/sync\/titles\/[^/]+$/.test(pathname)) return true;
       if (method === 'GET' && pathname === `${CONVERSATION_BASE}/poll`) return true;
@@ -1988,6 +1989,7 @@ function createHub({
     }
     queueStatsBroadcast('fixed-ranges');
   }
+  const systemReadings = require('../shared/system/readings').createReadings();
   const uploadBaselines = createUploadBaselines();
   const conversationRelay = createSessionConversationRelay({ enabled: sessionConversations === true,
     getDevice: (id) => store.devices[id] });
@@ -2700,6 +2702,21 @@ function createHub({
           return sendJson(res, 500, { error: 'storage_error', message: 'Failed to persist hub state' });
         }
         return sendJson(res, 400, { error: 'bad_request', message: sanitizeClientErrorMessage(error, 'Invalid sync request') });
+      }
+    }
+
+    if (url.pathname === '/api/system') {
+      if (!hasAnySecret) return sendJson(res, 403, { error: 'secret_required' });
+      if (req.method === 'GET') return sendJson(res, 200, { devices: systemReadings.list() });
+      if (req.method === 'PUT') {
+        try {
+          if (systemReadings.put(await readJsonBody(req, 4096))) return sendJson(res, 200, { ok: true, watched: systemReadings.watched() });
+        } catch (error) {
+          if (error.code === 'payload_too_large') {
+            return sendPayloadTooLarge(req, res, { error: 'payload_too_large' }, extraHeadersForReq(req));
+          }
+        }
+        return sendJson(res, 400, { error: 'invalid_reading' });
       }
     }
 
