@@ -229,3 +229,21 @@ test('reopening a closing surface puts it above surfaces opened during its exit'
   assert.equal(menu.classList.contains('content-blur-source'), true);
   f.controller.dispose();
 });
+
+test('content-blur-disabled skips SVG filter creation and releases active filters', () => {
+  const f = fixture(), menu = f.surface();
+  f.toggle(menu, true); f.tick();
+  assert.equal(f.definitions.children.length, 1);
+  f.document.documentElement.classList.add('content-blur-disabled');
+  f.appearanceChanged(); f.tick();
+  assert.equal(f.definitions.children.length, 0);
+  assert.equal(f.root.classList.contains('content-blur-source'), false);
+  assert.equal(f.frames.size, 0);
+
+  // Opening another surface while disabled does not recreate SVG filters.
+  const dialog = f.surface('sync-content-dialog');
+  f.toggle(dialog, true); f.tick();
+  assert.equal(f.definitions.children.length, 0);
+  assert.equal(f.root.classList.contains('content-blur-source'), false);
+  f.controller.dispose();
+});

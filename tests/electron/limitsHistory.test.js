@@ -1148,6 +1148,50 @@ test('refreshing the visible history does not cancel an in-flight account switch
   assert.equal(f.lastPayload.title, 'B');
 });
 
+test('non-positionable environments skip external history windows and forward inline refreshes', async t => {
+  const owner = new EventEmitter();
+  owner.webContents = { getZoomFactor: () => 1, send() {} };
+  owner.isVisible = () => true;
+  owner.isDestroyed = () => false;
+  let constructed = 0;
+  class UnexpectedWindow {
+    constructor() { constructed += 1; }
+    static fromWebContents(sender) { return sender === owner.webContents ? owner : null; }
+  }
+  const handlers = new Map();
+  const remembered = [];
+  let inlineRefreshes = 0;
+  const controller = createLimitsHistoryController({
+    BrowserWindow: UnexpectedWindow,
+    screen: {
+      getDisplayMatching: () => { throw new Error('must not query display'); },
+      getCursorScreenPoint: () => { throw new Error('must not query cursor'); }
+    },
+    ipcMain: { handle: (name, fn) => handlers.set(name, fn), on: (name, fn) => handlers.set(name, fn) },
+    isOwner: (win) => win === owner,
+    read: async () => ({ source: 'local' }),
+    canPosition: () => false,
+    onInlineRefresh: () => { inlineRefreshes += 1; },
+    rememberWindow: (providerId, windowKey) => remembered.push([providerId, windowKey])
+  });
+  t.after(() => controller.dispose());
+  controller.register();
+
+  const opened = await handlers.get('limitsHistory:open')(
+    { sender: owner.webContents },
+    { key: 'codex:acct', rect: { x: 0, y: 40, width: 300, height: 80 }, interactive: true }
+  );
+  assert.equal(opened, false);
+  assert.equal(constructed, 0);
+
+  await controller.refresh();
+  assert.equal(inlineRefreshes, 1);
+
+  // Card-only channel still rejects non-card senders even when inline mode is active.
+  handlers.get('limitsHistory:rememberWindow')({ sender: owner.webContents }, 'codex', 'weekly');
+  assert.deepEqual(remembered, []);
+});
+
 test('pinning the visible history supersedes an earlier explicit account switch', async t => {
   const f = previewFixture(t);
   f.pending = Promise.resolve({ source: 'a', title: 'A' });

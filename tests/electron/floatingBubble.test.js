@@ -45,6 +45,19 @@ test('floating bubble is available only for enabled movable window modes', () =>
   assert.equal(canUseFloatingBubble({ floatingBubbleEnabled: false, windowBehavior: 'floating', trayMode: false }), false);
   assert.equal(canUseFloatingBubble({ floatingBubbleEnabled: true, windowBehavior: 'desktop', trayMode: false }), false);
   assert.equal(canUseFloatingBubble({ floatingBubbleEnabled: true, windowBehavior: 'floating', trayMode: true }), false);
+  assert.equal(
+    canUseFloatingBubble({ floatingBubbleEnabled: true, windowBehavior: 'floating', trayMode: false }, { canPosition: false }),
+    false
+  );
+  assert.equal(
+    floatingBubbleCollapsePlan(
+      { x: 120, y: 120, width: 360, height: 520 },
+      workArea,
+      { floatingBubbleEnabled: true, windowBehavior: 'floating', trayMode: false },
+      { canPosition: false }
+    ),
+    null
+  );
 });
 
 test('floating bubble native glass follows the system glass setting', () => {

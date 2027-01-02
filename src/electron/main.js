@@ -7,8 +7,9 @@ const path = require('node:path');
 const { contentSecurityPolicyForRequest } = require('./contentSecurityPolicy');
 const { activeHubProfile, initializeHubProfiles, prepareHubProfilePatch } = require('./hubProfiles');
 const { app, BaseWindow, BrowserWindow, WebContentsView, clipboard, ClipboardItem, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, Notification, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, webContents } = require('electron');
-// The renderer's 8 MiB semi-space keeps the long-lived widget lean.
-const RENDERER_JS_FLAGS = '--max-semi-space-size=8 --expose-gc';
+// A 16 MiB semi-space keeps the shared process-per-site renderer lean while
+// avoiding frequent young-gen scavenger pauses when multiple surfaces run.
+const RENDERER_JS_FLAGS = '--max-semi-space-size=16 --expose-gc';
 const existingJsFlags = app.commandLine.getSwitchValue('js-flags').trim();
 app.commandLine.appendSwitch('js-flags', existingJsFlags ? `${existingJsFlags} ${RENDERER_JS_FLAGS}` : RENDERER_JS_FLAGS);
 
@@ -355,7 +356,12 @@ const { normalizeAntigravityQuotaSource } = require('../shared/providers/antigra
 const { DEFAULT_WIDGET_KIND, requestMacWidgetReload, resetMacWidgetReloadThrottle } = require('./macWidget/reloader');
 const { WIDGET_DEMAND_MARKER, WIDGET_DEMAND_PROVISIONAL_MARKER, createMacWidgetDemandState } = require('./macWidget/demand');
 const linuxAutostart = require('./linuxAutostart');
-const { canPositionWindow, suppressLinuxSystemContextMenu } = require('./linuxDisplayServer');
+const {
+  canPositionWindow,
+  resolveLinuxDisplayServerInfo,
+  stripOzonePlatformArgs,
+  suppressLinuxSystemContextMenu
+} = require('./linuxDisplayServer');
 const { codexAccountIdForProvider, localLiveCodexProvider } = require('./renderer/accountIdentity');
 const { createTrayTemplates } = require('./trayTemplates.mts');
 const {
@@ -624,6 +630,9 @@ const diagnosticJournal = createDiagnosticJournal();
 const recoverMacWidgetLaunchServicesRegistration = createMacWidgetLaunchServicesRecovery();
 
 app.setName(APP_NAME);
+if (process.platform === 'linux' && typeof app.setDesktopName === 'function') {
+  app.setDesktopName('token-monitor.desktop');
+}
 if (process.platform === 'win32') app.setAppUserModelId('com.javis.tokenmonitor');
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.exit(0);
@@ -1578,7 +1587,7 @@ function stopPersistBoundsTimer() {
 
 function floatingBubblePayload() {
   return {
-    enabled: canUseFloatingBubble(settings),
+    enabled: canUseFloatingBubble(settings, { canPosition: typeof canPositionWindow !== 'function' || canPositionWindow() }),
     collapsed: floatingBubbleState.collapsed,
     side: floatingBubbleState.side
   };
@@ -1822,6 +1831,7 @@ function maybeCollapseFloatingBubble(bounds) {
   if (!display) return false;
   const collapsedArea = collapsedAreaForDisplay(display);
   const plan = floatingBubbleCollapsePlan(intendedWindowBounds(expandedBoundsForCollapse(mainWindow, bounds)), display.workArea, settings, {
+    canPosition: canPositionWindow(),
     collapsed: floatingBubbleState.collapsed,
     suppressNextCollapse: floatingBubbleState.suppressNextCollapse,
     collapsedArea,
@@ -1901,7 +1911,7 @@ function expandFloatingBubble(options = {}) {
 
 function scheduleFloatingBubbleAutoCollapse() {
   stopFloatingBubbleAutoCollapseTimer();
-  if (!canUseFloatingBubble(settings) || floatingBubbleState.collapsed) return;
+  if (!canUseFloatingBubble(settings, { canPosition: typeof canPositionWindow !== 'function' || canPositionWindow() }) || floatingBubbleState.collapsed) return;
   floatingBubbleAutoCollapseTimer = setTimeout(() => {
     floatingBubbleAutoCollapseTimer = null;
     if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFocused()) return;
@@ -1914,7 +1924,7 @@ function syncFloatingBubbleAvailability() {
     expandFloatingBubble({ focus: false });
     return;
   }
-  if (!canUseFloatingBubble(settings)) {
+  if (!canUseFloatingBubble(settings, { canPosition: typeof canPositionWindow !== 'function' || canPositionWindow() })) {
     if (floatingBubbleState.collapsed) expandFloatingBubble({ focus: false });
     else {
       floatingBubbleState.side = null;
@@ -2763,6 +2773,15 @@ function pushOnboardingDiscovery(stats, reason) {
 }
 let limitsHistoryController = null;
 
+function notifyInlineLimitsHistoryChanged() {
+  if (canPositionWindow()) return;
+  for (const win of [mainWindow, dashboardWindow]) {
+    if (win && !win.isDestroyed() && win.isVisible()) {
+      try { win.webContents.send('limitsHistory:changed'); } catch (_) {}
+    }
+  }
+}
+
 function getLimitsHistoryStore() {
   if (!limitsHistoryStore) limitsHistoryStore = createLimitsHistoryStore(path.join(app.getPath('userData'), 'limits-history.sqlite'), {
     onError: error => console.log(`[limits-history] ${error.message}`),
@@ -2841,6 +2860,8 @@ function getLimitsHistoryController() {
     read: limitsHistoryPayload,
     getOpenMode: () => settings.limitsHistoryOpenMode,
     rememberWindow: rememberLimitsHistoryWindow,
+    canPosition: typeof canPositionWindow === 'function' ? canPositionWindow : () => true,
+    onInlineRefresh: typeof notifyInlineLimitsHistoryChanged === 'function' ? notifyInlineLimitsHistoryChanged : null,
     getMaterialOptions: () => ({ ...nativeMaterialOptions(), windowsBackdrop: settings.windowsBackdrop, radius: 14 })
   });
   return limitsHistoryController;
@@ -3030,6 +3051,7 @@ function setLatestHubStatsCache(stats, source, generation, identity) {
 
 const diagnosticSnapshotBuilder = createDiagnosticSnapshotBuilder({
   getSettings: () => settings,
+  getDisplayServer: () => resolveLinuxDisplayServerInfo({ savedPreference: settings?.linuxDisplayServer }),
   getEffectiveHubConfig: effectiveHubConfig,
   getDeviceRuntime: () => deviceRuntimeHandle,
   getEmbeddedHub: () => embeddedHub,
@@ -5300,9 +5322,14 @@ function revealPopover(clickPoint, summon) {
   applyMacActivationPolicy();
   applyMacSpaceBehavior(true);
   applyWindowSettings();
-  const size = intendedWindowBounds(mainWindow.getBounds());
-  const target = popoverBounds(tray, size.width, size.height, { clickPoint });
-  mainWindow.setBounds(target);
+  const currentBounds = mainWindow.getBounds();
+  const size = intendedWindowBounds(currentBounds);
+  if (typeof canPositionWindow !== 'function' || canPositionWindow()) {
+    const target = popoverBounds(tray, size.width, size.height, { clickPoint });
+    mainWindow.setBounds(target);
+  } else if (currentBounds.width !== size.width || currentBounds.height !== size.height) {
+    mainWindow.setSize(size.width, size.height);
+  }
   suppressNextBlurHide = true;
   const showSyncAt = Date.now();
   mainWindow.show();
@@ -6672,6 +6699,21 @@ function configureWindowToggleShortcut() {
   return windowShortcutRegistration.configure(settings.windowToggleShortcut, app.isReady());
 }
 
+function relaunchDesktopApp({ extraArgs = [], stripArgs = [] } = {}) {
+  const stripSet = new Set(stripArgs);
+  const baseArgs = stripOzonePlatformArgs(process.argv.slice(1)).filter((arg) => !stripSet.has(arg));
+  const args = [...baseArgs, ...extraArgs];
+  if (process.platform === 'linux') {
+    if (typeof markInheritedFdsCloseOnExec === 'function') markInheritedFdsCloseOnExec();
+    if (typeof prepareLinuxProcessEnvForRelaunch === 'function') prepareLinuxProcessEnvForRelaunch();
+  }
+  const execPath = process.platform === 'linux' && app.isPackaged && process.env.APPIMAGE
+    ? process.env.APPIMAGE
+    : undefined;
+  app.relaunch({ ...(execPath ? { execPath } : {}), args });
+  requestAppQuit();
+}
+
 function ensureTray() {
   const effectiveSettings = typeof settingsWithOnboardingPreview === 'function' ? settingsWithOnboardingPreview() : settings;
   if (!shouldCreateTray(effectiveSettings)) return false;
@@ -7901,10 +7943,11 @@ function createWindow(boundsOverride, options = {}) {
     maxWidth: bounds.width,
     maxHeight: bounds.height
   };
+  const canPosition = typeof canPositionWindow !== 'function' || canPositionWindow();
   const windowOptions = {
     width: bounds.width,
     height: bounds.height,
-    ...(typeof bounds.x === 'number' ? { x: bounds.x, y: bounds.y } : {}),
+    ...(canPosition && typeof bounds.x === 'number' ? { x: bounds.x, y: bounds.y } : {}),
     ...(collapsedFloatingBubble ? collapsedSizeLimits : WINDOW_LIMITS),
     frame: false,
     transparent: !windowsTrayPopover,
@@ -8103,7 +8146,8 @@ function handleZoomShortcut(event, input, sourceWindow = mainWindow) {
   if (input.type !== 'keyDown') return;
   const key = input.key;
   if (key === 'Escape' && sourceWindow === mainWindow && mainWindow && !mainWindow.isDestroyed()
-    && !input.control && !input.meta && !input.alt && !input.shift && canUseFloatingBubble(settings)) {
+    && !input.control && !input.meta && !input.alt && !input.shift
+    && canUseFloatingBubble(settings, { canPosition: typeof canPositionWindow !== 'function' || canPositionWindow() })) {
     event.preventDefault();
     maybeCollapseFloatingBubble(mainWindow.getBounds());
     return;
@@ -8239,7 +8283,7 @@ function persistDashboardWindowBounds(win) {
   const bounds = normalWindowBounds(win) || pendingDashboardWindowBounds;
   if (!bounds) return;
   pendingDashboardWindowBounds = null;
-  if (!canPositionWindow()) {
+  if (typeof canPositionWindow === 'function' && !canPositionWindow()) {
     bounds.x = settings.dashboardWindowBounds?.x;
     bounds.y = settings.dashboardWindowBounds?.y;
   }
@@ -8249,7 +8293,7 @@ function persistDashboardWindowBounds(win) {
 function restoredDashboardBounds() {
   const saved = restoredBounds(settings?.dashboardWindowBounds, DASHBOARD_WINDOW_LIMITS);
   const bounds = saved || DEFAULT_DASHBOARD_WINDOW;
-  const canPosition = canPositionWindow();
+  const canPosition = typeof canPositionWindow !== 'function' || canPositionWindow();
   const { workArea } = (canPosition && displayForBounds(saved)) || screen.getPrimaryDisplay();
   const width = Math.min(bounds.width, workArea.width);
   const height = Math.min(bounds.height, workArea.height);
@@ -9579,7 +9623,7 @@ app.whenReady().then(() => {
   ipcMain.handle('floatingBubble:peek', () => expandFloatingBubble({ focus: false }));
   ipcMain.handle('floatingBubble:collapseIfIdle', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return false;
-    if (floatingBubbleState.collapsed || !canUseFloatingBubble(settings)) return false;
+    if (floatingBubbleState.collapsed || !canUseFloatingBubble(settings, { canPosition: typeof canPositionWindow !== 'function' || canPositionWindow() })) return false;
     if (mainWindow.isFocused()) return false; // promoted to a focused window; let blur handle collapse
     const bounds = mainWindow.getBounds();
     if (typeof screen.getCursorScreenPoint === 'function') {
@@ -9594,7 +9638,7 @@ app.whenReady().then(() => {
     return maybeCollapseFloatingBubble(bounds);
   });
   ipcMain.handle('floatingBubble:setCollapsedSize', (_event, size) => {
-    if (!size || !canUseFloatingBubble(settings)) return false;
+    if (!size || !canUseFloatingBubble(settings, { canPosition: typeof canPositionWindow !== 'function' || canPositionWindow() })) return false;
     const width = Math.round(Number(size.width));
     const height = Math.round(Number(size.height));
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return false;
@@ -9651,6 +9695,7 @@ app.whenReady().then(() => {
     }
   });
   ipcMain.handle('floatingBubble:move', (_event, delta) => {
+    if (!canPositionWindow()) return false;
     if (!mainWindow || mainWindow.isDestroyed() || !floatingBubbleState.collapsed) return false;
     const current = mainWindow.getBounds();
     const layoutBounds = floatingBubbleLayoutBounds(current, floatingBubbleState.contentSize, floatingBubbleState.collapsedBounds);
@@ -10879,6 +10924,8 @@ app.whenReady().then(() => {
     loginItemSupported: loginItemEnabledHere(),
     loginItemOpenAtLogin: currentLoginItemState(),
     skipTaskbarSupported: process.platform === 'win32' || process.platform === 'darwin' || supportsLinuxSkipTaskbar(),
+    windowPositioningSupported: canPositionWindow(),
+    displayServer: resolveLinuxDisplayServerInfo({ savedPreference: settings?.linuxDisplayServer }),
     systemDarkUi: currentSystemDarkTrayUi(),
     leaderboardAvailable: Boolean(leaderboardUrl(process.env.TOKEN_MONITOR_LEADERBOARD_URL))
   }));
@@ -10960,6 +11007,23 @@ app.whenReady().then(() => {
       .catch((error) => ({ ok: false, error: error.message }));
   });
   ipcMain.handle('app:openUserData', () => shell.openPath(app.getPath('userData')));
+  ipcMain.handle('app:relaunch', () => {
+    relaunchDesktopApp();
+    return { ok: true };
+  });
+  ipcMain.handle('limitsHistory:read', async (event, key) => {
+    const senderWin = BrowserWindow.fromWebContents(event.sender);
+    if (!senderWin || (senderWin !== mainWindow && senderWin !== dashboardWindow)) return null;
+    if (typeof key !== 'string' || !key || key.length > 2048) return null;
+    if (settings?.limitsHistoryOpenMode === 'off') return null;
+    return limitsHistoryPayload(key);
+  });
+  ipcMain.on('limitsHistory:rememberInlineWindow', (event, provider, windowKey) => {
+    if (canPositionWindow()) return;
+    const senderWin = BrowserWindow.fromWebContents(event.sender);
+    if (!senderWin || (senderWin !== mainWindow && senderWin !== dashboardWindow)) return;
+    rememberLimitsHistoryWindow(provider, windowKey);
+  });
   ipcMain.handle('antigravity:accounts', () => antigravityAccountsForRenderer());
   ipcMain.handle('workbuddy:accounts', () => workbuddyAccountsForRenderer());
   ipcMain.handle('workbuddy:addAccount', (_event, realm) => workbuddyAccountOperation((service) => service.addAccount(realm)));

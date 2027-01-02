@@ -1,6 +1,7 @@
 {
   "name": "token-monitor",
   "productName": "Token Monitor",
+  "desktopName": "token-monitor.desktop",
   "version": "0.130.1",
   "description": "Live token & cost widget for Claude Code, Codex & Hermes — local-first, optional multi-device sync.",
   "main": "src/electron/launch.js",
@@ -161,6 +162,7 @@
         }
       ],
       "category": "Development",
+      "syncDesktopName": true,
       "maintainer": "AoXIUy <78833411+AoXIUy@users.noreply.github.com>",
       "icon": "assets/icon.png",
       "synopsis": "Live token & cost widget for AI coding tools",

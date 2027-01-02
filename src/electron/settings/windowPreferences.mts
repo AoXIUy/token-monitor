@@ -6,10 +6,11 @@ import {
 } from '../lightweightMode.mts';
 import { normalizeTrayModeSettings } from '../trayModeSettings.mts';
 import { windowBehaviorSelection, normalizeWindowBehaviorSettings } from '../windowBehavior.mts';
+import linuxDisplayServer from '../linuxDisplayServer.js';
 import shortcuts from '../windowShortcut.js';
 
 type Input = Partial<Record<
-  | 'windowBehavior' | 'alwaysOnTop' | 'keepAboveTaskbar' | 'windowMaximized' | 'zoomFactor'
+  | 'windowBehavior' | 'alwaysOnTop' | 'keepAboveTaskbar' | 'linuxDisplayServer' | 'windowMaximized' | 'zoomFactor'
   | 'showTrayIcon' | 'trayMode' | 'hideAppIcon' | 'trayContent' | 'trayCustomLayout' | 'showTrayProviderBadge'
   | 'lightweightMode' | 'lightweightStartInBackground'
   | 'floatingBubbleEnabled' | 'floatingBubbleTrigger' | 'floatingBubbleContent' | 'floatingBubbleCustomLayout'
@@ -50,6 +51,10 @@ function sharedPreferences(current: Input, patch: Input) {
     // Maximization belongs to the native window, never to a renderer edit.
     windowMaximized: parseBoolean(current.windowMaximized, false),
     keepAboveTaskbar: parseBoolean(patch.keepAboveTaskbar ?? current.keepAboveTaskbar, false),
+    linuxDisplayServer: linuxDisplayServer.normalizeLinuxDisplayServer(
+      patch.linuxDisplayServer ?? current.linuxDisplayServer,
+      linuxDisplayServer.normalizeLinuxDisplayServer(current.linuxDisplayServer, 'auto')
+    ),
     trayCustomLayout: trayLayout.normalizeTrayLayout(patch.trayCustomLayout ?? current.trayCustomLayout),
     showTrayProviderBadge: parseBoolean(patch.showTrayProviderBadge ?? current.showTrayProviderBadge, false),
     floatingBubbleContent: normalizeTrayContent(patch.floatingBubbleContent ?? current.floatingBubbleContent, 'icon'),

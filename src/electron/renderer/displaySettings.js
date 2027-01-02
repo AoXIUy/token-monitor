@@ -94,6 +94,7 @@
     root,
     t,
     platform,
+    canPositionWindow = () => true,
     settings = () => ({}),
     helpPopover,
     cancelScroll,
@@ -308,6 +309,7 @@
     function available(id) {
       if (id === 'notch') return platform() === 'darwin';
       if (id === 'edgeDock') return ['darwin', 'win32'].includes(platform());
+      if (id === 'floatingBubble') return canPositionWindow() !== false;
       return true;
     }
 

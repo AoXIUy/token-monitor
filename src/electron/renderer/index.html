@@ -6,6 +6,7 @@
     <title>Token Monitor</title>
     <script src="floatingBubbleBoot.js"></script>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="limits/history.css" />
     <link rel="stylesheet" href="leaderboardReplay.css" />
     <link rel="stylesheet" href="edgeDock/composer.css" />
     <link rel="stylesheet" href="pluginViews.css" />
@@ -343,6 +344,24 @@
                 </span>
                 <input id="keepAboveTaskbarInput" type="checkbox" aria-describedby="keepAboveTaskbarNote" />
                 <span id="keepAboveTaskbarNote" class="settings-note settings-item-desc" data-i18n="settings.display.keepAboveTaskbarNote">Re-asserts the widget above the Windows taskbar while they overlap. It may briefly flicker during some app switches.</span>
+              </div>
+              <div id="linuxDisplayServerRow" class="settings-item hidden">
+                <span class="settings-item-text">
+                  <label for="linuxDisplayServerInput" class="settings-item-title" data-i18n="settings.display.linuxDisplayServer">Linux display backend</label>
+                </span>
+                <select id="linuxDisplayServerInput" aria-describedby="linuxDisplayServerNote">
+                  <option value="auto" data-i18n="settings.display.linuxDisplayServer.wayland">Native Wayland (Default)</option>
+                  <option value="x11" data-i18n="settings.display.linuxDisplayServer.x11">XWayland (Compatibility)</option>
+                </select>
+                <span id="linuxDisplayServerNote" class="settings-note settings-item-desc"></span>
+              </div>
+              <div id="linuxDisplayServerRestartRow" class="settings-item hidden">
+                <span class="settings-item-text">
+                  <span class="settings-note settings-item-desc" data-i18n="settings.display.linuxDisplayServerRestartRequired">Restart Token Monitor to apply the new display backend.</span>
+                </span>
+                <div class="settings-actions">
+                  <button id="linuxDisplayServerRestartButton" type="button" data-i18n="settings.display.linuxDisplayServerRestartNow">Restart now</button>
+                </div>
               </div>
               <div class="settings-item settings-shortcut-item">
                 <span class="settings-item-text"><span class="settings-item-title" data-i18n="settings.display.windowShortcut">Shortcut</span></span>
@@ -2538,6 +2557,9 @@
   <script src="limits/providerOwners/opencode.js"></script>
   <script src="limits/providerOwners/thirdparty.js"></script>
   <script src="limits/providerOwners/workbuddy.js"></script>
+  <script src="limits/historyModel.js"></script>
+  <script src="limits/historyView.js"></script>
+  <script src="limits/inlineHistoryPopover.js"></script>
   <script src="overlayScrollbar.js" data-surfaces="widget"></script>
   <script src="app.js"></script>
   </body>

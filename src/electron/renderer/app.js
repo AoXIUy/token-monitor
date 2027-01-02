@@ -497,6 +497,11 @@ Object.assign(els, {
   lightweightModeOptions: document.getElementById('lightweightModeOptions'),
   lightweightStartInBackgroundInput: document.getElementById('lightweightStartInBackgroundInput'),
   enterLightweightModeButton: document.getElementById('enterLightweightModeButton'),
+  linuxDisplayServerRow: document.getElementById('linuxDisplayServerRow'),
+  linuxDisplayServerInput: document.getElementById('linuxDisplayServerInput'),
+  linuxDisplayServerNote: document.getElementById('linuxDisplayServerNote'),
+  linuxDisplayServerRestartRow: document.getElementById('linuxDisplayServerRestartRow'),
+  linuxDisplayServerRestartButton: document.getElementById('linuxDisplayServerRestartButton'),
   floatingBubbleOptions: document.getElementById('floatingBubbleOptions'),
   notchFeature: document.getElementById('notchFeature'),
   notchInput: document.getElementById('notchInput'),
@@ -1061,9 +1066,16 @@ function translatedLimitProviderTag(tagInfo) {
   return translatedLimitCapabilityTag(tagInfo?.label || '');
 }
 
+let lastAppliedTranslationsKey = '';
+
 function applySettingsTranslations() {
   if (els.languageInput) els.languageInput.value = currentLanguage();
-  i18n.applyTranslations(document, currentLocale(), state.appInfo?.platform);
+  const locale = currentLocale();
+  const platform = state.appInfo?.platform;
+  const key = `${locale}|${platform || ''}`;
+  if (key === lastAppliedTranslationsKey) return;
+  lastAppliedTranslationsKey = key;
+  i18n.applyTranslations(document, locale, platform);
   setThirdPartyAdapterFields();
   diagnosticsPanel?.render();
   leaderboardView?.render();
@@ -4950,7 +4962,37 @@ let limitsHistoryOpen = false;
 let limitsHistoryActiveKey = '';
 let pendingLimitsHistoryOpen = null;
 let limitsHistoryRequestId = 0;
+
+function applyLimitsHistoryState(open, key) {
+  limitsHistoryOpen = open === true;
+  limitsHistoryActiveKey = limitsHistoryOpen ? key : '';
+  for (const row of document.querySelectorAll('[data-limit-history]')) {
+    row.classList.toggle('is-history-active', row.dataset.limitHistory === limitsHistoryActiveKey);
+  }
+}
+
+function usesInlineLimitsHistory() {
+  return typeof state !== 'undefined'
+    && state.appInfo?.windowPositioningSupported === false
+    && typeof window.tokenMonitor?.limits?.readHistory === 'function'
+    && typeof window.TokenMonitorInlineLimitsHistoryPopover?.create === 'function';
+}
+
+const inlineLimitsHistoryPopover = window.TokenMonitorInlineLimitsHistoryPopover?.create && window.tokenMonitor?.limits?.readHistory
+  ? window.TokenMonitorInlineLimitsHistoryPopover.create({
+    document,
+    window,
+    read: (key) => window.tokenMonitor.limits.readHistory(key),
+    rememberWindow: (provider, windowKey) => window.tokenMonitor.limits.rememberHistoryWindow?.(provider, windowKey),
+    getOpenMode: () => (typeof state !== 'undefined' ? state.settings?.limitsHistoryOpenMode : null) || 'hover',
+    onStateChange: applyLimitsHistoryState
+  })
+  : null;
+
 async function openLimitsHistory(key, rect, interactive) {
+  if (usesInlineLimitsHistory() && inlineLimitsHistoryPopover) {
+    return inlineLimitsHistoryPopover.open(key, rect, interactive);
+  }
   if (!interactive) return window.tokenMonitor.limits.openHistory(key, rect, false);
   const requestId = ++limitsHistoryRequestId;
   pendingLimitsHistoryOpen = requestId;
@@ -4961,19 +5003,21 @@ async function openLimitsHistory(key, rect, interactive) {
   }
 }
 function dismissLimitsHistory() {
+  if (usesInlineLimitsHistory() && inlineLimitsHistoryPopover) {
+    inlineLimitsHistoryPopover.close();
+    return;
+  }
   const requestId = limitsHistoryOpen ? null : pendingLimitsHistoryOpen;
   pendingLimitsHistoryOpen = null;
   window.tokenMonitor.limits.closeHistory(requestId);
 }
 document.addEventListener('pointerdown', event => {
+  if (inlineLimitsHistoryPopover?.containsTarget(event.target)) return;
   if ((limitsHistoryOpen || pendingLimitsHistoryOpen) && !event.target.closest('[data-limit-history]')) dismissLimitsHistory();
 }, true);
-window.tokenMonitor?.limits?.onHistoryState?.((open, key) => {
-  limitsHistoryOpen = open === true;
-  limitsHistoryActiveKey = limitsHistoryOpen ? key : '';
-  for (const row of document.querySelectorAll('[data-limit-history]')) {
-    row.classList.toggle('is-history-active', row.dataset.limitHistory === limitsHistoryActiveKey);
-  }
+window.tokenMonitor?.limits?.onHistoryState?.(applyLimitsHistoryState);
+window.tokenMonitor?.limits?.onHistoryChanged?.(() => {
+  if (usesInlineLimitsHistory()) void inlineLimitsHistoryPopover?.refresh();
 });
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || !(limitsHistoryOpen || pendingLimitsHistoryOpen)) return;
@@ -4991,8 +5035,14 @@ const limitWindowsView = window.TokenMonitorLimitWindowsView.createLimitWindowsV
     key: window.TokenMonitorLimitsHistoryIdentity.historyRowKey,
     activeKey: () => limitsHistoryActiveKey,
     open: openLimitsHistory,
-    enter: key => window.tokenMonitor.limits.enterHistory(key),
-    leave: key => window.tokenMonitor.limits.leaveHistory(key)
+    enter: key => {
+      if (usesInlineLimitsHistory() && inlineLimitsHistoryPopover) inlineLimitsHistoryPopover.enter(key);
+      else window.tokenMonitor.limits.enterHistory(key);
+    },
+    leave: key => {
+      if (usesInlineLimitsHistory() && inlineLimitsHistoryPopover) inlineLimitsHistoryPopover.leave(key);
+      else window.tokenMonitor.limits.leaveHistory(key);
+    }
   } : null,
   t,
   settings: () => state.settings,
@@ -9680,6 +9730,13 @@ function applyAppearanceSettings(settings) {
   document.documentElement.classList.toggle('windows-glass-square', windowsGlass.squareCorners);
   document.body.classList.toggle('is-windows', isWindows);
   
+  const isLinux = state.appInfo?.platform === 'linux';
+  const isWayland = state.appInfo?.displayServer?.backend === 'wayland';
+  document.documentElement.classList.toggle('is-linux', isLinux);
+  document.body.classList.toggle('is-linux', isLinux);
+  document.documentElement.classList.toggle('is-wayland', isWayland);
+  document.body.classList.toggle('is-wayland', isWayland);
+  document.documentElement.classList.toggle('content-blur-disabled', isLinux);
   document.documentElement.classList.toggle('is-mac-legacy', isMacLegacyRadius);
   document.body.classList.toggle('is-mac-legacy', isMacLegacyRadius);
   syncBackgroundImageStatus();
@@ -10145,6 +10202,32 @@ function syncWindowBehaviorControls() {
   const taskbarOptionApplies = state.appInfo?.platform === 'win32' && mode === 'floating';
   els.keepAboveTaskbarRow?.classList.toggle('hidden', !taskbarOptionApplies);
   if (els.keepAboveTaskbarInput) els.keepAboveTaskbarInput.checked = state.settings?.keepAboveTaskbar === true;
+  syncLinuxDisplayServerControls();
+}
+
+function syncLinuxDisplayServerControls() {
+  const row = els.linuxDisplayServerRow;
+  const input = els.linuxDisplayServerInput;
+  const note = els.linuxDisplayServerNote;
+  const restartRow = els.linuxDisplayServerRestartRow;
+  if (!row || !input) return;
+  const info = state.appInfo?.displayServer;
+  const show = state.appInfo?.platform === 'linux' && Boolean(info?.canSwitch);
+  row.classList.toggle('hidden', !show);
+  if (!show) {
+    restartRow?.classList.add('hidden');
+    return;
+  }
+  const saved = state.settings?.linuxDisplayServer === 'x11' ? 'x11' : 'auto';
+  input.value = saved;
+  const activeIsX11 = info.backend === 'xwayland' || info.backend === 'x11';
+  if (note) {
+    note.textContent = t(activeIsX11
+      ? 'settings.display.linuxDisplayServerNoteXWayland'
+      : 'settings.display.linuxDisplayServerNoteWayland');
+  }
+  const desiredIsX11 = saved === 'x11';
+  restartRow?.classList.toggle('hidden', desiredIsX11 === activeIsX11);
 }
 
 function syncWindowShortcutStatus() {
@@ -10169,9 +10252,12 @@ function syncWindowShortcutStatus() {
     // The value pill already shows the active shortcut; repeating it here reads as clutter.
     note.textContent = t('settings.display.windowShortcutNote');
   } else {
-    note.textContent = t('settings.display.windowShortcutConflict', {
+    const conflictText = t('settings.display.windowShortcutConflict', {
       shortcut: display
     });
+    note.textContent = state.appInfo?.displayServer?.backend === 'wayland'
+      ? `${conflictText} ${t('settings.display.windowShortcutWaylandHint')}`
+      : conflictText;
   }
 }
 
@@ -10652,13 +10738,25 @@ function syncSliderRows() {
   }
 }
 
+let appearanceControlPreviewFrame = 0;
+
 function applyAppearanceFromControls() {
+  appearanceControlPreviewFrame = 0;
   const patch = appearancePatchFromControls();
   appearancePreview = { ...appearancePreview, ...patch };
   const { windowsBackdrop } = Object.assign({}, state.settings, ...pendingSettingsPatches);
   applyAppearanceSettings({ windowsBackdrop, ...patch });
   syncSliderRows();
   window.tokenMonitor.previewAppearance?.(appearancePreview).catch(() => {});
+}
+
+function scheduleAppearanceFromControls() {
+  if (typeof requestAnimationFrame !== 'function') {
+    applyAppearanceFromControls();
+    return;
+  }
+  if (appearanceControlPreviewFrame) return;
+  appearanceControlPreviewFrame = requestAnimationFrame(applyAppearanceFromControls);
 }
 
 async function saveAppearanceFromControls() {
@@ -16032,18 +16130,18 @@ async function saveSettings(patch, syncContentBase) {
 // whether the renderer sent it as a patch or as an account credential command.
 function applyPersistedSettings(next, settingsPushRevision) {
   setRendererSettings(next);
-  void refreshAccountSlotPanels();
-  applyEffectiveCurrencyRates();
   // settings:update broadcasts the normalized settings before resolving the
-  // IPC request. The push already ran the full sync; repeating it when the
-  // promise resolves rebuilds the provider rows a second time and restarts
-  // their accordion/switch layout transition.
+  // IPC request. The push already ran the full sync (including account slots
+  // and tray icon updates); repeating it when the promise resolves rebuilds
+  // provider rows a second time and restarts layout transitions.
   if (state.settingsPushRevision === settingsPushRevision) {
     preserveSettingsPanelScroll(syncSettingsForm);
+    void refreshAccountSlotPanels();
+    applyEffectiveCurrencyRates();
     if (isSettingsSurfaceVisible()) render(); else statsRenderScheduler.request();
+    maybeUpdateBarsIcon();
   }
   restartTimer();
-  maybeUpdateBarsIcon();
 }
 
 function renderHomeIfVisible() {
@@ -16085,6 +16183,7 @@ window.addEventListener('blur', () => {
   clearViewSwitcherHoverClose();
   viewSwitcherLongPressTriggered = false;
   if (state.viewSwitcherOpen) setViewSwitcherOpen(false);
+  inlineLimitsHistoryPopover?.close();
 });
 
 function renderNotchPageChoices() {
@@ -19599,7 +19698,7 @@ els.resetGlassButton.addEventListener('click', async () => {
   await saveSettings({ glassOpacity: defaultAppearance.glassOpacity });
 });
 for (const [key, mode] of nativeGlassTintSettings) {
-  els[`${key}Input`]?.addEventListener('input', applyAppearanceFromControls);
+  els[`${key}Input`]?.addEventListener('input', scheduleAppearanceFromControls);
   els[`${key}Input`]?.addEventListener('change', saveAppearanceFromControls);
   els[`${key}Reset`]?.addEventListener('click', async () => {
     const value = macBackdropApi.normalizeLiquidGlassTint(undefined, mode);
@@ -19618,10 +19717,10 @@ els.resetBackgroundImageOpacityButton?.addEventListener('click', async () => {
   applyAppearanceFromControls();
   await saveSettings({ backgroundImageOpacity: defaultAppearance.backgroundImageOpacity });
 });
-els.glassInput.addEventListener('input', applyAppearanceFromControls);
-els.blurInput.addEventListener('input', applyAppearanceFromControls);
-els.backgroundImageOpacityInput?.addEventListener('input', applyAppearanceFromControls);
-els.zoomInput.addEventListener('input', applyAppearanceFromControls);
+els.glassInput.addEventListener('input', scheduleAppearanceFromControls);
+els.blurInput.addEventListener('input', scheduleAppearanceFromControls);
+els.backgroundImageOpacityInput?.addEventListener('input', scheduleAppearanceFromControls);
+els.zoomInput.addEventListener('input', scheduleAppearanceFromControls);
 els.chooseBackgroundImageButton?.addEventListener('click', () => { void changeBackgroundImage(); });
 els.clearBackgroundImageButton?.addEventListener('click', () => { void changeBackgroundImage(true); });
 void loadBackgroundImage();
@@ -22857,9 +22956,18 @@ setupSettingsAccordion(
   document.getElementById('syncContentDetails'), expanded => syncContentForm.setExpanded(expanded)
 );
 setupSettingsSections();
+els.linuxDisplayServerInput?.addEventListener('change', async () => {
+  const next = els.linuxDisplayServerInput.value === 'x11' ? 'x11' : 'auto';
+  await saveSettings({ linuxDisplayServer: next });
+});
+els.linuxDisplayServerRestartButton?.addEventListener('click', () => {
+  void window.tokenMonitor.relaunchApp?.();
+});
 displaySettings = window.TokenMonitorDisplaySettings.create({
   document, root: document.getElementById('windowSettingsDetails').querySelector('.settings-section-details-inner'),
-  t, platform: () => state.appInfo?.platform, settings: () => state.settings,
+  t, platform: () => state.appInfo?.platform,
+  canPositionWindow: () => state.appInfo?.windowPositioningSupported !== false,
+  settings: () => state.settings,
   helpPopover: window.TokenMonitorHelpPopover,
   cancelScroll: cancelSettingsScrollAnchorOnInteraction,
   stopWindowShortcutRecording

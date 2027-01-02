@@ -673,7 +673,19 @@ function popoverBounds(tray, popoverWidth, popoverHeight, options = {}) {
     platform = process.platform
   } = options;
   const trayBounds = tray?.getBounds?.() || { x: 0, y: 0, width: 0, height: 0 };
-  const cursor = clickPoint || screen.getCursorScreenPoint();
+  let cursor = clickPoint;
+  if (!cursor) {
+    try {
+      const point = screen.getCursorScreenPoint?.();
+      if (point && Number.isFinite(Number(point.x)) && Number.isFinite(Number(point.y))) {
+        cursor = { x: Number(point.x), y: Number(point.y) };
+      }
+    } catch (_) { /* Wayland sessions may not expose global cursor coordinates */ }
+  }
+  if (!cursor) {
+    const fallbackWa = screen.getPrimaryDisplay?.()?.workArea || { x: 0, y: 0, width: popoverWidth, height: popoverHeight };
+    cursor = { x: fallbackWa.x + Math.floor(fallbackWa.width / 2), y: fallbackWa.y + Math.floor(fallbackWa.height / 2) };
+  }
   // On a real click the pointer decides the display: on macOS Tray.getBounds()
   // resolves `[status_item_view_ window].frame` — one view inside one window,
   // with no display parameter — so it can describe the primary display's menu

@@ -220,6 +220,7 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
   repairClientSyncLock: (clientId) => ipcRenderer.invoke('usage:repairClientSyncLock', clientId),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   openUserData: () => ipcRenderer.invoke('app:openUserData'),
+  relaunchApp: () => ipcRenderer.invoke('app:relaunch'),
   replayOnboarding: () => ipcRenderer.invoke('onboarding:replay'),
   antigravity: {
     accounts: () => ipcRenderer.invoke('antigravity:accounts'),
@@ -404,6 +405,13 @@ contextBridge.exposeInMainWorld('tokenMonitor', {
   },
   limits: {
     openHistory: (key, rect, interactive = false, requestId) => ipcRenderer.invoke('limitsHistory:open', { key, rect, interactive, requestId }),
+    readHistory: (key) => ipcRenderer.invoke('limitsHistory:read', key),
+    rememberHistoryWindow: (provider, windowKey) => ipcRenderer.send('limitsHistory:rememberInlineWindow', provider, windowKey),
+    onHistoryChanged: (callback) => {
+      const listener = () => { try { callback(); } catch (_) {} };
+      ipcRenderer.on('limitsHistory:changed', listener);
+      return () => ipcRenderer.removeListener('limitsHistory:changed', listener);
+    },
     enterHistory: key => ipcRenderer.send('limitsHistory:enter', key),
     leaveHistory: key => ipcRenderer.send('limitsHistory:leave', key),
     closeHistory: (requestId = null) => ipcRenderer.send('limitsHistory:close', requestId),

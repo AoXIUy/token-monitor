@@ -31,7 +31,7 @@ function historyBounds(owner, rect, workArea, zoom = 1) {
   };
 }
 
-function createLimitsHistoryController({ BrowserWindow, screen, ipcMain, isOwner, read, logger = console.log, setTimer = setTimeout, clearTimer = clearTimeout, getOpenMode = () => 'hover', getMaterialOptions = () => ({ enabled: false }), rememberWindow = () => {}, now = Date.now, setFrameTimer = setInterval, clearFrameTimer = clearInterval, setFadeTimer = setInterval, clearFadeTimer = clearInterval, setPointerTimer = setInterval, clearPointerTimer = clearInterval, platform = process.platform, osRelease = os.release(), syncWindowsMaterial = syncWindowsBackdrop, applyShapeMask = maskCardMaterial, readPrimaryButton = () => primaryButtonDown(platform) }) {
+function createLimitsHistoryController({ BrowserWindow, screen, ipcMain, isOwner, read, logger = console.log, setTimer = setTimeout, clearTimer = clearTimeout, getOpenMode = () => 'hover', getMaterialOptions = () => ({ enabled: false }), rememberWindow = () => {}, canPosition = () => true, onInlineRefresh = null, now = Date.now, setFrameTimer = setInterval, clearFrameTimer = clearInterval, setFadeTimer = setInterval, clearFadeTimer = clearInterval, setPointerTimer = setInterval, clearPointerTimer = clearInterval, platform = process.platform, osRelease = os.release(), syncWindowsMaterial = syncWindowsBackdrop, applyShapeMask = maskCardMaterial, readPrimaryButton = () => primaryButtonDown(platform) }) {
   let win = null;
   let owner = null;
   let key = '';
@@ -202,6 +202,10 @@ function createLimitsHistoryController({ BrowserWindow, screen, ipcMain, isOwner
     }, 600);
   }
   async function refresh() {
+    if (!canPosition()) {
+      onInlineRefresh?.();
+      return;
+    }
     if (getOpenMode() === 'off') return hide();
     if (!visible || !ready) return;
     if (getOpenMode() === 'click' && !activated) return hide();
@@ -249,6 +253,7 @@ function createLimitsHistoryController({ BrowserWindow, screen, ipcMain, isOwner
   }
 
   async function open(sender, request) {
+    if (!canPosition()) return false;
     const parent = BrowserWindow.fromWebContents(sender);
     if (!parent || !isOwner(parent) || !parent.isVisible() || getOpenMode() === 'off') return false;
     if (typeof request?.key !== 'string' || request.key.length > 2048) return false;
@@ -331,7 +336,7 @@ function createLimitsHistoryController({ BrowserWindow, screen, ipcMain, isOwner
 
   function register() {
     ipcMain.handle('limitsHistory:open', (event, request) => open(event.sender, request));
-    // Only the preview renderer can report a quota selection made in its card.
+    // Only the preview renderer can report a quota selection.
     ipcMain.on('limitsHistory:rememberWindow', (event, provider, windowKey) => {
       if (event.sender !== win?.webContents) return;
       rememberWindow(provider, windowKey);

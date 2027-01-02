@@ -3765,11 +3765,21 @@ async function boot() {
     }));
   }
   const rev = nativeMaterialRevision;
-  const [initialMat, fetchedSettings, initialManagerState] = await Promise.all([
+  const [initialMat, fetchedSettings, initialManagerState, appInfo] = await Promise.all([
     Promise.resolve(window.tokenMonitor.getNativeMaterialState?.()).catch(() => null),
     Promise.resolve(window.tokenMonitor.getSettings?.()).catch(() => ({})),
-    Promise.resolve(agmApi()?.getState?.()).catch(() => null)
+    Promise.resolve(agmApi()?.getState?.()).catch(() => null),
+    Promise.resolve(window.tokenMonitor.getAppInfo?.()).catch(() => null)
   ]);
+  if (appInfo) {
+    const isLinux = appInfo.platform === 'linux';
+    const rootClassList = document?.documentElement?.classList;
+    if (rootClassList) {
+      rootClassList.toggle('is-linux', isLinux);
+      rootClassList.toggle('is-wayland', appInfo.displayServer?.backend === 'wayland');
+      rootClassList.toggle('content-blur-disabled', isLinux);
+    }
+  }
   if (rev === nativeMaterialRevision && initialMat) {
     nativeMaterialState = glassRenderingApi.normalizeNativeMaterialState(initialMat);
   }

@@ -90,6 +90,7 @@ export function createDefaultSettings({ env, platform, getDefaultDeviceId }: Def
     windowBehavior,
     alwaysOnTop: windowBehavior === 'floating',
     keepAboveTaskbar: false,
+    linuxDisplayServer: 'auto',
     refreshMs: Number(env.TOKEN_MONITOR_WIDGET_REFRESH_MS || 15000),
     // Linux has no system blur behind the transparent window, so lighter glass
     // there leaves text over a bare desktop.

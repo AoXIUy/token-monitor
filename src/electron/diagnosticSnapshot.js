@@ -143,6 +143,7 @@ function createDiagnosticSnapshotBuilder(options = {}) {
   const getArchitecture = options.getArchitecture || (() => process.arch);
   const getUptimeSeconds = options.getUptimeSeconds || (() => Math.round(process.uptime()));
   const getOsRelease = options.getOsRelease || (() => os.release());
+  const getDisplayServer = options.getDisplayServer || (() => null);
   const getNowMs = options.getNowMs || (() => Date.now());
 
   function diagnosticRuntimeInfo() {
@@ -334,6 +335,7 @@ function createDiagnosticSnapshotBuilder(options = {}) {
     const preferredLanguages = Array.isArray(appState.preferredLanguages) && appState.preferredLanguages.length > 0
       ? appState.preferredLanguages
       : [appState.locale || 'en'];
+    const displayServer = getDisplayServer();
     return {
       report: {
         generatedAt: generatedAt instanceof Date ? generatedAt.toISOString() : new Date(generatedAt).toISOString(),
@@ -358,6 +360,7 @@ function createDiagnosticSnapshotBuilder(options = {}) {
         osName: osInfo.name,
         osVersion: osInfo.version,
         architecture: getArchitecture(),
+        ...(displayServer ? { displayServer } : {}),
         languageSetting: settings.language || 'auto',
         resolvedLocale: resolveLocale(settings.language || 'auto', preferredLanguages),
         appUptimeSeconds: getUptimeSeconds()

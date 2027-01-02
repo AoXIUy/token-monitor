@@ -2,47 +2,178 @@
 
 // Linux display-server selection for the widget window.
 //
-// Electron on a Wayland session runs the widget as a native Wayland client,
-// and Wayland lets only the compositor place toplevel windows. The x/y passed
-// to BrowserWindow and setPosition() are then ignored (KWin centers the
-// widget instead), getBounds() reports a synthesized origin rather than the
-// real position, and 'moved' never fires — so neither half of the
-// windowBounds save/restore in main.js works, and every launch reopens the
-// widget mid-screen. Routing the widget through XWayland restores the X11
-// placement semantics that code was written against. KDE and GNOME both keep
-// XWayland available, and Plasma hands X11 apps the fractional scale through
-// Xft.dpi ("apps apply scaling themselves"), so rendering stays sharp.
+// Electron on a Wayland session runs natively on Wayland whenever
+// WAYLAND_DISPLAY is set (giving crisp per-output fractional scaling, native
+// compositor presentation, and Wayland IME support when `--enable-wayland-ime`
+// is set). Wayland intentionally withholds global window coordinates from
+// clients, so features that depend on X11 placement or global cursor geometry
+// (remembering screen x/y, Floating Bubble edge docking, EWMH taskbar hiding,
+// and external side-by-side quota cards) are either adapted in-window or gated
+// when `canPositionWindow()` is false.
 //
-// The historical opt-outs (ELECTRON_OZONE_PLATFORM_HINT and
-// --ozone-platform-hint) are gone: Electron ignores them and forces Wayland
-// whenever WAYLAND_DISPLAY is set. Appending --ozone-platform through
-// app.commandLine is also too late for the browser process: its children get
-// the switch while the browser itself stays on Wayland. launch.js therefore
-// relaunches with a real argv switch before creating a window, spawning the
-// AppImage itself ($APPIMAGE) in packaged builds rather than process.execPath,
-// which points into the runtime's transient mount. The explicit switch prevents a relaunch loop
-// and still lets users select native Wayland.
+// Users who explicitly opt into XWayland (`settings.linuxDisplayServer = 'x11'`,
+// `TOKEN_MONITOR_OZONE_PLATFORM=x11`, or `--ozone-platform=x11`) still work on
+// Wayland sessions where XWayland (`DISPLAY`) is reachable. Because Chromium
+// ignores late `app.commandLine.appendSwitch('ozone-platform', ...)` for the
+// browser process, `launch.js` relaunches early with a real argv switch when
+// XWayland is requested, spawning `$APPIMAGE` in packaged AppImage builds with
+// FD_CLOEXEC hygiene and stripped `$APPDIR` overlays.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const APP_USER_DATA_NAME = 'Token Monitor';
+const LINUX_DISPLAY_SERVERS = Object.freeze(['auto', 'wayland', 'x11']);
+
 function switchArguments(argv) {
   const end = argv.indexOf('--');
   return end === -1 ? argv : argv.slice(0, end);
 }
 
-function shouldUseXWayland({ platform = process.platform, env = process.env, argv = process.argv } = {}) {
+function normalizeLinuxDisplayServer(value, fallback = 'auto') {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (raw === 'wayland') return 'wayland';
+  if (raw === 'x11' || raw === 'xwayland') return 'x11';
+  if (raw === 'auto') return 'auto';
+  return fallback;
+}
+
+function explicitOzonePlatform(argv = process.argv) {
+  const switches = switchArguments(argv);
+  const index = switches.indexOf('--ozone-platform');
+  const raw = index === -1
+    ? switches.find((arg) => arg.startsWith('--ozone-platform='))?.slice('--ozone-platform='.length)
+    : switches[index + 1];
+  return String(raw || '').trim().toLowerCase();
+}
+
+function stripOzonePlatformArgs(args = []) {
+  const list = Array.isArray(args) ? args : [];
+  const end = list.indexOf('--');
+  const head = end === -1 ? list : list.slice(0, end);
+  const tail = end === -1 ? [] : list.slice(end);
+  const cleaned = [];
+  for (let i = 0; i < head.length; i += 1) {
+    const arg = head[i];
+    if (arg === '--ozone-platform') {
+      if (i + 1 < head.length && !String(head[i + 1]).startsWith('-')) i += 1;
+      continue;
+    }
+    if (typeof arg === 'string' && arg.startsWith('--ozone-platform=')) continue;
+    cleaned.push(arg);
+  }
+  return [...cleaned, ...tail];
+}
+
+function explicitUserDataDir(argv = process.argv) {
+  const switches = switchArguments(argv);
+  const index = switches.indexOf('--user-data-dir');
+  if (index !== -1 && index + 1 < switches.length) return String(switches[index + 1] || '').trim();
+  const inline = switches.find((arg) => typeof arg === 'string' && arg.startsWith('--user-data-dir='));
+  return inline ? inline.slice('--user-data-dir='.length).trim() : '';
+}
+
+function readSavedLinuxDisplayServer({
+  app = null,
+  argv = process.argv,
+  env = process.env,
+  fs: fsApi = fs
+} = {}) {
+  try {
+    let userDataDir = explicitUserDataDir(argv);
+    if (!userDataDir) {
+      let appDataDir = '';
+      try { appDataDir = app?.getPath?.('appData') || ''; } catch (_) {}
+      if (!appDataDir) {
+        const configHome = env.XDG_CONFIG_HOME || path.join(env.HOME || os.homedir(), '.config');
+        appDataDir = configHome;
+      }
+      userDataDir = path.join(appDataDir, APP_USER_DATA_NAME);
+    }
+    const raw = fsApi.readFileSync(path.join(userDataDir, 'settings.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    return normalizeLinuxDisplayServer(parsed?.linuxDisplayServer, 'auto');
+  } catch (_) {
+    return 'auto';
+  }
+}
+
+function envLinuxDisplayServerOverride(env = process.env) {
+  return normalizeLinuxDisplayServer(env?.TOKEN_MONITOR_OZONE_PLATFORM, '');
+}
+
+function shouldUseXWayland({
+  platform = process.platform,
+  env = process.env,
+  argv = process.argv,
+  savedPreference = 'auto'
+} = {}) {
   if (platform !== 'linux') return false;
   if (!env.WAYLAND_DISPLAY) return false;
   if (!env.DISPLAY) return false;
-  return !switchArguments(argv).some((arg) => arg === '--ozone-platform' || arg.startsWith('--ozone-platform='));
+  if (switchArguments(argv).some((arg) => arg === '--ozone-platform' || arg.startsWith('--ozone-platform='))) {
+    return false;
+  }
+  const envOverride = envLinuxDisplayServerOverride(env);
+  if (envOverride) return envOverride === 'x11';
+  return normalizeLinuxDisplayServer(savedPreference, 'auto') === 'x11';
 }
 
 function canPositionWindow({ platform = process.platform, env = process.env, argv = process.argv } = {}) {
   if (platform !== 'linux') return true;
-  const switches = switchArguments(argv);
-  const index = switches.indexOf('--ozone-platform');
-  const backend = index === -1
-    ? switches.find((arg) => arg.startsWith('--ozone-platform='))?.split('=')[1]
-    : switches[index + 1];
+  const backend = explicitOzonePlatform(argv);
   if (backend === 'wayland') return false;
   return !env.WAYLAND_DISPLAY || backend === 'x11';
+}
+
+function isNativeWayland({ platform = process.platform, env = process.env, argv = process.argv } = {}) {
+  return platform === 'linux' && !canPositionWindow({ platform, env, argv });
+}
+
+function shouldEnableWaylandIme({ platform = process.platform, env = process.env, argv = process.argv } = {}) {
+  if (!isNativeWayland({ platform, env, argv })) return false;
+  if (String(env?.TOKEN_MONITOR_WAYLAND_IME ?? '').trim() === '0') return false;
+  return !switchArguments(argv).includes('--disable-wayland-ime');
+}
+
+function configureWaylandSwitches({
+  app = null,
+  platform = process.platform,
+  env = process.env,
+  argv = process.argv
+} = {}) {
+  if (!shouldEnableWaylandIme({ platform, env, argv })) return false;
+  if (!switchArguments(argv).includes('--enable-wayland-ime')) {
+    app?.commandLine?.appendSwitch?.('enable-wayland-ime');
+  }
+  return true;
+}
+
+function resolveLinuxDisplayServerInfo({
+  platform = process.platform,
+  env = process.env,
+  argv = process.argv,
+  savedPreference = 'auto'
+} = {}) {
+  if (platform !== 'linux') return null;
+  const sessionType = env?.WAYLAND_DISPLAY ? 'wayland' : (env?.DISPLAY ? 'x11' : null);
+  const positionable = canPositionWindow({ platform, env, argv });
+  const backend = !positionable ? 'wayland' : (env?.WAYLAND_DISPLAY ? 'xwayland' : 'x11');
+  const configured = normalizeLinuxDisplayServer(savedPreference, 'auto');
+  const envOverride = envLinuxDisplayServerOverride(env) || null;
+  const cliOverride = explicitOzonePlatform(argv) || null;
+  const canSwitch = Boolean(env?.WAYLAND_DISPLAY && env?.DISPLAY);
+  const waylandImeEnabled = shouldEnableWaylandIme({ platform, env, argv });
+  return {
+    backend,
+    sessionType,
+    configured,
+    envOverride,
+    cliOverride,
+    canPositionWindow: positionable,
+    canSwitch,
+    waylandImeEnabled
+  };
 }
 
 const {
@@ -50,7 +181,7 @@ const {
   sanitizeAppImageEnv
 } = require('../shared/linuxProcessHygiene');
 
-function startWithXWayland({
+function startWithLinuxDisplayServer({
   app, start,
   spawn = require('node:child_process').spawn,
   platform = process.platform,
@@ -58,15 +189,29 @@ function startWithXWayland({
   argv = process.argv,
   execPath = process.execPath,
   warn = console.warn,
-  markCloseOnExec = markInheritedFdsCloseOnExec
+  markCloseOnExec = markInheritedFdsCloseOnExec,
+  savedPreference,
+  readSavedPreference = () => readSavedLinuxDisplayServer({ app, argv, env }),
+  configureWayland = configureWaylandSwitches
 }) {
-  if (!shouldUseXWayland({ platform, env, argv })) return start();
+  const effectiveSavedPreference = savedPreference !== undefined
+    ? savedPreference
+    : (platform === 'linux' && env?.WAYLAND_DISPLAY && env?.DISPLAY && !explicitOzonePlatform(argv)
+      ? readSavedPreference()
+      : 'auto');
+  if (!shouldUseXWayland({ platform, env, argv, savedPreference: effectiveSavedPreference })) {
+    configureWayland({ app, platform, env, argv });
+    return start();
+  }
   const packaged = app.isPackaged;
   const executable = packaged && env.APPIMAGE ? env.APPIMAGE : execPath;
   let spawned = false;
   const failed = (error) => {
     warn(`[display] XWayland relaunch failed: ${error.message}`);
-    if (!spawned) start();
+    if (!spawned) {
+      configureWayland({ app, platform, env, argv });
+      start();
+    }
   };
   const args = argv.slice(1);
   const end = args.indexOf('--');
@@ -123,8 +268,18 @@ function suppressLinuxSystemContextMenu(win, { platform = process.platform, env 
 }
 
 module.exports = {
+  LINUX_DISPLAY_SERVERS,
+  normalizeLinuxDisplayServer,
+  explicitOzonePlatform,
+  stripOzonePlatformArgs,
+  readSavedLinuxDisplayServer,
   shouldUseXWayland,
   canPositionWindow,
-  startWithXWayland,
+  isNativeWayland,
+  shouldEnableWaylandIme,
+  configureWaylandSwitches,
+  resolveLinuxDisplayServerInfo,
+  startWithLinuxDisplayServer,
+  startWithXWayland: startWithLinuxDisplayServer,
   suppressLinuxSystemContextMenu
 };

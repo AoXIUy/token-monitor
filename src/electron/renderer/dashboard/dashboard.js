@@ -5763,6 +5763,14 @@ async function boot() {
   ]);
   state.platform = appInfo?.platform;
   state.osRelease = appInfo?.osRelease;
+  state.displayServer = appInfo?.displayServer || null;
+  const isLinux = state.platform === 'linux';
+  const rootClassList = document?.documentElement?.classList;
+  if (rootClassList) {
+    rootClassList.toggle('is-linux', isLinux);
+    rootClassList.toggle('is-wayland', state.displayServer?.backend === 'wayland');
+    rootClassList.toggle('content-blur-disabled', isLinux);
+  }
   const settings = { ...initialSettings, ...state.settings };
   state.locale = i18n.resolveLocale(settings.locale || settings.language, navigator.languages);
   state.settings = settings;

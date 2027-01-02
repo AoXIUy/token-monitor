@@ -23,7 +23,7 @@
       '.plugin-catalog-readme pre', '.plugin-catalog-readme table',
       '.plugin-page-actions .plugin-header-actions', '.plugin-author-settings .plugin-author-editor',
       '.plugin-menu', '.plugin-log-lines', '.plugin-main-content',
-      '.notch-limits-composer .edge-dock-composer-rail', '.reports-ai-preview'
+      '.notch-limits-composer .edge-dock-composer-rail', '.reports-ai-preview', '.quota-history-popover'
     ].join(', '),
     dashboard: [
       SELECTS, PLUGIN_TABLE, LEADERBOARD, '.leaderboard-float', '.settings-help-popover',
@@ -295,9 +295,13 @@
       for (const scroller of scrollers.values()) {
         if (!scroller.element.isConnected || !scroller.element.matches(selector)) unbind(scroller);
       }
+      // Phase 1 (reads): measure every tracked scroller before touching the DOM.
       const layouts = [...scrollers.values()].map(scroller => ({ scroller, layout: measure(scroller) }));
+      // Phase 2 (structural sync): tear down stale layers and ensure needed layers exist.
+      /** @type {Array<{ scroller: Scroller, layout: NonNullable<ReturnType<typeof measure>>, layer: HTMLDivElement, scrolled: boolean }>} */
+      const active = [];
       for (const { scroller, layout } of layouts) {
-        const scrolled = scroller.scrolled;
+        const scrolled = Boolean(scroller.scrolled);
         scroller.scrolled = false;
         if (!layout?.tracks.length) {
           removeLayer(scroller);
@@ -307,11 +311,19 @@
         // In-window reparenting can move a scroller into or out of a dialog.
         if (scroller.layer && (!scroller.layer.isConnected || scroller.host !== host)) removeLayer(scroller);
         const layer = scroller.layer || makeLayer(scroller, host);
-        layer.style.setProperty('--overlay-rgb', layout.color);
-        const rect = layer.getBoundingClientRect();
+        active.push({ scroller, layout, layer, scrolled });
+      }
+      // Phase 3 (reads): batch all layer rects before writing inline styles so
+      // multiple active scrollers never interleave style writes and layout reads.
+      const measuredLayers = active.map(entry => ({ ...entry, rect: entry.layer.getBoundingClientRect() }));
+      // Phase 4 (writes): apply colors, tracks, and reveal state.
+      for (const { scroller, layout, layer, scrolled, rect } of measuredLayers) {
         if (!rect.width || !rect.height) {
           removeLayer(scroller);
           continue;
+        }
+        if (layer.style.getPropertyValue?.('--overlay-rgb') !== layout.color) {
+          layer.style.setProperty('--overlay-rgb', layout.color);
         }
         for (const [axis, part] of scroller.tracks) {
           if (layout.tracks.some(track => track.axis === axis)) continue;
@@ -349,6 +361,14 @@
       });
     }
     discover(body);
+    /** @param {Element} target */
+    function insideTrackedScroller(target) {
+      for (let node = /** @type {Element | null} */ (target); node; node = node.parentElement) {
+        if (scrollers.has(/** @type {HTMLElement} */ (node))) return true;
+      }
+      return false;
+    }
+
     const mutations = new win.MutationObserver(records => {
       let changed = false;
       for (const record of records) {
@@ -360,10 +380,17 @@
           for (const node of record.addedNodes) {
             if (node instanceof win.Element && !node.matches(LAYER)) discover(node);
           }
-        } else if (record.attributeName === 'class' || record.attributeName === 'id') {
-          if (target instanceof win.HTMLElement && target.matches(selector)) bind(target);
+          if (scrollers.size) changed = true;
+        } else if (record.type === 'characterData') {
+          // Live clocks, counters and status labels outside tracked scrollers
+          // cannot change any scroller's overflow geometry.
+          if (scrollers.size && insideTrackedScroller(target)) changed = true;
+        } else {
+          if (record.attributeName === 'class' || record.attributeName === 'id') {
+            if (target instanceof win.HTMLElement && target.matches(selector)) bind(target);
+          }
+          if (scrollers.size) changed = true;
         }
-        changed = true;
       }
       if (changed) schedule();
     });

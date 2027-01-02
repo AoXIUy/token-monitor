@@ -113,8 +113,28 @@ test('host snapshots use the cached Hub stats without rebuilding aggregates', ()
   assert.equal(snapshot.hub.devices.remoteGroups[0].osVersion, '11.0.26100');
   assert.equal(snapshot.environment.resolvedLocale, 'zh-TW');
   assert.equal(snapshot.environment.tokscaleBundledBuild, 'token-monitor-ab1067f3');
+  assert.equal(Object.hasOwn(snapshot.environment, 'displayServer'), false);
   assert.equal(snapshot.configuration.allTimeSince, '2024-01-01');
   assert.equal(snapshot.usage.usageOwner, 'electron-widget');
+});
+
+test('Linux snapshots include displayServer metadata when provided', () => {
+  const displayServer = {
+    backend: 'wayland',
+    sessionType: 'wayland',
+    configured: 'auto',
+    envOverride: null,
+    cliOverride: null,
+    canPositionWindow: false,
+    canSwitch: true,
+    waylandImeEnabled: true
+  };
+  const { builder } = createBuilder({
+    getPlatform: () => 'linux',
+    getDisplayServer: () => displayServer
+  });
+  const snapshot = builder.build(new Date('2026-08-06T10:00:00.000Z'));
+  assert.deepEqual(snapshot.environment.displayServer, displayServer);
 });
 
 test('host snapshots keep Hub Devices applicable when the embedded Hub is unavailable', () => {

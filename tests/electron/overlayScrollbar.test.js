@@ -563,3 +563,59 @@ test('all windows mount the matching overlay profile except intentionally barles
     else assert.doesNotMatch(html, /overlayScrollbar\.js/);
   }
 });
+
+test('refresh batches layer rect reads before track style writes and ignores outside characterData', () => {
+  const f = fixture();
+  const a = addScroller(f, f.body);
+  const b = addScroller(f, f.body);
+  const outside = new f.Element('span');
+  f.body.append(outside);
+  const manager = scrollbar.mount(f.win, 'notch');
+  f.tick();
+
+  const events = [];
+  for (const layer of f.body.querySelectorAll(LAYER)) {
+    const originalRect = layer.getBoundingClientRect.bind(layer);
+    layer.getBoundingClientRect = () => {
+      events.push('read-layer');
+      return originalRect();
+    };
+    const [track] = layer.querySelectorAll(TRACK);
+    const trackStyle = track.style;
+    track.style = new Proxy(trackStyle, {
+      set(target, prop, value) {
+        events.push('write-track');
+        target[prop] = value;
+        return true;
+      }
+    });
+  }
+
+  f.emit('resize', f.win);
+  f.tick();
+  const firstWrite = events.indexOf('write-track');
+  const lastRead = events.lastIndexOf('read-layer');
+  assert.ok(lastRead >= 0 && firstWrite > lastRead, `expected all layer reads before track writes: ${events.join(',')}`);
+
+  // Unrelated characterData mutations outside tracked scrollers do not schedule a refresh.
+  assert.equal(f.frames.size, 0);
+  // Manually simulate characterData mutation outside scrollers via the observer callback.
+  let charObserver;
+  const OriginalMO = f.win.MutationObserver;
+  f.win.MutationObserver = class {
+    constructor(cb) { charObserver = cb; }
+    observe() {}
+    disconnect() {}
+  };
+  manager.destroy();
+  const manager2 = scrollbar.mount(f.win, 'notch');
+  f.tick();
+  assert.equal(f.frames.size, 0);
+  charObserver([{ type: 'characterData', target: { parentElement: outside }, addedNodes: [], removedNodes: [] }]);
+  assert.equal(f.frames.size, 0, 'characterData outside scrollers skips scheduling refresh');
+  charObserver([{ type: 'characterData', target: { parentElement: a }, addedNodes: [], removedNodes: [] }]);
+  assert.equal(f.frames.size, 1, 'characterData inside a tracked scroller still schedules refresh');
+  manager2.destroy();
+  f.win.MutationObserver = OriginalMO;
+  assert.ok(b.isConnected);
+});

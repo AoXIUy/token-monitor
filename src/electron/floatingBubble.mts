@@ -10,7 +10,7 @@ type HandleOptions = {
   margin?: Margin, side?: 'left' | 'right' | null
 };
 type CollapseOptions = Omit<HandleOptions, 'side' | 'margin'> & {
-  collapsedArea?: Rectangle, collapsedMargin?: Margin, collapsed?: boolean, suppressNextCollapse?: boolean
+  collapsedArea?: Rectangle, collapsedMargin?: Margin, collapsed?: boolean, suppressNextCollapse?: boolean, canPosition?: boolean
 };
 type DragOffset = Partial<Point> & { offsetX?: number, offsetY?: number, offsetRatioX?: number, offsetRatioY?: number };
 type WindowLimits = { minWidth: number, minHeight: number, maxWidth: number, maxHeight: number };
@@ -28,7 +28,8 @@ function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, Number(value)));
 }
 
-export function canUseFloatingBubble(settings: BubbleSettings = {}) {
+export function canUseFloatingBubble(settings: BubbleSettings = {}, options: { canPosition?: boolean } = {}) {
+  if (options.canPosition === false) return false;
   return settings.floatingBubbleEnabled === true &&
     settings.trayMode !== true &&
     settings.windowBehavior !== 'desktop';
@@ -236,7 +237,7 @@ export function floatingBubbleCollapsePlan(
   bounds: Rectangle, workArea: Rectangle,
   settings: BubbleSettings = {}, options: CollapseOptions = {}
 ) {
-  if (options.suppressNextCollapse || options.collapsed || !canUseFloatingBubble(settings)) return null;
+  if (options.suppressNextCollapse || options.collapsed || !canUseFloatingBubble(settings, { canPosition: options.canPosition })) return null;
   const expandedBounds = clampBounds(bounds, workArea);
   const collapsedArea = options.collapsedArea || workArea;
   const collapsedBounds = collapsedFloatingBubbleBounds(expandedBounds || bounds, collapsedArea, {

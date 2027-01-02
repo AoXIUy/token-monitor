@@ -322,9 +322,13 @@
 
     function updateRows() {
       rows.forEach((row, index) => {
-        row.dataset.selected = String(options[index].value === select.value);
-        row.dataset.highlighted = String(opened && (index === hovered || (hovered < 0 && keyboardHighlight && index === active)));
-        row.setAttribute('aria-selected', String(options[index].value === select.value));
+        const selected = String(options[index].value === select.value);
+        const highlighted = String(opened && (index === hovered || (hovered < 0 && keyboardHighlight && index === active)));
+        if (row.dataset.selected !== selected) {
+          row.dataset.selected = selected;
+          row.setAttribute('aria-selected', selected);
+        }
+        if (row.dataset.highlighted !== highlighted) row.dataset.highlighted = highlighted;
       });
       if (opened && rows[active]) trigger.setAttribute('aria-activedescendant', rows[active].id);
       else trigger.removeAttribute('aria-activedescendant');
@@ -554,7 +558,11 @@
       Object.defineProperty(select, name, {
         configurable: true,
         get() { return descriptor.get.call(this); },
-        set(value) { descriptor.set.call(this, value); sync(); }
+        set(value) {
+          const previous = descriptor.get.call(this);
+          descriptor.set.call(this, value);
+          if (descriptor.get.call(this) !== previous) sync();
+        }
       });
       restoredProperties.push(() => { if (own) Object.defineProperty(select, name, own); else delete select[name]; });
     }

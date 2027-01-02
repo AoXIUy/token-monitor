@@ -96,3 +96,19 @@ test('zoom edits and direct window zoom use the same bounds and precision', () =
     assert.equal(normalizeWindowPatch(desktopSettings(), { zoomFactor: input }).zoomFactor, expected);
   }
 });
+
+test('linuxDisplayServer normalizes auto, wayland, and x11 preferences', () => {
+  const defaults = desktopSettings();
+  assert.equal(defaults.linuxDisplayServer, 'auto');
+  assert.equal(normalizeWindowPatch(defaults, { linuxDisplayServer: 'x11' }).linuxDisplayServer, 'x11');
+  assert.equal(normalizeWindowPatch(defaults, { linuxDisplayServer: 'XWayland' }).linuxDisplayServer, 'x11');
+  assert.equal(normalizeWindowPatch(defaults, { linuxDisplayServer: 'wayland' }).linuxDisplayServer, 'wayland');
+  assert.equal(
+    normalizeWindowPatch({ ...defaults, linuxDisplayServer: 'x11' }, { linuxDisplayServer: 'invalid' }).linuxDisplayServer,
+    'x11'
+  );
+  assert.equal(
+    readWindowPreferences({ ...defaults, linuxDisplayServer: 'x11' }, { linuxDisplayServer: 'x11' }).linuxDisplayServer,
+    'x11'
+  );
+});

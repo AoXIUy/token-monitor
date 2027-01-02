@@ -557,3 +557,21 @@ test('automatic search follows a growing list and groups retain only matching he
   assert.equal(list.children.find(node => node.className === 'select-control-group').hidden, true);
   f.control.destroy();
 });
+
+test('assigning the unchanged value or selectedIndex skips redundant DOM writes', () => {
+  const f = harness({ value: 'client' });
+  let attrWrites = 0;
+  const origSetAttribute = f.trigger.setAttribute.bind(f.trigger);
+  f.trigger.setAttribute = (...args) => {
+    attrWrites += 1;
+    return origSetAttribute(...args);
+  };
+
+  f.select.value = 'client';
+  f.select.selectedIndex = 1;
+  assert.equal(attrWrites, 0);
+
+  f.select.value = 'host';
+  assert.equal(f.trigger.children[1].textContent, 'Host hub');
+  f.control.destroy();
+});

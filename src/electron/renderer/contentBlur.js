@@ -37,7 +37,8 @@
       || window.getComputedStyle(surface).overlay === 'auto');
     const enabled = () => !document.hidden
       && !document.documentElement.classList.contains('native-reduced-transparency')
-      && !document.documentElement.classList.contains('native-material-opaque');
+      && !document.documentElement.classList.contains('native-material-opaque')
+      && !document.documentElement.classList.contains('content-blur-disabled');
     const layoutEvents = ['scroll', 'input', 'change', 'load', 'transitionrun', 'transitionend',
       'transitioncancel', 'animationstart', 'animationend', 'animationcancel'];
     const resizeObserver = new window.ResizeObserver(layoutChanged);

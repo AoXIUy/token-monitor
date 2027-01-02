@@ -99,7 +99,7 @@ class FakeElement {
   }
 }
 
-function createWindowSettingsFixture({ platform = 'darwin', prefs = {} } = {}) {
+function createWindowSettingsFixture({ platform = 'darwin', prefs = {}, canPosition = true } = {}) {
   const byId = new Map();
   const doc = {
     activeElement: null,
@@ -237,6 +237,7 @@ function createWindowSettingsFixture({ platform = 'darwin', prefs = {} } = {}) {
   root.append(mainGroup, presenceGroup);
 
   let currentPlatform = platform;
+  let positionable = canPosition;
   let shortcutStops = 0;
   let helpCloses = 0;
   const controller = displaySettingsApi.create({
@@ -245,6 +246,7 @@ function createWindowSettingsFixture({ platform = 'darwin', prefs = {} } = {}) {
     scrollPanel,
     t: (key) => translate('en', key, {}, currentPlatform),
     platform: () => currentPlatform,
+    canPositionWindow: () => positionable,
     settings: () => prefs,
     helpPopover: {
       createHelpPopover: () => ({ close: () => { helpCloses++; } })
@@ -259,6 +261,7 @@ function createWindowSettingsFixture({ platform = 'darwin', prefs = {} } = {}) {
     prefs,
     inputs: { edgeDockInput, notchInput, notchSummaryInput, floatingBubbleInput, showTrayIconInput },
     setPlatform: (next) => { currentPlatform = next; controller.sync(); },
+    setCanPosition: (next) => { positionable = next; controller.sync(); },
     getShortcutStops: () => shortcutStops,
     getHelpCloses: () => helpCloses
   };
@@ -301,6 +304,12 @@ test('display switcher defaults to main, adapts tiles per OS, and stops shortcut
   f.setPlatform('linux');
   assert.equal(f.controller.active, 'main', 'switching to a platform without the active surface returns to main');
   assert.deepEqual(visibleTabs(), ['display-tab-main', 'display-tab-floatingBubble', 'display-tab-tray']);
+
+  f.controller.open('floatingBubble');
+  assert.equal(f.controller.active, 'floatingBubble');
+  f.setCanPosition(false);
+  assert.equal(f.controller.active, 'main', 'disabling window positioning hides floatingBubble and returns to main');
+  assert.deepEqual(visibleTabs(), ['display-tab-main', 'display-tab-tray']);
 });
 
 test('surface header shows plain intro and dims cards while off, then switches to live summary when enabled', () => {
