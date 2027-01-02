@@ -1135,8 +1135,7 @@ async function ensureFileCredentialsFlushedAsync(tokenData, options = {}) {
   const waitMs = Number.isFinite(Number(options.retryWaitMs)) ? Math.max(0, Number(options.retryWaitMs)) : 100;
   if (waitMs > 0) {
     await new Promise((resolve) => {
-      const t = setTimeout(resolve, waitMs);
-      t.unref?.();
+      setTimeout(resolve, waitMs);
     });
   }
 

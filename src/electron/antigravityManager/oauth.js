@@ -276,7 +276,6 @@ function waitRetryBackoff(ms, signal) {
       signal?.removeEventListener('abort', onAbort);
       resolve(undefined);
     }, ms);
-    timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
