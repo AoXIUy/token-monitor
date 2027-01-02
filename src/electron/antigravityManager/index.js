@@ -2490,10 +2490,27 @@ function createAntigravityManagerService(options) {
 
       // 4a. Non-desktop targets (`agy` CLI / `acp`) already verified and committed atomically inside `switcher`
       if (plan.kind !== 'desktop') {
-        if (res?.ok) {
+        const switchRaw = res;
+        res = switchRaw?.ok
+          ? {
+              ok: true,
+              opId,
+              target: switchRaw.target || target,
+              mode: switchRaw.mode,
+              ...(Number.isFinite(Number(switchRaw.restartedProcesses))
+                ? { restartedProcesses: Number(switchRaw.restartedProcesses) }
+                : {}),
+              accountId: switchRaw.accountId || account.id
+            }
+          : {
+              ok: false,
+              opId,
+              error: switchRaw?.error || 'Account switch failed'
+            };
+        if (res.ok) {
           syncHubOnFinish = true;
           lastSwitchCompletedAtMs = nowMsFn();
-          const normalizedTarget = String(res?.target || target || '').trim().toLowerCase();
+          const normalizedTarget = String(res.target || target || '').trim().toLowerCase();
           if (credentialInconsistency && (normalizedTarget === 'agy' || Boolean(switchOpts?.syncAgyCli))) {
             credentialInconsistency = null;
             reconcileAutoSwitchMonitor();
@@ -2514,7 +2531,7 @@ function createAntigravityManagerService(options) {
                 ...(options.taskResumeDeps || {}),
                 customExecutablePaths: cfg.customExecutablePaths,
                 prompt: cfg.autoResumePrompt,
-                targetClient: String(res?.target || target)
+                targetClient: String(res.target || target)
               });
               if (resumeOutcome.resumedIds.length > 0) {
                 for (const cid of resumeOutcome.resumedIds) recentRunningConversations.delete(cid);
@@ -2682,28 +2699,35 @@ function createAntigravityManagerService(options) {
       }
 
       // 6. Commit active account + lastUsedAt atomically ONLY after verification passed!
-      const activeSlot = /** @type {'classic' | 'ide'} */ (res?.target === 'ide' ? 'ide' : 'classic');
+      const switchRaw = res;
+      const activeSlot = /** @type {'classic' | 'ide'} */ (switchRaw?.target === 'ide' ? 'ide' : 'classic');
       commitVerifiedSwitchOnce({
         opId,
         slot: activeSlot,
         account,
         syncAgyCli: Boolean(switchOpts?.syncAgyCli),
-        agyCliFilesSynced: Boolean(res?.agyCliFilesSynced),
+        agyCliFilesSynced: Boolean(switchRaw?.agyCliFilesSynced),
         isAutoSwitch: Boolean(switchOpts?.isAutoSwitch)
       });
       syncHubOnFinish = true;
 
+      // Return only IPC-safe, structured-cloneable fields (never expose `launchHandle`
+      // closure methods or internal main-process descriptors across Electron IPC).
       res = {
-        ...res,
         ok: true,
         opId,
-        status: 'verified'
+        status: 'verified',
+        target: activeSlot,
+        mode: switchRaw?.mode,
+        launched: Boolean(switchRaw?.launched),
+        agyCliFilesSynced: Boolean(switchRaw?.agyCliFilesSynced),
+        accountId: switchRaw?.accountId || account.id
       };
 
       // 7. Resume interrupted conversations ONLY against the verified target desktop instance!
       if (shouldAutoResume && interruptedBeforeSwitch.length > 0 && !stopped && (res.launched || !useDesktopProtection)) {
         try {
-          const resumeTimeoutMs = res?.mode === 'restart'
+          const resumeTimeoutMs = res.mode === 'restart'
             ? Math.max(15_000, Number(options.taskResumeDeps?.timeoutMs || 0))
             : options.taskResumeDeps?.timeoutMs;
           const idCheckOpts = useDesktopProtection ? buildIdentityVerifyBaseOpts(plan.credDeps, op.controller.signal) : null;
@@ -2717,9 +2741,9 @@ function createAntigravityManagerService(options) {
                     const recheck = await identityVerifier.inspectCurrent({
                       ...idCheckOpts,
                       expectedEmail: account.email,
-                      expectedUserDataDir: res.runningUserDataDir ?? plan.runningUserDataDir,
-                      expectedExePath: res.activeExePath ?? plan.activeExePath,
-                      excludedInstances: res.preRestartInstances ?? plan.preRestartInstances
+                      expectedUserDataDir: switchRaw?.runningUserDataDir ?? plan.runningUserDataDir,
+                      expectedExePath: switchRaw?.activeExePath ?? plan.activeExePath,
+                      excludedInstances: switchRaw?.preRestartInstances ?? plan.preRestartInstances
                     });
                     return Boolean(
                       recheck.status === 'verified'
@@ -2730,7 +2754,7 @@ function createAntigravityManagerService(options) {
               : {}),
             customExecutablePaths: cfg.customExecutablePaths,
             prompt: cfg.autoResumePrompt,
-            targetClient: String(res?.target || target)
+            targetClient: String(res.target || target)
           });
           if (resumeOutcome.resumedIds.length > 0) {
             for (const cid of resumeOutcome.resumedIds) recentRunningConversations.delete(cid);

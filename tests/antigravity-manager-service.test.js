@@ -2292,3 +2292,145 @@ test('v5.0.8 OAuth unified scopes, transient retries, dual-channel merge, refres
   await assert.rejects(pendingRefresh, /Account changed during OAuth refresh/);
   assert.equal(store.getAccountToken(first.id)?.refreshToken, '1//brand-new-reauth-rt', 'compare-before-commit must preserve concurrent re-authorization');
 });
+
+test('service switchAccountTo and switchBestAccount return structured-cloneable IPC results without launchHandle functions', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-ipc-clone-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const homeDir = path.join(dir, 'home');
+  const geminiDir = path.join(homeDir, '.gemini');
+  fs.mkdirSync(geminiDir, { recursive: true });
+  const baseDir = path.join(dir, 'mgr');
+  const store = createAntigravityManagerStore({ baseDir });
+  const exp = Math.floor(Date.now() / 1000) + 7200;
+  const accA = store.upsertAccount({
+    email: 'clone-a@example.test',
+    quota: { models: [{ name: 'gemini-3-pro-high', percentage: 10 }] }
+  }, {
+    email: 'clone-a@example.test',
+    accessToken: 'ya29.clone-a',
+    refreshToken: '1//clone-a',
+    expiryTimestamp: exp,
+    oauthClientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY
+  });
+  const accB = store.upsertAccount({
+    email: 'clone-b@example.test',
+    quota: { models: [{ name: 'gemini-3-pro-high', percentage: 95 }] }
+  }, {
+    email: 'clone-b@example.test',
+    accessToken: 'ya29.clone-b',
+    refreshToken: '1//clone-b',
+    expiryTimestamp: exp,
+    oauthClientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY
+  });
+  store.setActiveAccount('classic', accA.id);
+
+  let currentEmail = 'clone-a@example.test';
+  let unifiedRaw = null;
+  let ordinaryRaw = null;
+  const fakeExe = '/opt/Antigravity/antigravity-app';
+  const runningProcs = () => [{ pid: 4100, ppid: 1, startTime: 100, name: 'antigravity-app', exePath: fakeExe, argv0: fakeExe, args: fakeExe }];
+
+  const svc = createAntigravityManagerService({
+    baseDir,
+    desktopIdentity: {
+      inspectCurrent: async () => ({
+        status: 'logged_in',
+        email: currentEmail,
+        instance: { mainPid: 4100, mainStartTime: 100, lsPid: 4101, lsStartTime: 101 }
+      }),
+      waitForTarget: async ({ expectedEmail }) => {
+        currentEmail = expectedEmail;
+        return {
+          status: 'verified',
+          email: expectedEmail,
+          instance: { mainPid: 4200, mainStartTime: 200, lsPid: 4201, lsStartTime: 201 }
+        };
+      }
+    },
+    switcherDeps: {
+      platform: 'linux',
+      home: homeDir,
+      geminiDir,
+      env: { HOME: homeDir },
+      oauth: {
+        ensureFreshToken: async (tok) => tok,
+        refreshTokenForScope: async (tok) => tok
+      },
+      keyring: {
+        DEFAULT_ACCOUNT: 'antigravity',
+        UNIFIED_ACCOUNT: 'antigravity-unified',
+        readRawSystemKeyringDetailedAsync: async ({ account }) => {
+          const raw = account === 'antigravity-unified' ? unifiedRaw : ordinaryRaw;
+          return raw ? { status: 'found', raw } : { status: 'not_found', raw: null };
+        },
+        syncUnifiedSessionAsync: async (tok) => {
+          unifiedRaw = JSON.stringify({ token: { refresh_token: tok.refreshToken }, unified: true });
+          return { updated: true, activated: true, created: true, markerCreated: true, status: 'created' };
+        },
+        writeToSystemKeyringAsync: async (tok) => {
+          ordinaryRaw = JSON.stringify({ token: { refresh_token: tok.refreshToken } });
+        },
+        readFromSystemKeyringAsync: async () => (ordinaryRaw ? { refreshToken: JSON.parse(ordinaryRaw).token.refresh_token, email: currentEmail } : null)
+      },
+      fileCredentials: {
+        resolveGeminiDir: () => geminiDir,
+        hasUnifiedSessionMarkerAsync: async () => false,
+        writeFileCredentialsAsync: async () => ({ ok: true, writtenTargets: [] })
+      },
+      deviceProfile: {
+        getStoragePath: () => '',
+        getAppStorageCandidatePaths: () => [],
+        readDeviceProfileAsync: async () => null,
+        writeDeviceProfileAsync: async () => {},
+        syncClassicAppStorageOnboardingAsync: async () => 0,
+        generateDeviceProfile: () => ({ machineId: 'm', macMachineId: 'mm', devDeviceId: 'd', sqmId: '{S}' })
+      },
+      stateDb: {
+        getDbPath: () => '',
+        snapshotManagedStateDbRows: () => ({ status: 'absent', rows: new Map() }),
+        injectTokenToDbAsync: async () => {}
+      },
+      processManager: {
+        listProcessesAsync: async () => runningProcs(),
+        listProcesses: () => runningProcs(),
+        isAntigravityRunning: (target) => target !== 'ide',
+        isAntigravityUpdaterRunning: () => false,
+        getAntigravityExecutablePathAsync: async () => fakeExe,
+        detectAntigravityVersionAsync: async () => '2.43.1',
+        compareSemver: (a, b) => (a === b ? 0 : 1),
+        getArgsFromRunningProcess: () => [],
+        getUserDataDirFromProcess: () => null,
+        hasStdinBridgeLanguageServer: () => false,
+        describeDesktopInstances: () => ({ instances: [{ mainPid: 4100, mainStartTime: 100, exePath: fakeExe, userDataDir: null }] }),
+        closeAntigravity: async () => {},
+        // Returns real closure methods matching processManager.startAntigravity's launchHandle
+        startAntigravity: () => ({
+          pid: 4200,
+          exePath: fakeExe,
+          args: [],
+          userDataDir: null,
+          launchedAtMs: Date.now(),
+          getSpawnError: () => null,
+          getExitInfo: () => null
+        })
+      }
+    }
+  });
+  t.after(() => svc.stop());
+
+  const res = await svc.switchAccountTo(accB.id, 'classic');
+  assert.equal(res.ok, true);
+  assert.equal(res.status, 'verified');
+  assert.equal(res.target, 'classic');
+  assert.equal(res.mode, 'restart');
+  assert.equal(res.accountId, accB.id);
+  assert.equal('launchHandle' in res, false, 'switchAccountTo must never expose non-cloneable launchHandle across IPC');
+  assert.deepEqual(structuredClone(res), res);
+
+  const bestRes = await svc.switchBestAccount('classic');
+  assert.equal(bestRes.ok, true);
+  assert.equal('launchHandle' in bestRes, false);
+  assert.deepEqual(structuredClone(bestRes), bestRes);
+  assert.deepEqual(structuredClone(svc.getState()), svc.getState());
+});
