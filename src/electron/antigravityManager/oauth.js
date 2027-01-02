@@ -13,7 +13,19 @@ const DEFAULT_OAUTH_TIMEOUT_MS = 5 * 60_000;
 
 const BUILTIN_PERSONAL_CLIENT_KEY = 'antigravity_personal';
 const BUILTIN_ENTERPRISE_CLIENT_KEY = 'antigravity_enterprise';
+const BUILTIN_UNIFIED_CLIENT_KEY = 'antigravity_unified';
 const BUILTIN_GCP_CLIENT_KEY = 'antigravity_gcp';
+
+const FLEXIBLE_API_SCOPE = 'https://www.googleapis.com/auth/flexible-api';
+const LEGACY_CLIENT_KEYS = Object.freeze([
+  'antigravity',
+  BUILTIN_ENTERPRISE_CLIENT_KEY,
+  BUILTIN_PERSONAL_CLIENT_KEY
+]);
+const UNIFIED_CHANNEL_KEYS = Object.freeze([
+  BUILTIN_UNIFIED_CLIENT_KEY,
+  BUILTIN_GCP_CLIENT_KEY
+]);
 
 // Antigravity ships a second official Google desktop OAuth client in its Go
 // binaries (used by Antigravity 2.40+ unified keyring / GCP / Enterprise flows;
@@ -32,14 +44,62 @@ const SCOPES = Object.freeze([
   'https://www.googleapis.com/auth/aicode'
 ]);
 
+const RefreshScope = Object.freeze({
+  /** @param {number} [skewSeconds] */
+  primary: (skewSeconds = TOKEN_REFRESH_SKEW_SECONDS) => ({ kind: /** @type {const} */ ('primary'), skewSeconds }),
+  quota: Object.freeze({ kind: /** @type {const} */ ('quota') }),
+  switch: Object.freeze({ kind: /** @type {const} */ ('switch') }),
+  /** @param {boolean} modern */
+  classic: (modern) => ({ kind: /** @type {const} */ ('classic'), modern: Boolean(modern) }),
+  forced: Object.freeze({ kind: /** @type {const} */ ('forced') })
+});
+
 /**
+ * @param {string | null | undefined} key
+ * @returns {string}
+ */
+function normalizeClientKey(key) {
+  return String(key || '').trim().toLowerCase();
+}
+
+/**
+ * Enterprise/GCP OAuth client predicate matching Antigravity-Manager v5.0.8 `oauth.rs`.
+ * Explicitly returns `false` for `antigravity_unified` (personal 2.40+ 884 client).
+ *
  * @param {string | null | undefined} clientKey
  * @returns {boolean}
  */
 function isGcpEnterpriseClient(clientKey) {
-  const key = String(clientKey || '').trim().toLowerCase();
+  const key = normalizeClientKey(clientKey);
   if (!key) return false;
   return key === BUILTIN_GCP_CLIENT_KEY || key.includes('gcp') || key.includes('vertex');
+}
+
+/**
+ * Return true for Antigravity 2.40+ 884 OAuth clients (`antigravity_unified` or GCP/Vertex enterprise).
+ *
+ * @param {string | null | undefined} clientKey
+ * @returns {boolean}
+ */
+function isUnifiedOAuthClient(clientKey) {
+  const key = normalizeClientKey(clientKey);
+  if (!key) return false;
+  return key === BUILTIN_UNIFIED_CLIENT_KEY || isGcpEnterpriseClient(key);
+}
+
+/**
+ * Return true when an OAuth client uses Google's 884 `flexible-api` scope (v5.0.8 PR #4354).
+ *
+ * @param {{ key?: string, clientId?: string } | null | undefined} client
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+function usesFlexibleApiScope(client, env = process.env) {
+  const key = normalizeClientKey(client?.key);
+  const gcpId = String(env?.ANTIGRAVITY_GCP_OAUTH_CLIENT_ID || '').trim() || BUILTIN_GCP_CLIENT_ID;
+  return key === BUILTIN_GCP_CLIENT_KEY
+    || key === BUILTIN_UNIFIED_CLIENT_KEY
+    || String(client?.clientId || '').trim() === gcpId;
 }
 
 /**
@@ -76,6 +136,13 @@ function buildOAuthClients(env = process.env) {
       clientSecret: gcpSecret,
       isBuiltin: !(envGcpId && envGcpSecret)
     });
+    clients.push({
+      key: BUILTIN_UNIFIED_CLIENT_KEY,
+      label: 'Antigravity Unified (Personal, 2.40+)',
+      clientId: gcpId,
+      clientSecret: gcpSecret,
+      isBuiltin: !(envGcpId && envGcpSecret)
+    });
   }
 
   const rawExtra = String(env?.ANTIGRAVITY_OAUTH_CLIENTS || '').trim();
@@ -102,17 +169,39 @@ function buildOAuthClients(env = process.env) {
 }
 
 /**
+ * Candidate OAuth clients deduplicated by `clientId` (v5.0.8 `oauth.rs::get_candidate_clients`).
+ *
  * @param {string | null | undefined} preferredKey
  * @param {NodeJS.ProcessEnv} [env]
  */
 function getCandidateClients(preferredKey, env = process.env) {
   const all = buildOAuthClients(env);
-  const norm = String(preferredKey || '').trim().toLowerCase();
-  const mappedKey = norm === BUILTIN_PERSONAL_CLIENT_KEY ? BUILTIN_ENTERPRISE_CLIENT_KEY : norm;
-  if (!mappedKey) return all;
-  const preferred = all.find((c) => c.key === mappedKey);
-  if (!preferred) return all;
-  return [preferred, ...all.filter((c) => c.key !== preferred.key)];
+  const norm = normalizeClientKey(preferredKey);
+  const mappedKey = norm === BUILTIN_PERSONAL_CLIENT_KEY || norm === 'antigravity'
+    ? BUILTIN_ENTERPRISE_CLIENT_KEY
+    : norm;
+  const activeKey = normalizeClientKey(env?.ANTIGRAVITY_OAUTH_CLIENT_KEY) || BUILTIN_ENTERPRISE_CLIENT_KEY;
+
+  /** @type {typeof all} */
+  const candidates = [];
+  /** @type {Set<string>} */
+  const seenClientIds = new Set();
+
+  /** @param {(typeof all)[number] | undefined} client */
+  const pushCandidate = (client) => {
+    if (!client || seenClientIds.has(client.clientId)) return;
+    seenClientIds.add(client.clientId);
+    candidates.push(client);
+  };
+
+  if (mappedKey) {
+    pushCandidate(all.find((c) => c.key === mappedKey));
+  }
+  pushCandidate(all.find((c) => c.key === activeKey));
+  for (const client of all) {
+    pushCandidate(client);
+  }
+  return candidates;
 }
 
 /**
@@ -121,19 +210,75 @@ function getCandidateClients(preferredKey, env = process.env) {
  */
 function selectAuthClient(clientKey, env = process.env) {
   const all = buildOAuthClients(env);
-  const norm = String(clientKey || '').trim().toLowerCase();
-  const activeKey = norm === BUILTIN_PERSONAL_CLIENT_KEY
+  const norm = normalizeClientKey(clientKey);
+  const activeKey = (norm === BUILTIN_PERSONAL_CLIENT_KEY || norm === 'antigravity')
     ? BUILTIN_ENTERPRISE_CLIENT_KEY
-    : (norm || String(env?.ANTIGRAVITY_OAUTH_CLIENT_KEY || '').trim().toLowerCase() || BUILTIN_ENTERPRISE_CLIENT_KEY);
+    : (norm || normalizeClientKey(env?.ANTIGRAVITY_OAUTH_CLIENT_KEY) || BUILTIN_ENTERPRISE_CLIENT_KEY);
   const matched = all.find((c) => c.key === activeKey);
   if (matched) return matched;
   if (isGcpEnterpriseClient(activeKey)) {
     throw new Error('Enterprise/GCP OAuth client is not configured. Set ANTIGRAVITY_GCP_OAUTH_CLIENT_ID and ANTIGRAVITY_GCP_OAUTH_CLIENT_SECRET (or ANTIGRAVITY_OAUTH_CLIENTS).');
   }
+  if (norm) {
+    throw new Error(`Unknown OAuth client key: ${norm}`);
+  }
   if (all.length === 0) {
     throw new Error('No Google OAuth client is configured');
   }
   return all[0];
+}
+
+/**
+ * Avoid locking legacy accounts without `projectId` to `antigravity_enterprise` when their
+ * `oauthClientKey` was previously unset (v5.0.8 `oauth.rs::normalize_refreshed_oauth_client_key`).
+ *
+ * @param {Record<string, any>} currentToken
+ * @param {string | null | undefined} refreshedClientKey
+ * @returns {string}
+ */
+function normalizeRefreshedOAuthClientKey(currentToken, refreshedClientKey) {
+  const currentKey = String(currentToken?.oauthClientKey || '').trim();
+  const resolved = String(refreshedClientKey || '').trim() || currentKey;
+  const projectMissing = !String(currentToken?.projectId || '').trim();
+  if (!currentKey && projectMissing && normalizeClientKey(resolved) === BUILTIN_ENTERPRISE_CLIENT_KEY) {
+    return '';
+  }
+  return resolved;
+}
+
+/**
+ * @param {number | null | undefined} status
+ * @returns {boolean}
+ */
+function isTransientExchangeError(status) {
+  if (status === null || status === undefined || !Number.isFinite(status) || status === 0) {
+    return true;
+  }
+  return status >= 500 || status === 429;
+}
+
+/**
+ * @param {number} ms
+ * @param {AbortSignal} [signal]
+ */
+function waitRetryBackoff(ms, signal) {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error('Aborted'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason || new Error('Aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(undefined);
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
@@ -170,60 +315,498 @@ async function parseOAuthResponse(response, action) {
 /**
  * @param {string} refreshToken
  * @param {string | null | undefined} preferredClientKey
- * @param {{ fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, nowSec?: () => number }} [deps]
+ * @param {{ fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, nowSec?: () => number, retryDelayMs?: number }} [deps]
  */
 async function refreshAccessToken(refreshToken, preferredClientKey = null, deps = {}) {
   const rt = String(refreshToken || '').trim();
   if (!rt) throw new Error('Refresh token is empty');
   const fetchFn = deps.fetch || fetch;
-  const candidates = getCandidateClients(preferredClientKey, deps.env);
+  const retryDelayMs = Number.isFinite(Number(deps.retryDelayMs)) ? Math.max(0, Number(deps.retryDelayMs)) : 500;
+  const trimmedKey = String(preferredClientKey || '').trim();
+
+  // Matches Antigravity-Manager v5.0.8 oauth.rs:
+  // named grants stay bound to their issuer; multi-client fallback discovery is strictly for unbound imports.
+  /** @type {ReturnType<typeof buildOAuthClients>} */
+  let candidates;
+  if (trimmedKey) {
+    const resolvedClient = selectAuthClient(trimmedKey, deps.env);
+    candidates = [{ ...resolvedClient, key: trimmedKey }];
+  } else {
+    candidates = getCandidateClients(null, deps.env);
+  }
+  if (candidates.length === 0) {
+    throw new Error('No Google OAuth client is configured');
+  }
+
   let lastError = null;
 
   for (let i = 0; i < candidates.length; i += 1) {
     const client = candidates[i];
-    try {
-      const timeoutSignal = AbortSignal.timeout(15_000);
-      const requestSignal = deps.signal ? AbortSignal.any([deps.signal, timeoutSignal]) : timeoutSignal;
-      const response = await fetchFn(TOKEN_URL, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: formEncode({
-          client_id: client.clientId,
-          client_secret: client.clientSecret,
-          refresh_token: rt,
-          grant_type: 'refresh_token'
-        }),
-        signal: requestSignal
-      });
-      const payload = await parseOAuthResponse(response, 'Google OAuth refresh failed');
-      const accessToken = String(payload.access_token || '').trim();
-      if (!accessToken) throw new Error('Google OAuth refresh returned no access_token');
-      const expiresIn = Math.max(60, Number(payload.expires_in) || 3599);
-      const nowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
-      return {
-        accessToken,
-        refreshToken: String(payload.refresh_token || '').trim() || rt,
-        expiresIn,
-        expiryTimestamp: nowSec + expiresIn,
-        idToken: String(payload.id_token || '').trim(),
-        oauthClientKey: client.key
-      };
-    } catch (error) {
-      lastError = error;
-      const msg = String(error instanceof Error ? error.message : error).toLowerCase();
-      const oauthErr = String(/** @type {any} */ (error)?.oauthError || '').toLowerCase();
-      if (oauthErr === 'invalid_grant' || msg.includes('invalid_grant')) {
-        throw error;
+    let clientErr = null;
+
+    // Confirm suspected invalid_grant once after 500ms backoff (matches v5.0.8 oauth.rs)
+    for (let retryCount = 0; retryCount < 2; retryCount += 1) {
+      if (retryCount > 0) {
+        await waitRetryBackoff(retryDelayMs, deps.signal);
       }
-      const isClientError = oauthErr === 'invalid_client' || oauthErr === 'unauthorized_client' || msg.includes('invalid_client') || msg.includes('unauthorized_client');
-      if (!isClientError && i < candidates.length - 1) {
-        // Also retry fallback client on 400/401 client mismatch
-        const status = Number(/** @type {any} */ (error)?.httpStatus || 0);
-        if (status !== 400 && status !== 401) throw error;
+      try {
+        const timeoutSignal = AbortSignal.timeout(15_000);
+        const requestSignal = deps.signal ? AbortSignal.any([deps.signal, timeoutSignal]) : timeoutSignal;
+        const response = await fetchFn(TOKEN_URL, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: formEncode({
+            client_id: client.clientId,
+            client_secret: client.clientSecret,
+            refresh_token: rt,
+            grant_type: 'refresh_token'
+          }),
+          signal: requestSignal
+        });
+        const payload = await parseOAuthResponse(response, 'Google OAuth refresh failed');
+        const accessToken = String(payload.access_token || '').trim();
+        if (!accessToken) throw new Error('Google OAuth refresh returned no access_token');
+        const expiresIn = Math.max(60, Number(payload.expires_in) || 3599);
+        const nowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
+        return {
+          accessToken,
+          refreshToken: String(payload.refresh_token || '').trim() || rt,
+          expiresIn,
+          expiryTimestamp: nowSec + expiresIn,
+          idToken: String(payload.id_token || '').trim(),
+          tokenType: String(payload.token_type || '').trim() || 'Bearer',
+          oauthClientKey: client.key
+        };
+      } catch (error) {
+        clientErr = error;
+        const msg = String(error instanceof Error ? error.message : error).toLowerCase();
+        const oauthErr = String(/** @type {any} */ (error)?.oauthError || '').toLowerCase();
+        const isInvalidGrant = oauthErr === 'invalid_grant' || msg.includes('invalid_grant');
+        if (isInvalidGrant && retryCount === 0 && !deps.signal?.aborted) {
+          continue;
+        }
+        break;
       }
+    }
+
+    if (clientErr) {
+      lastError = clientErr;
+      const msg = String(clientErr instanceof Error ? clientErr.message : clientErr).toLowerCase();
+      const oauthErr = String(/** @type {any} */ (clientErr)?.oauthError || '').toLowerCase();
+      const status = Number(/** @type {any} */ (clientErr)?.httpStatus || 0);
+      const isClientMismatch = oauthErr === 'invalid_client'
+        || oauthErr === 'unauthorized_client'
+        || msg.includes('invalid_client')
+        || msg.includes('unauthorized_client')
+        || status === 400
+        || status === 401
+        || status === 403;
+      const isInvalidGrant = oauthErr === 'invalid_grant' || msg.includes('invalid_grant');
+      if (isInvalidGrant && !isClientMismatch) {
+        throw clientErr;
+      }
+      if (isClientMismatch && i < candidates.length - 1) {
+        continue;
+      }
+      throw clientErr;
     }
   }
   throw lastError || new Error('Google OAuth refresh failed');
+}
+
+/**
+ * Dual-channel TokenData helpers matching Antigravity-Manager v5.0.8 `models/token.rs`.
+ */
+
+/**
+ * @param {Record<string, any> | null | undefined} token
+ * @returns {string}
+ */
+function tokenKey(token) {
+  const key = String(token?.oauthClientKey || token?.oauth_client_key || '').trim();
+  return key || 'antigravity';
+}
+
+/**
+ * Create a non-recursive ChannelToken snapshot from a primary TokenData object.
+ * Project and session belong to the account and are never copied into channel slots.
+ *
+ * @param {Record<string, any>} token
+ * @returns {{
+ *   accessToken: string,
+ *   refreshToken: string,
+ *   expiresIn: number,
+ *   expiryTimestamp: number,
+ *   tokenType: string,
+ *   isGcpTos: boolean,
+ *   idToken: string
+ * }}
+ */
+function snapshotToken(token) {
+  const expiresInRaw = Number(token?.expiresIn ?? token?.expires_in);
+  const expiryRaw = Number(token?.expiryTimestamp ?? token?.expiry_timestamp);
+  const expiryTimestamp = Number.isFinite(expiryRaw) && expiryRaw > 0
+    ? (expiryRaw > 10_000_000_000 ? Math.floor(expiryRaw / 1000) : Math.floor(expiryRaw))
+    : 0;
+  return {
+    accessToken: String(token?.accessToken ?? token?.access_token ?? '').trim(),
+    refreshToken: String(token?.refreshToken ?? token?.refresh_token ?? '').trim(),
+    expiresIn: Number.isFinite(expiresInRaw) && expiresInRaw > 0 ? Math.floor(expiresInRaw) : 3599,
+    expiryTimestamp,
+    tokenType: String(token?.tokenType ?? token?.token_type ?? '').trim() || 'Bearer',
+    isGcpTos: Boolean(token?.isGcpTos === true || token?.is_gcp_tos === true),
+    idToken: String(token?.idToken ?? token?.id_token ?? '').trim()
+  };
+}
+
+/**
+ * @param {Record<string, any> | null | undefined} a
+ * @param {Record<string, any> | null | undefined} b
+ * @returns {boolean}
+ */
+function sameChannelGrant(a, b) {
+  const rtA = String(a?.refreshToken || '').trim();
+  const rtB = String(b?.refreshToken || '').trim();
+  return Boolean(rtA && rtA === rtB);
+}
+
+/**
+ * @param {Record<string, any>} target
+ * @param {Record<string, any>} src
+ */
+function copyChannelCredentials(target, src) {
+  target.accessToken = String(src.accessToken || '');
+  target.refreshToken = String(src.refreshToken || '');
+  target.expiresIn = Number(src.expiresIn) || 3599;
+  target.expiryTimestamp = Number(src.expiryTimestamp) || 0;
+  target.tokenType = String(src.tokenType || 'Bearer') || 'Bearer';
+  target.idToken = String(src.idToken || '');
+  return target;
+}
+
+/**
+ * Project a ChannelToken's credentials onto a TokenData object (preserving projectId/email/channelTokens).
+ *
+ * @param {Record<string, any>} token
+ * @param {Record<string, any>} channel
+ */
+function setPrimaryFromChannel(token, channel) {
+  return copyChannelCredentials(token, channel);
+}
+
+/**
+ * @param {Record<string, any> | null | undefined} token
+ * @param {string | null | undefined} rt
+ * @returns {boolean}
+ */
+function matchesRefreshToken(token, rt) {
+  const target = String(rt || '').trim();
+  if (!target || !token) return false;
+  if (String(token.refreshToken || '').trim() === target) return true;
+  const channels = token.channelTokens;
+  if (!channels || typeof channels !== 'object') return false;
+  return Object.values(channels).some((ch) => String(ch?.refreshToken || '').trim() === target);
+}
+
+/**
+ * @param {Record<string, any> | null | undefined} token
+ * @returns {boolean}
+ */
+function hasIndependentChannel(token) {
+  if (!token || !token.channelTokens || typeof token.channelTokens !== 'object') return false;
+  const primaryRt = String(token.refreshToken || '').trim();
+  return Object.values(token.channelTokens).some((ch) => {
+    const chRt = String(ch?.refreshToken || '').trim();
+    return Boolean(chRt && chRt !== primaryRt);
+  });
+}
+
+/**
+ * Clone a `channelTokens` map cleanly.
+ * @param {Record<string, any> | null | undefined} raw
+ * @returns {Record<string, ReturnType<typeof snapshotToken>> | undefined}
+ */
+function cloneChannelTokensMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  /** @type {Record<string, ReturnType<typeof snapshotToken>>} */
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim();
+    if (!key || !v || typeof v !== 'object') continue;
+    const snap = snapshotToken(v);
+    if (snap.refreshToken || snap.accessToken) {
+      out[key] = snap;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Merge a new authorization (`incoming`) with an existing account token (`previous`), preserving
+ * distinct OAuth channels in `channelTokens` instead of clobbering coexisting Legacy/Unified grants.
+ * Matches `models/token.rs::merge_authorization`.
+ *
+ * @param {Record<string, any>} incoming
+ * @param {Record<string, any> | null | undefined} previous
+ * @returns {Record<string, any>}
+ */
+function mergeAuthorization(incoming, previous) {
+  /** @type {Record<string, any>} */
+  const next = {
+    ...incoming,
+    ...(incoming?.channelTokens ? { channelTokens: cloneChannelTokensMap(incoming.channelTokens) } : {})
+  };
+  if (!previous) return next;
+
+  const incomingKey = String(next.oauthClientKey || '').trim();
+  const prevKey = String(previous.oauthClientKey || '').trim();
+  if (!next.channelTokens && !previous.channelTokens && incomingKey === prevKey) {
+    return next;
+  }
+
+  /** @type {Record<string, ReturnType<typeof snapshotToken>>} */
+  const channels = cloneChannelTokensMap(previous.channelTokens) || {};
+  const prevSlotKey = tokenKey(previous);
+  if (!Object.prototype.hasOwnProperty.call(channels, prevSlotKey)) {
+    const prevSnap = snapshotToken(previous);
+    if (prevSnap.refreshToken || prevSnap.accessToken) {
+      channels[prevSlotKey] = prevSnap;
+    }
+  }
+  if (next.channelTokens) {
+    for (const [k, ch] of Object.entries(next.channelTokens)) {
+      channels[k] = { ...ch };
+    }
+  }
+  const primary = snapshotToken(next);
+  const nextSlotKey = tokenKey(next);
+  const slot = channels[nextSlotKey] ? { ...channels[nextSlotKey] } : { ...primary };
+  copyChannelCredentials(slot, primary);
+  slot.isGcpTos = primary.isGcpTos;
+  channels[nextSlotKey] = slot;
+
+  next.channelTokens = channels;
+  return next;
+}
+
+/**
+ * Return the secondary Unified (`884`) channel when primary is not already Unified/GCP.
+ * Matches `models/token.rs::unified_channel`.
+ *
+ * @param {Record<string, any> | null | undefined} token
+ * @returns {{ key: string, token: ReturnType<typeof snapshotToken> } | null}
+ */
+function unifiedChannel(token) {
+  if (!token) return null;
+  const primaryKey = normalizeClientKey(tokenKey(token));
+  if (UNIFIED_CHANNEL_KEYS.includes(primaryKey)) return null;
+  const channels = token.channelTokens;
+  if (!channels || typeof channels !== 'object') return null;
+  for (const key of UNIFIED_CHANNEL_KEYS) {
+    const ch = channels[key];
+    if (ch && String(ch.refreshToken || '').trim()) {
+      return { key, token: snapshotToken(ch) };
+    }
+  }
+  return null;
+}
+
+/**
+ * Select the matching personal Classic channel for `modern` (`>= 2.40.0`) vs legacy (`< 2.40.0`).
+ * Never replaces a user-selected GCP project (`isGcpTos === true`) or custom OAuth client.
+ * Matches `models/token.rs::classic_channel`.
+ *
+ * @param {Record<string, any> | null | undefined} token
+ * @param {boolean} modern
+ * @returns {{ key: string, token: ReturnType<typeof snapshotToken> } | null}
+ */
+function classicChannel(token, modern) {
+  if (!token) return null;
+  const primaryKey = normalizeClientKey(tokenKey(token));
+  if (
+    token.isGcpTos === true
+    || (!LEGACY_CLIENT_KEYS.includes(primaryKey) && primaryKey !== BUILTIN_UNIFIED_CLIENT_KEY)
+  ) {
+    return null;
+  }
+  if (modern) {
+    return unifiedChannel(token);
+  }
+  if (LEGACY_CLIENT_KEYS.includes(primaryKey)) {
+    return null;
+  }
+  const channels = token.channelTokens;
+  if (!channels || typeof channels !== 'object') return null;
+  for (const key of LEGACY_CLIENT_KEYS) {
+    const ch = channels[key];
+    if (ch && ch.isGcpTos !== true && String(ch.refreshToken || '').trim()) {
+      return { key, token: snapshotToken(ch) };
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract sanitized, credential-free channel names for renderer/UI badges.
+ *
+ * @param {Record<string, any> | null | undefined} token
+ * @returns {string[]}
+ */
+function extractAccountChannels(token) {
+  if (!token || typeof token !== 'object') return [];
+  /** @type {Set<string>} */
+  const keys = new Set();
+  const primary = normalizeClientKey(token.oauthClientKey ?? token.oauth_client_key);
+  if (primary) keys.add(primary);
+  const map = token.channelTokens ?? token.channel_tokens;
+  if (map && typeof map === 'object' && !Array.isArray(map)) {
+    for (const [k, v] of Object.entries(map)) {
+      const clean = normalizeClientKey(k);
+      if (clean && v && typeof v === 'object' && String(v.refreshToken ?? v.refresh_token ?? '').trim()) {
+        keys.add(clean);
+      }
+    }
+  }
+  return [...keys].sort();
+}
+
+/**
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function compatibleChannelKeys(a, b) {
+  const na = normalizeClientKey(a);
+  const nb = normalizeClientKey(b);
+  if (na === nb) return true;
+  const unified = (/** @type {string} */ k) => k === BUILTIN_GCP_CLIENT_KEY || k === BUILTIN_UNIFIED_CLIENT_KEY;
+  const legacy = (/** @type {string} */ k) => LEGACY_CLIENT_KEYS.includes(k);
+  return (unified(na) && unified(nb)) || (legacy(na) && legacy(nb));
+}
+
+/**
+ * Scope-aware multi-channel token refresh matching Antigravity-Manager v5.0.8 `oauth.rs::refresh_channels`.
+ * Groups compatible same-grant slots before refreshing so a rotated RT never triggers duplicate exchanges.
+ *
+ * @param {Record<string, any>} token
+ * @param {{ kind: 'primary', skewSeconds?: number } | { kind: 'quota' } | { kind: 'switch' } | { kind: 'classic', modern: boolean } | { kind: 'forced' }} scope
+ * @param {(refreshToken: string, preferredClientKey: string | null) => Promise<{
+ *   accessToken: string,
+ *   refreshToken?: string,
+ *   expiresIn: number,
+ *   expiryTimestamp?: number,
+ *   idToken?: string,
+ *   tokenType?: string,
+ *   oauthClientKey?: string
+ * }>} exchangeFn
+ * @param {{ nowSec?: () => number, logger?: { warn?: Function } }} [opts]
+ * @returns {Promise<Record<string, any>>}
+ */
+async function refreshChannels(token, scope, exchangeFn, opts = {}) {
+  const nowFn = opts.nowSec || (() => Math.floor(Date.now() / 1000));
+  const now = nowFn();
+  /** @type {Record<string, any>} */
+  const result = {
+    ...token,
+    ...(token?.channelTokens ? { channelTokens: cloneChannelTokensMap(token.channelTokens) } : {})
+  };
+  const primary = snapshotToken(token);
+  /** @type {Array<{ key: string, grant: ReturnType<typeof snapshotToken> }>} */
+  const groups = [{ key: tokenKey(token), grant: { ...primary } }];
+
+  /** @type {string | null} */
+  let targetKey = null;
+  if (scope?.kind === 'classic') {
+    targetKey = classicChannel(token, Boolean(scope.modern))?.key || null;
+  } else if (scope?.kind === 'switch') {
+    targetKey = unifiedChannel(token)?.key || null;
+  }
+
+  if (result.channelTokens) {
+    for (const [key, ch] of Object.entries(result.channelTokens)) {
+      if (!String(ch?.refreshToken || '').trim()) continue;
+      const existing = groups.find((g) => compatibleChannelKeys(g.key, key) && sameChannelGrant(g.grant, ch));
+      if (existing) {
+        if (ch.accessToken && (!existing.grant.accessToken || ch.expiryTimestamp > existing.grant.expiryTimestamp)) {
+          copyChannelCredentials(existing.grant, ch);
+        }
+      } else if (scope?.kind === 'quota' || key === targetKey) {
+        groups.push({ key, grant: { ...ch } });
+      }
+    }
+  }
+
+  for (let i = 0; i < groups.length; i += 1) {
+    const { key, grant } = groups[i];
+    const before = { ...grant };
+    const skew = scope?.kind === 'primary'
+      ? (Number.isFinite(Number(scope.skewSeconds)) ? Number(scope.skewSeconds) : TOKEN_REFRESH_SKEW_SECONDS)
+      : (scope?.kind === 'quota' && i > 0 ? 300 : TOKEN_REFRESH_SKEW_SECONDS);
+
+    if (scope?.kind === 'forced' || !grant.accessToken || grant.expiryTimestamp <= now + skew) {
+      const preferred = i === 0
+        ? (String(token?.oauthClientKey || '').trim() || null)
+        : key;
+      let response;
+      try {
+        response = await exchangeFn(grant.refreshToken, preferred);
+      } catch (err) {
+        if (i > 0 && scope?.kind === 'quota') {
+          opts.logger?.warn?.(`[antigravity-manager] optional OAuth channel refresh failed for ${key}: ${err instanceof Error ? err.message : String(err)}`);
+          continue;
+        }
+        throw err;
+      }
+      if (i === 0) {
+        result.oauthClientKey = normalizeRefreshedOAuthClientKey(token, response.oauthClientKey);
+      }
+      const expiresIn = Math.max(60, Number(response.expiresIn) || 3599);
+      const nextNow = nowFn();
+      grant.accessToken = String(response.accessToken || '').trim();
+      grant.expiresIn = expiresIn;
+      grant.expiryTimestamp = Number.isFinite(Number(response.expiryTimestamp)) && Number(response.expiryTimestamp) > 0
+        ? Number(response.expiryTimestamp)
+        : nextNow + expiresIn;
+      if (response.refreshToken && String(response.refreshToken).trim()) {
+        grant.refreshToken = String(response.refreshToken).trim();
+      }
+      if (response.idToken && String(response.idToken).trim()) {
+        grant.idToken = String(response.idToken).trim();
+      }
+      if (response.tokenType && String(response.tokenType).trim()) {
+        grant.tokenType = String(response.tokenType).trim();
+      }
+    }
+
+    if (i === 0) {
+      setPrimaryFromChannel(result, grant);
+    }
+    if (result.channelTokens) {
+      for (const [k, ch] of Object.entries(result.channelTokens)) {
+        if (compatibleChannelKeys(key, k) && sameChannelGrant(ch, before)) {
+          copyChannelCredentials(ch, grant);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Convenience wrapper invoking `refreshChannels` against `refreshAccessToken`.
+ *
+ * @param {Record<string, any>} currentToken
+ * @param {Parameters<typeof refreshChannels>[1]} scope
+ * @param {{ fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, nowSec?: () => number, retryDelayMs?: number, logger?: { warn?: Function } }} [deps]
+ */
+async function refreshTokenForScope(currentToken, scope, deps = {}) {
+  return await refreshChannels(
+    currentToken,
+    scope,
+    (rt, preferredKey) => refreshAccessToken(rt, preferredKey, deps),
+    { nowSec: deps.nowSec, logger: deps.logger }
+  );
 }
 
 /**
@@ -236,26 +819,13 @@ async function refreshAccessToken(refreshToken, preferredClientKey = null, deps 
  *   projectId?: string,
  *   idToken?: string,
  *   isGcpTos?: boolean,
- *   oauthClientKey?: string
+ *   oauthClientKey?: string,
+ *   channelTokens?: Record<string, any>
  * }} currentToken
- * @param {{ fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, nowSec?: () => number }} [deps]
+ * @param {{ fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, nowSec?: () => number, retryDelayMs?: number }} [deps]
  */
 async function ensureFreshToken(currentToken, deps = {}) {
-  const nowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
-  const expiry = Number(currentToken?.expiryTimestamp || 0);
-  if (currentToken?.accessToken && expiry > nowSec + TOKEN_REFRESH_SKEW_SECONDS) {
-    return { ...currentToken };
-  }
-  const refreshed = await refreshAccessToken(currentToken?.refreshToken, currentToken?.oauthClientKey, deps);
-  return {
-    ...currentToken,
-    accessToken: refreshed.accessToken,
-    refreshToken: refreshed.refreshToken || currentToken.refreshToken,
-    expiresIn: refreshed.expiresIn,
-    expiryTimestamp: refreshed.expiryTimestamp,
-    idToken: refreshed.idToken || currentToken.idToken || '',
-    oauthClientKey: refreshed.oauthClientKey || currentToken.oauthClientKey || ''
-  };
+  return await refreshTokenForScope(currentToken, RefreshScope.primary(TOKEN_REFRESH_SKEW_SECONDS), deps);
 }
 
 /**
@@ -282,45 +852,85 @@ async function fetchUserInfo(accessToken, deps = {}) {
 
 /**
  * @param {{ code: string, redirectUri: string, codeVerifier: string, clientKey?: string }} params
- * @param {{ fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, nowSec?: () => number }} [deps]
+ * @param {{ fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, nowSec?: () => number, retryDelayMs?: number }} [deps]
  */
 async function exchangeAuthorizationCode({ code, redirectUri, codeVerifier, clientKey }, deps = {}) {
-  const client = selectAuthClient(clientKey, deps.env);
-  const response = await (deps.fetch || fetch)(TOKEN_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: formEncode({
-      client_id: client.clientId,
-      client_secret: client.clientSecret,
-      code,
-      code_verifier: codeVerifier,
-      grant_type: 'authorization_code',
-      redirect_uri: redirectUri
-    }),
-    signal: deps.signal
-  });
-  const payload = await parseOAuthResponse(response, 'Google OAuth code exchange failed');
-  const accessToken = String(payload.access_token || '').trim();
-  const refreshToken = String(payload.refresh_token || '').trim();
-  if (!accessToken) throw new Error('Google OAuth returned no access_token');
-  if (!refreshToken) throw new Error('Google OAuth did not return a refresh_token (please ensure offline consent)');
-  const expiresIn = Math.max(60, Number(payload.expires_in) || 3599);
-  const nowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
-  const userInfo = await fetchUserInfo(accessToken, deps);
-  return {
-    identity: userInfo,
-    token: {
-      accessToken,
-      refreshToken,
-      expiresIn,
-      expiryTimestamp: nowSec + expiresIn,
-      email: userInfo.email,
-      projectId: '',
-      idToken: String(payload.id_token || '').trim(),
-      isGcpTos: isGcpEnterpriseClient(client.key),
-      oauthClientKey: client.key
+  const fetchFn = deps.fetch || fetch;
+  const retryDelayMs = Number.isFinite(Number(deps.retryDelayMs)) ? Math.max(0, Number(deps.retryDelayMs)) : 500;
+  const candidates = clientKey
+    ? [selectAuthClient(clientKey, deps.env)]
+    : getCandidateClients(null, deps.env);
+
+  let lastError = null;
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const client = candidates[idx];
+    let clientErr = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (attempt > 1) {
+        await waitRetryBackoff((attempt - 1) * retryDelayMs, deps.signal);
+      }
+      try {
+        const response = await fetchFn(TOKEN_URL, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: formEncode({
+            client_id: client.clientId,
+            client_secret: client.clientSecret,
+            code,
+            code_verifier: codeVerifier,
+            grant_type: 'authorization_code',
+            redirect_uri: redirectUri
+          }),
+          signal: deps.signal
+        });
+        const payload = await parseOAuthResponse(response, 'Google OAuth code exchange failed');
+        const accessToken = String(payload.access_token || '').trim();
+        const refreshToken = String(payload.refresh_token || '').trim();
+        if (!accessToken) throw new Error('Google OAuth returned no access_token');
+        if (!refreshToken) throw new Error('Google OAuth did not return a refresh_token (please ensure offline consent)');
+        const expiresIn = Math.max(60, Number(payload.expires_in) || 3599);
+        const nowSec = deps.nowSec ? deps.nowSec() : Math.floor(Date.now() / 1000);
+        const userInfo = await fetchUserInfo(accessToken, deps);
+        return {
+          identity: userInfo,
+          token: {
+            accessToken,
+            refreshToken,
+            expiresIn,
+            expiryTimestamp: nowSec + expiresIn,
+            tokenType: String(payload.token_type || '').trim() || 'Bearer',
+            email: userInfo.email,
+            projectId: '',
+            idToken: String(payload.id_token || '').trim(),
+            isGcpTos: isGcpEnterpriseClient(client.key),
+            oauthClientKey: client.key
+          }
+        };
+      } catch (err) {
+        clientErr = err;
+        const status = /** @type {any} */ (err)?.httpStatus;
+        if (attempt < 3 && !deps.signal?.aborted && isTransientExchangeError(status)) {
+          continue;
+        }
+        break;
+      }
     }
-  };
+    if (clientErr) {
+      lastError = clientErr;
+      const status = Number(/** @type {any} */ (clientErr)?.httpStatus || 0);
+      const oauthErr = String(/** @type {any} */ (clientErr)?.oauthError || '').toLowerCase();
+      const shouldFallback = !clientKey && idx < candidates.length - 1 && (
+        oauthErr === 'invalid_client'
+        || oauthErr === 'unauthorized_client'
+        || status === 400
+        || status === 401
+        || status === 403
+      );
+      if (shouldFallback) continue;
+      throw clientErr;
+    }
+  }
+  throw lastError || new Error('Google OAuth code exchange failed');
 }
 
 /**
@@ -600,16 +1210,20 @@ async function createOAuthLoginSession(options = {}) {
       const addr = activeServer.address();
       const port = typeof addr === 'object' && addr ? addr.port : 0;
       redirectUri = `http://127.0.0.1:${port}/callback`;
+      const useFlexibleApi = usesFlexibleApiScope(client, env);
       const urlObj = new URL(AUTH_URL);
       urlObj.searchParams.set('client_id', client.clientId);
       urlObj.searchParams.set('redirect_uri', redirectUri);
       urlObj.searchParams.set('response_type', 'code');
-      urlObj.searchParams.set('scope', SCOPES.join(' '));
+      urlObj.searchParams.set('scope', useFlexibleApi ? FLEXIBLE_API_SCOPE : ['openid', ...SCOPES].join(' '));
       urlObj.searchParams.set('access_type', 'offline');
       urlObj.searchParams.set('prompt', 'select_account consent');
       urlObj.searchParams.set('state', state);
       urlObj.searchParams.set('code_challenge', codeChallenge);
       urlObj.searchParams.set('code_challenge_method', 'S256');
+      if (!useFlexibleApi) {
+        urlObj.searchParams.set('include_granted_scopes', 'true');
+      }
       authUrl = urlObj.toString();
 
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -682,21 +1296,47 @@ async function runOAuthLogin(options) {
 
 module.exports = {
   BUILTIN_ENTERPRISE_CLIENT_KEY,
+  BUILTIN_GCP_CLIENT_ID,
   BUILTIN_GCP_CLIENT_KEY,
   BUILTIN_PERSONAL_CLIENT_KEY,
+  BUILTIN_UNIFIED_CLIENT_KEY,
   DEFAULT_OAUTH_TIMEOUT_MS,
+  FLEXIBLE_API_SCOPE,
+  LEGACY_CLIENT_KEYS,
+  RefreshScope,
   SCOPES,
   TOKEN_REFRESH_SKEW_SECONDS,
+  UNIFIED_CHANNEL_KEYS,
   buildOAuthClients,
+  classicChannel,
+  cloneChannelTokensMap,
+  compatibleChannelKeys,
+  copyChannelCredentials,
   createOAuthLoginSession,
   ensureFreshToken,
   exchangeAuthorizationCode,
+  extractAccountChannels,
   fetchUserInfo,
   getCandidateClients,
+  hasIndependentChannel,
   isGcpEnterpriseClient,
+  isTransientExchangeError,
+  isUnifiedOAuthClient,
+  matchesRefreshToken,
+  mergeAuthorization,
+  normalizeClientKey,
+  normalizeRefreshedOAuthClientKey,
   parseManualOAuthInput,
   refreshAccessToken,
+  refreshChannels,
+  refreshTokenForScope,
   runOAuthLogin,
+  sameChannelGrant,
   selectAuthClient,
-  timingSafeEqualStr
+  setPrimaryFromChannel,
+  snapshotToken,
+  timingSafeEqualStr,
+  tokenKey,
+  unifiedChannel,
+  usesFlexibleApiScope
 };

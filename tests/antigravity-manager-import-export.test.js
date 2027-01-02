@@ -642,6 +642,93 @@ test('scanAndImportLocalAccounts imports both standard hub-app-file and unified 
   const hubAcc = store.findAccountByEmail('hub@example.com');
   assert.ok(unifiedAcc);
   assert.ok(hubAcc);
-  assert.equal(store.getAccountToken(unifiedAcc.id)?.oauthClientKey, 'antigravity_gcp');
+  assert.equal(store.getAccountToken(unifiedAcc.id)?.oauthClientKey, 'antigravity_unified');
   assert.equal(store.getAccountToken(hubAcc.id)?.oauthClientKey, 'antigravity_enterprise');
+});
+
+test('v5.0.8 dual-channel local scan merges distinct Legacy and Unified RTs for same email and manager dir preserves channel_tokens', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-ie-v508-dual-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createAntigravityManagerStore({ baseDir: path.join(dir, 'mgr'), logger: { warn: () => {}, error: () => {} } });
+
+  const scanRes = await importExport.scanAndImportLocalAccounts({
+    store,
+    env: {},
+    keyring: {
+      UNIFIED_ACCOUNT: 'antigravity-unified',
+      DEFAULT_ACCOUNT: 'antigravity',
+      ACP_ACCOUNT: 'antigravity-acp',
+      readRawSystemKeyringDetailedAsync: async ({ account }) => (
+        account === 'antigravity-unified'
+          ? {
+              status: 'found',
+              raw: JSON.stringify({
+                token: { access_token: 'ya29.u', refresh_token: '1//same-email-unified', token_type: 'Bearer' },
+                auth_method: 'consumer',
+                unified: true,
+                id_token_email: 'same@example.com'
+              })
+            }
+          : { status: 'not_found', raw: null }
+      )
+    },
+    stateDb: { getAllAntigravityDbPaths: () => [] },
+    fileCredentials: {
+      readLocalCredentialFilesAsync: async () => [
+        { source: 'hub-app-file', refreshToken: '1//same-email-legacy', email: 'same@example.com', projectId: '' }
+      ]
+    },
+    processManager: { listProcessesAsync: async () => [] },
+    fetch: async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes('oauth2.googleapis.com/token')) {
+        const params = new URLSearchParams(String(init?.body || ''));
+        const rt = params.get('refresh_token');
+        const cid = params.get('client_id') || '';
+        if (rt === '1//same-email-unified' && cid.startsWith('884354919052-')) {
+          return new Response(JSON.stringify({ access_token: 'ya29.u-ok', expires_in: 3600 }), { status: 200 });
+        }
+        if (rt === '1//same-email-legacy' && cid.startsWith('1071006060591-')) {
+          return new Response(JSON.stringify({ access_token: 'ya29.l-ok', expires_in: 3600 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: 'unauthorized_client' }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ email: 'same@example.com', name: 'Same User' }), { status: 200 });
+    }
+  });
+
+  assert.equal(scanRes.success, 1);
+  assert.equal(scanRes.accountIds.length, 1, 'same-email dual-channel grants merge into one account');
+  const mergedAcc = store.findAccountByEmail('same@example.com');
+  assert.deepEqual(mergedAcc?.oauthChannels, ['antigravity_enterprise', 'antigravity_unified']);
+  assert.equal(store.findAccountByRefreshToken('1//same-email-legacy')?.id, mergedAcc?.id);
+  assert.equal(store.findAccountByRefreshToken('1//same-email-unified')?.id, mergedAcc?.id);
+
+  // importFromManagerDataDir preserves v5.0.8 channel_tokens
+  const agDir = path.join(dir, 'ag-data');
+  const accountsSub = path.join(agDir, 'accounts');
+  fs.mkdirSync(accountsSub, { recursive: true });
+  fs.writeFileSync(path.join(agDir, 'accounts.json'), JSON.stringify({
+    accounts: [{ id: 'a1', email: 'dir-dual@example.com' }]
+  }), 'utf8');
+  fs.writeFileSync(path.join(accountsSub, 'a1.json'), JSON.stringify({
+    id: 'a1',
+    email: 'dir-dual@example.com',
+    token: {
+      access_token: 'ya29.dir-u',
+      refresh_token: '1//dir-u',
+      expiry_timestamp: 1800000000,
+      oauth_client_key: 'antigravity_unified',
+      channel_tokens: {
+        antigravity_unified: { access_token: 'ya29.dir-u', refresh_token: '1//dir-u', expiry_timestamp: 1800000000 },
+        antigravity_enterprise: { access_token: 'ya29.dir-l', refresh_token: '1//dir-l', expiry_timestamp: 1800000000 }
+      }
+    }
+  }), 'utf8');
+
+  const dirRes = importExport.importFromManagerDataDir(agDir, { store });
+  assert.equal(dirRes.imported, 1);
+  const dirAcc = store.findAccountByEmail('dir-dual@example.com');
+  assert.deepEqual(dirAcc?.oauthChannels, ['antigravity_enterprise', 'antigravity_unified']);
+  assert.equal(store.findAccountByRefreshToken('1//dir-l')?.id, dirAcc?.id);
 });

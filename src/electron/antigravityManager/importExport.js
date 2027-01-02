@@ -288,11 +288,15 @@ function importFromManagerDataDir(dirPath, { store }) {
         refreshToken: rawToken.refresh_token || '',
         expiresIn: rawToken.expires_in || 3599,
         expiryTimestamp: rawToken.expiry_timestamp || 0,
+        tokenType: rawToken.token_type || 'Bearer',
         email,
         projectId: rawToken.project_id || '',
         idToken: rawToken.id_token || '',
         isGcpTos: rawToken.is_gcp_tos === true,
-        oauthClientKey: rawToken.oauth_client_key || ''
+        oauthClientKey: rawToken.oauth_client_key || '',
+        ...(rawToken.channel_tokens && typeof rawToken.channel_tokens === 'object'
+          ? { channelTokens: rawToken.channel_tokens }
+          : {})
       });
       if (saved?.id) {
         oldIdToNewId.set(rawId, saved.id);
@@ -352,12 +356,27 @@ function extractIdentityFromIdToken(idToken) {
 
 /**
  * Exchange a single refresh token entry with Google OAuth, look up userinfo, and persist.
- * @param {{ email?: string, refreshToken: string, isGcpTos?: boolean, projectId?: string | null, preferredClientKey?: string | null }} entry
- * @param {{ store: any, oauth?: any, fetch?: typeof fetch, env?: NodeJS.ProcessEnv, signal?: AbortSignal, skipIfEmailIn?: Set<string> }} deps
+ * @param {{
+ *   email?: string,
+ *   refreshToken: string,
+ *   isGcpTos?: boolean,
+ *   projectId?: string | null,
+ *   preferredClientKey?: string | null,
+ *   preferUnifiedPersonalKey?: boolean
+ * }} entry
+ * @param {{
+ *   store: any,
+ *   oauth?: any,
+ *   fetch?: typeof fetch,
+ *   env?: NodeJS.ProcessEnv,
+ *   signal?: AbortSignal,
+ *   skipIfEmailIn?: Set<string>
+ * }} deps
  */
 async function importSingleRefreshToken(entry, deps) {
   const oauthApi = deps.oauth || oauth;
-  const preferredKey = entry.preferredClientKey || (entry.isGcpTos ? oauthApi.BUILTIN_GCP_CLIENT_KEY : null);
+  const preferredKey = entry.preferredClientKey
+    || (entry.isGcpTos ? (oauthApi.BUILTIN_GCP_CLIENT_KEY || oauth.BUILTIN_GCP_CLIENT_KEY) : null);
   const tokenRes = await oauthApi.refreshAccessToken(entry.refreshToken, preferredKey, {
     fetch: deps.fetch,
     env: deps.env,
@@ -384,6 +403,12 @@ async function importSingleRefreshToken(entry, deps) {
   if (canonicalEmail && deps.skipIfEmailIn?.has(canonicalEmail)) {
     return { skippedDuplicateEmail: true, email: canonicalEmail };
   }
+  let resolvedClientKey = String(tokenRes.oauthClientKey || '').trim();
+  const gcpKey = oauthApi.BUILTIN_GCP_CLIENT_KEY || oauth.BUILTIN_GCP_CLIENT_KEY;
+  const unifiedKey = oauthApi.BUILTIN_UNIFIED_CLIENT_KEY || oauth.BUILTIN_UNIFIED_CLIENT_KEY;
+  if (entry.preferUnifiedPersonalKey && !entry.isGcpTos && resolvedClientKey === gcpKey) {
+    resolvedClientKey = unifiedKey;
+  }
   const saved = deps.store.upsertAccount({
     email: canonicalEmail,
     name: userInfo.name || '',
@@ -395,11 +420,12 @@ async function importSingleRefreshToken(entry, deps) {
     refreshToken: tokenRes.refreshToken || entry.refreshToken,
     expiresIn: tokenRes.expiresIn,
     expiryTimestamp: tokenRes.expiryTimestamp,
+    tokenType: tokenRes.tokenType || 'Bearer',
     email: canonicalEmail,
     projectId: entry.projectId || '',
     idToken: tokenRes.idToken || '',
     isGcpTos: Boolean(entry.isGcpTos),
-    oauthClientKey: tokenRes.oauthClientKey || ''
+    oauthClientKey: resolvedClientKey
   });
   return saved;
 }
@@ -534,13 +560,13 @@ async function scanAndImportLocalAccounts(deps) {
   const platform = deps.platform || process.platform;
   const fsApi = deps.fs || fs;
 
-  /** @type {Map<string, { email?: string, refreshToken: string, isGcpTos?: boolean, projectId?: string | null, source: string, isFallback: boolean }>} */
+  /** @type {Map<string, { email?: string, refreshToken: string, isGcpTos?: boolean, projectId?: string | null, preferredClientKey?: string | null, preferUnifiedPersonalKey?: boolean, source: string, isFallback: boolean }>} */
   const foundByRt = new Map();
   /** @type {string[]} */
   const warnings = [];
 
   /**
-   * @param {{ email?: string, refreshToken?: string, isGcpTos?: boolean, projectId?: string | null, source: string, isFallback?: boolean }} item
+   * @param {{ email?: string, refreshToken?: string, isGcpTos?: boolean, projectId?: string | null, preferredClientKey?: string | null, preferUnifiedPersonalKey?: boolean, source: string, isFallback?: boolean }} item
    */
   const recordCandidate = (item) => {
     const rt = String(item?.refreshToken || '').trim();
@@ -553,6 +579,8 @@ async function scanAndImportLocalAccounts(deps) {
       if (!existing.email && email) existing.email = email;
       if (!existing.projectId && projectId) existing.projectId = projectId;
       if (existing.isGcpTos === undefined && item.isGcpTos !== undefined) existing.isGcpTos = Boolean(item.isGcpTos);
+      if (!existing.preferredClientKey && item.preferredClientKey) existing.preferredClientKey = item.preferredClientKey;
+      if (!existing.preferUnifiedPersonalKey && item.preferUnifiedPersonalKey) existing.preferUnifiedPersonalKey = true;
       if (existing.isFallback && !isFallback) {
         existing.isFallback = false;
         existing.source = item.source;
@@ -564,14 +592,17 @@ async function scanAndImportLocalAccounts(deps) {
       refreshToken: rt,
       ...(item.isGcpTos !== undefined ? { isGcpTos: Boolean(item.isGcpTos) } : {}),
       ...(projectId ? { projectId } : {}),
+      ...(item.preferredClientKey ? { preferredClientKey: item.preferredClientKey } : {}),
+      ...(item.preferUnifiedPersonalKey ? { preferUnifiedPersonalKey: true } : {}),
       source: item.source,
       isFallback
     });
   };
 
   // 1. System Keyring / Credential Manager / Secret Service (unified 2.40+ first, then classic/CLI, then ACP)
+  const unifiedAccountName = kr.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT;
   const keyringAccounts = [...new Set([
-    kr.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT,
+    unifiedAccountName,
     kr.DEFAULT_ACCOUNT || keyring.DEFAULT_ACCOUNT,
     kr.ACP_ACCOUNT || keyring.ACP_ACCOUNT
   ].filter(Boolean))];
@@ -590,10 +621,21 @@ async function scanAndImportLocalAccounts(deps) {
             ? (typeof kr.parseWin32CredentialBuffer === 'function' ? kr.parseWin32CredentialBuffer(detailed.raw) : keyring.parseWin32CredentialBuffer(detailed.raw))
             : (typeof kr.parseKeyringPayload === 'function' ? kr.parseKeyringPayload(detailed.raw) : keyring.parseKeyringPayload(detailed.raw));
           if (parsed?.refreshToken) {
+            let preferUnifiedPersonalKey = acc === unifiedAccountName;
+            if (preferUnifiedPersonalKey) {
+              try {
+                const decoded = (kr.decodeKeyringRawText || keyring.decodeKeyringRawText)(detailed.raw);
+                const rawObj = decoded?.text ? JSON.parse(decoded.text) : null;
+                if (rawObj && rawObj.unified === false) {
+                  preferUnifiedPersonalKey = false;
+                }
+              } catch (_) {}
+            }
             recordCandidate({
               email: parsed.email,
               refreshToken: parsed.refreshToken,
               projectId: parsed.projectId || null,
+              preferUnifiedPersonalKey,
               source: `keyring:${acc}`,
               isFallback: false
             });
@@ -608,6 +650,7 @@ async function scanAndImportLocalAccounts(deps) {
             email: res.email,
             refreshToken: res.refreshToken,
             projectId: res.projectId || null,
+            preferUnifiedPersonalKey: acc === unifiedAccountName,
             source: `keyring:${acc}`,
             isFallback: false
           });
@@ -801,7 +844,10 @@ async function scanAndImportLocalAccounts(deps) {
   for (const item of orderedCandidates) {
     if (deps.signal?.aborted) break;
     const hintEmail = String(item.email || '').trim().toLowerCase();
-    if (hintEmail && importedEmails.has(hintEmail)) {
+    // Skip fallback/backup sources once the same email already imported from a live primary source.
+    // Distinct live primary tokens for the same email (e.g. unified 884 + legacy 1071) are BOTH imported
+    // so `store.upsertAccount` merges them into dual-channel `channelTokens` (v5.0.8).
+    if (item.isFallback && hintEmail && importedEmails.has(hintEmail)) {
       current += 1;
       deps.onProgress?.({ current, total: orderedCandidates.length, success, failed, email: hintEmail });
       continue;
@@ -811,22 +857,27 @@ async function scanAndImportLocalAccounts(deps) {
     try {
       const saved = await importSingleRefreshToken(item, {
         ...deps,
-        skipIfEmailIn: importedEmails
+        ...(item.isFallback ? { skipIfEmailIn: importedEmails } : {})
       });
       if (saved?.skippedDuplicateEmail) {
         resolvedEmail = saved.email || resolvedEmail;
         current += 1;
-        deps.onProgress?.({ current, total: orderedCandidates.length, success, failed, email: resolvedEmail });
+        deps.onProgress?.({ current, total: orderedCandidates.length, success, failed, email: hintEmail || resolvedEmail });
         continue;
       }
       resolvedEmail = String(saved?.email || resolvedEmail).trim().toLowerCase();
+      const alreadyCountedEmail = Boolean(resolvedEmail && importedEmails.has(resolvedEmail));
       if (resolvedEmail) importedEmails.add(resolvedEmail);
-      if (saved?.id) accountIds.push(saved.id);
-      success += 1;
+      if (saved?.id && !accountIds.includes(saved.id)) accountIds.push(saved.id);
+      if (!alreadyCountedEmail) {
+        success += 1;
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (item.isFallback && success > 0 && isStaleOAuthTokenError(error)) {
         warnings.push(`Skipped stale ${item.source} token: ${msg}`);
+      } else if (!item.isFallback && hintEmail && importedEmails.has(hintEmail) && isStaleOAuthTokenError(error)) {
+        warnings.push(`Skipped stale secondary ${item.source} token: ${msg}`);
       } else {
         failed += 1;
         errors.push(`${resolvedEmail || item.source || 'unknown'}: ${msg}`);

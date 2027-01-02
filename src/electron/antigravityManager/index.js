@@ -153,6 +153,8 @@ function createAntigravityManagerService(options) {
   /** @type {ReturnType<typeof setTimeout> | null} */
   let localProbeDebounceTimer = null;
   let lastRefreshStateEmitMs = 0;
+  /** @type {string | null} */
+  let cachedClassicVersion = null;
   let switching = false;
   /** @type {string | null} */
   let switchingAccountId = null;
@@ -482,14 +484,14 @@ function createAntigravityManagerService(options) {
     /** @type {any} */
     let activeToken;
     try {
-      activeToken = await oauth.ensureFreshToken(/** @type {any} */ (token), {
+      activeToken = await store.refreshAccountTokenSerialized(accountId, oauth.RefreshScope.primary(), {
         fetch: options.fetch,
         signal,
         nowSec: nowSecFn
       });
     } catch (error) {
       const msg = String(error instanceof Error ? error.message : error);
-      if (msg.toLowerCase().includes('invalid_grant')) {
+      if (msg.toLowerCase().includes('invalid_grant') && !oauth.hasIndependentChannel(token)) {
         store.updateAccountQuota(accountId, account.quota || {}, {
           disabled: true,
           disabledReason: msg || 'invalid_grant',
@@ -499,20 +501,19 @@ function createAntigravityManagerService(options) {
       throw error;
     }
 
-    if (
-      activeToken.accessToken !== token.accessToken
-      || activeToken.refreshToken !== token.refreshToken
-      || activeToken.oauthClientKey !== token.oauthClientKey
-    ) {
-      store.saveAccountToken(accountId, activeToken);
-    }
-
     let probeProjectId = String(activeToken.projectId || '').trim();
+    const consumerTrack = quota.shouldUseConsumerAccountTrack({
+      projectId: probeProjectId,
+      oauthClientKey: activeToken.oauthClientKey,
+      isGcpTos: activeToken.isGcpTos,
+      rawTier: account.quota?.rawTier
+    }) ? quota.AICODE_CONSUMER_TRACK : '';
     if (!probeProjectId) {
       const loadRes = await quota.fetchProjectAndTier(String(activeToken.accessToken || ''), {
         fetch: options.fetch,
         healthTracker,
-        signal
+        signal,
+        accountTrack: consumerTrack
       });
       if (loadRes.projectId) {
         probeProjectId = loadRes.projectId;
@@ -525,6 +526,9 @@ function createAntigravityManagerService(options) {
       accessToken: String(activeToken.accessToken || ''),
       projectId: probeProjectId,
       accountId,
+      oauthClientKey: activeToken.oauthClientKey,
+      isGcpTos: activeToken.isGcpTos,
+      rawTier: account.quota?.rawTier,
       catalog: backgroundModelCatalog,
       fetch: options.fetch,
       signal
@@ -662,17 +666,24 @@ function createAntigravityManagerService(options) {
       signal,
       nowMs: nowMsFn,
       nowSec: nowSecFn,
+      refreshTokenFn: () => store.refreshAccountTokenSerialized(accountId, oauth.RefreshScope.quota, {
+        fetch: options.fetch,
+        signal,
+        nowSec: nowSecFn
+      }),
       onTokenRefreshed: (updated) => {
         store.saveAccountToken(accountId, updated);
       }
     });
 
     if (result.invalidGrant) {
-      store.updateAccountQuota(accountId, account.quota || {}, {
-        disabled: true,
-        disabledReason: result.error || 'invalid_grant',
-        disabledAt: nowSecFn()
-      });
+      if (!oauth.hasIndependentChannel(token)) {
+        store.updateAccountQuota(accountId, account.quota || {}, {
+          disabled: true,
+          disabledReason: result.error || 'invalid_grant',
+          disabledAt: nowSecFn()
+        });
+      }
       throw new Error(result.error || 'invalid_grant');
     }
 
@@ -1342,17 +1353,20 @@ function createAntigravityManagerService(options) {
   }
 
   /**
-   * When auto-switch was paused strictly by a pre-flight `unified_login_required` blocker
-   * (no active switch snapshot pending restore), re-check whether the user has since
-   * completed official Antigravity sign-in or returned to the legacy slot and resume cleanly.
+   * When auto-switch was paused strictly by a pre-flight keyring/unified blocker
+   * (no active switch snapshot pending restore), re-check whether the system keyring
+   * has unlocked / recovered and resume cleanly.
    *
    * @returns {Promise<boolean>}
    */
   async function tryAutoRecoverUnifiedLoginPauseAsync() {
+    const recoverableReason = pausedSwitchState?.reasonCode === 'unified_login_required'
+      || pausedSwitchState?.reasonCode === 'keyring_locked'
+      || pausedSwitchState?.reasonCode === 'keyring_unavailable';
     if (
       activeSwitchContext
       || pausedSwitchState?.status !== 'backup_blocked'
-      || pausedSwitchState?.reasonCode !== 'unified_login_required'
+      || !recoverableReason
     ) {
       return false;
     }
@@ -1363,16 +1377,18 @@ function createAntigravityManagerService(options) {
         ...(options.switcherDeps || {}),
         customExecutablePaths: cfg.customExecutablePaths
       };
-      const markers = await switcher.detectUnifiedClassicSessionMarkersAsync(baseDeps);
-      let resolved = !markers.markerExists;
-      if (!resolved) {
-        const krApi = options.switcherDeps?.keyring || keyring;
-        if (typeof krApi.readRawSystemKeyringDetailedAsync === 'function') {
-          const detail = await krApi.readRawSystemKeyringDetailedAsync({
-            ...baseDeps,
-            account: krApi.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT
-          });
+      const krApi = options.switcherDeps?.keyring || keyring;
+      let resolved = false;
+      if (typeof krApi.readRawSystemKeyringDetailedAsync === 'function') {
+        const detail = await krApi.readRawSystemKeyringDetailedAsync({
+          ...baseDeps,
+          account: krApi.UNIFIED_ACCOUNT || keyring.UNIFIED_ACCOUNT,
+          strictNotFound: true
+        });
+        if (pausedSwitchState.reasonCode === 'unified_login_required') {
           resolved = detail.status === 'found' && Boolean(detail.raw);
+        } else {
+          resolved = detail.status === 'found' || detail.status === 'not_found';
         }
       }
       if (!resolved) return false;
@@ -1381,7 +1397,11 @@ function createAntigravityManagerService(options) {
       if (
         switchResultState
         && switchResultState.status === 'backup_blocked'
-        && switchResultState.reasonCode === 'unified_login_required'
+        && (
+          switchResultState.reasonCode === 'unified_login_required'
+          || switchResultState.reasonCode === 'keyring_locked'
+          || switchResultState.reasonCode === 'keyring_unavailable'
+        )
         && (!pausedOpId || switchResultState.opId === pausedOpId)
       ) {
         switchResultState = null;
@@ -1430,6 +1450,7 @@ function createAntigravityManagerService(options) {
       isSwitching: isSwitchOperationBusy(),
       switchingAccountId,
       isAutoSwitching: autoSwitchInFlight,
+      classicVersion: cachedClassicVersion,
       lastAutoSwitch,
       switchResult: switchResultState ? { ...switchResultState } : null,
       credentialInconsistency: credentialInconsistency
@@ -1971,6 +1992,9 @@ function createAntigravityManagerService(options) {
       if (reasonCode === 'keyring_locked' || reasonCode === 'keyring_unavailable') {
         return 'Unable to back up the current account completely because the system keyring is locked or unavailable; original login has been preserved.';
       }
+      if (reasonCode === 'unified_marker_invalid' || reasonCode === 'UNIFIED_MARKER_INVALID') {
+        return 'Antigravity unified session marker path is invalid (symlink or directory); original login has been preserved.';
+      }
       if (reasonCode === 'unified_login_required' || reasonCode === 'UNIFIED_KEYRING_NOT_FOUND') {
         return 'Antigravity unified session requires signing in once via the official Antigravity window before switching; original login has been preserved.';
       }
@@ -2099,16 +2123,6 @@ function createAntigravityManagerService(options) {
         reasonCode: snapOutcome.reasonCode || 'backup_incomplete',
         failedTarget: snapOutcome.failedTarget || '',
         error: describeSwitchFailureMessage('backup_blocked', snapOutcome.reasonCode || 'backup_incomplete')
-      };
-    }
-
-    if (!plan.isIde && plan.requiresUnifiedEntry && snapOutcome.snapshot.keyring.unified.status === 'absent') {
-      return {
-        ok: false,
-        status: /** @type {const} */ ('backup_blocked'),
-        stage: /** @type {const} */ ('precheck'),
-        reasonCode: 'unified_login_required',
-        error: describeSwitchFailureMessage('backup_blocked', 'unified_login_required')
       };
     }
 
@@ -2245,6 +2259,8 @@ function createAntigravityManagerService(options) {
    *   syncAgyCli?: boolean,
    *   triggeredFromEmail?: string,
    *   triggerLabel?: string,
+   *   preWriteCheck?: () => Promise<any>,
+   *   verifiedWslScope?: any,
    *   _sharedOp?: { opId: string, controller: AbortController },
    *   _preparedPlan?: Awaited<ReturnType<typeof switcher.resolveSwitchPlanAsync>>,
    *   _preparedDesktopCtx?: Awaited<ReturnType<typeof prepareProtectedDesktopContextAsync>>
@@ -2284,7 +2300,9 @@ function createAntigravityManagerService(options) {
       fetch: options.fetch,
       signal: op.controller.signal,
       customExecutablePaths: cfg.customExecutablePaths,
-      ...(switchOpts?.syncAgyCli ? { syncAgyCli: true } : {})
+      ...(switchOpts?.syncAgyCli ? { syncAgyCli: true } : {}),
+      ...(typeof switchOpts?.preWriteCheck === 'function' ? { preWriteCheck: switchOpts.preWriteCheck } : {}),
+      ...(switchOpts?.verifiedWslScope !== undefined ? { verifiedWslScope: switchOpts.verifiedWslScope } : {})
     };
 
     const shouldAutoResume = (
@@ -2312,6 +2330,9 @@ function createAntigravityManagerService(options) {
         forceRestart: Boolean(switchOpts?.forceRestart),
         deps: baseSwitcherDeps
       });
+      if (plan.kind === 'desktop' && !plan.isIde && plan.detectedVersion) {
+        cachedClassicVersion = plan.detectedVersion;
+      }
 
       const useDesktopProtection = Boolean(hasDesktopProtectionScope && plan.kind === 'desktop' && !plan.isIde);
 
@@ -2792,6 +2813,22 @@ function createAntigravityManagerService(options) {
       // Structured desktop precheck / close / write / launch failure handling
       const errCode = String(errObj?.code || '');
       const errStage = String(errObj?.stage || '');
+      if (errCode === 'AUTO_SWITCH_PRE_WRITE_ABORT' || errMsg.startsWith(autoSwitch.PRE_WRITE_ABORT_PREFIX)) {
+        if (activeSwitchContext && !activeSwitchContext.writeSettled && activeSwitchContext.opId === opId) {
+          activeSwitchContext = null;
+        }
+        const stripped = errMsg.startsWith(autoSwitch.PRE_WRITE_ABORT_PREFIX)
+          ? errMsg.slice(autoSwitch.PRE_WRITE_ABORT_PREFIX.length)
+          : errMsg;
+        return {
+          ok: false,
+          opId,
+          skipped: 'active_agy',
+          reasonCode: String(errObj?.reasonCode || 'active_agy'),
+          reason: stripped,
+          error: stripped
+        };
+      }
       if (errCode === 'STORE_SAVE_FAILED') {
         pauseAutoSwitchForSwitchOutcome(opId, 'write_failed', 'store_save_failed');
         setSanitizedSwitchResult({
@@ -2816,11 +2853,18 @@ function createAntigravityManagerService(options) {
         return { ok: false, opId, status: 'write_failed', stage: 'verify', reasonCode: 'store_save_failed', error: errMsg };
       }
 
-      if (errStage === 'precheck' || errCode === 'UNIFIED_KEYRING_NOT_FOUND' || errCode === 'KEYRING_UNAVAILABLE') {
+      if (
+        errStage === 'precheck'
+        || errCode === 'UNIFIED_KEYRING_NOT_FOUND'
+        || errCode === 'KEYRING_UNAVAILABLE'
+        || errCode === 'UNIFIED_MARKER_INVALID'
+      ) {
         if (activeSwitchContext && !activeSwitchContext.writeSettled && activeSwitchContext.opId === opId) {
           activeSwitchContext = null;
         }
-        const reasonCode = errCode === 'UNIFIED_KEYRING_NOT_FOUND' ? 'unified_login_required' : 'keyring_unavailable';
+        const reasonCode = errCode === 'UNIFIED_KEYRING_NOT_FOUND'
+          ? 'unified_login_required'
+          : (errCode === 'UNIFIED_MARKER_INVALID' ? 'unified_marker_invalid' : 'keyring_unavailable');
         pauseAutoSwitchForSwitchOutcome(opId, 'backup_blocked', reasonCode);
         setSanitizedSwitchResult({
           opId,
@@ -3628,14 +3672,13 @@ function createAntigravityManagerService(options) {
       for (const acc of store.listAccounts()) {
         if (acc.email && emails.has(acc.email.toLowerCase())) {
           accountIds.add(acc.id);
-          continue;
         }
-        if (refreshTokens.size > 0) {
-          const tok = store.getAccountToken(acc.id);
-          if (tok?.refreshToken && refreshTokens.has(tok.refreshToken)) {
-            accountIds.add(acc.id);
-            if (acc.email) emails.add(acc.email.toLowerCase());
-          }
+      }
+      for (const rt of refreshTokens) {
+        const matched = store.findAccountByRefreshToken(rt);
+        if (matched) {
+          accountIds.add(matched.id);
+          if (matched.email) emails.add(matched.email.toLowerCase());
         }
       }
     }
@@ -3709,11 +3752,71 @@ function createAntigravityManagerService(options) {
       activeClients
     );
     const syncAgyCliForAuto = evalRes.sourceDetail === 'cli';
+    const effectivePlatform = options.switcherDeps?.platform || process.platform;
+    const canInspectHostProcs = !options.switcherDeps
+      || Boolean(options.switcherDeps.processManager || options.switcherDeps.listProcesses);
+    const canProbeWsl = effectivePlatform === 'win32'
+      && !options.switcherDeps?.skipWslSync
+      && (
+        !options.switcherDeps
+        || typeof options.switcherDeps.execWsl === 'function'
+        || typeof options.switcherDeps.probeWslDistro === 'function'
+        || typeof options.switcherDeps.probeWslAgyStatus === 'function'
+        || options.switcherDeps.wslSyncEnabled === true
+      );
+
+    /**
+     * Evaluate active-`agy` + fail-closed WSL guard against fresh host/WSL state (v5.0.8).
+     * @param {string} guardTarget
+     */
+    const evaluateActiveAgyGuardAsync = async (guardTarget) => {
+      const pmApi = canInspectHostProcs ? (options.switcherDeps?.processManager || processManager) : null;
+      let procDeps = options.switcherDeps || {};
+      if (pmApi) {
+        try {
+          const freshProcs = typeof pmApi.listProcessesAsync === 'function'
+            ? await pmApi.listProcessesAsync(options.switcherDeps || {})
+            : (typeof pmApi.listProcesses === 'function' ? pmApi.listProcesses(options.switcherDeps || {}) : null);
+          if (freshProcs) {
+            procDeps = { ...(options.switcherDeps || {}), listProcesses: () => freshProcs };
+          }
+        } catch (_) {}
+      }
+      return await autoSwitch.checkActiveAgyAutoSwitchGuardAsync(guardTarget, {
+        platform: effectivePlatform,
+        wslSyncEnabled: canProbeWsl,
+        wslCustomHome: options.switcherDeps?.wslCustomHome || null,
+        processManager: pmApi,
+        procDeps,
+        probeWslAgyStatus: options.switcherDeps?.probeWslAgyStatus || switcher.probeWslAgyStatusAsync,
+        wslProbeDeps: options.switcherDeps || {}
+      });
+    };
 
     try {
       if (updaterRunning) {
         return { ok: false, skipped: 'updater_running' };
       }
+
+      const preliminarySlot = targetClient === 'ide' || (targetClient === 'auto' && activeClients?.ideRunning && !activeClients?.classicRunning)
+        ? 'ide'
+        : (targetClient === 'agy'
+            ? 'agy'
+            : (targetClient === 'acp' || (targetClient === 'auto' && !activeClients?.classicRunning && !activeClients?.ideRunning && activeClients?.acpRunning)
+                ? 'acp'
+                : 'classic'));
+
+      const preGuard = await evaluateActiveAgyGuardAsync(preliminarySlot);
+      if (preGuard.blocked) {
+        (logger.warn || console.warn)(`[antigravity-manager] Skipping '${preliminarySlot}' auto-switch: ${preGuard.reason}`);
+        return {
+          ok: false,
+          skipped: 'active_agy',
+          reasonCode: preGuard.reasonCode,
+          reason: preGuard.reason
+        };
+      }
+
       // Pre-flight identity & backup check BEFORE refreshing pool quotas when targeting Classic desktop!
       /** @type {Awaited<ReturnType<typeof switcher.resolveSwitchPlanAsync>> | null} */
       let prePlan = null;
@@ -3733,6 +3836,9 @@ function createAntigravityManagerService(options) {
           forceRestart: false,
           deps: preDeps
         });
+        if (prePlan.kind === 'desktop' && !prePlan.isIde && prePlan.detectedVersion) {
+          cachedClassicVersion = prePlan.detectedVersion;
+        }
         if (prePlan.kind === 'desktop' && !prePlan.isIde) {
           preDesktopCtx = await prepareProtectedDesktopContextAsync({
             plan: prePlan,
@@ -3866,8 +3972,21 @@ function createAntigravityManagerService(options) {
         lastUnverifiedHotSwitch = null;
       }
 
+      const prevLastAutoSwitchAttemptMs = lastAutoSwitchAttemptMs;
+      const prevLastAutoSwitchWasEmptyPool = lastAutoSwitchWasEmptyPool;
       lastAutoSwitchAttemptMs = nowMsFn();
       lastAutoSwitchWasEmptyPool = false;
+      const finalGuardTarget = prePlan?.activeSlot || slot;
+      const preWriteCheck = async () => {
+        const guard = await evaluateActiveAgyGuardAsync(finalGuardTarget);
+        if (guard.blocked) {
+          const abortErr = new Error(`${autoSwitch.PRE_WRITE_ABORT_PREFIX}${guard.reason}`);
+          /** @type {any} */ (abortErr).code = 'AUTO_SWITCH_PRE_WRITE_ABORT';
+          /** @type {any} */ (abortErr).reasonCode = guard.reasonCode;
+          throw abortErr;
+        }
+        return guard.verifiedWslScope;
+      };
       /** @type {any} */
       const switchRes = await switchAccountTo(best.id, targetClient, {
         isAutoSwitch: true,
@@ -3875,12 +3994,27 @@ function createAntigravityManagerService(options) {
         forceRestart: shouldEscalateHotSwitch,
         triggeredFromEmail: evalRes.accountEmail || '',
         triggerLabel: evalRes.triggerLabel || '',
+        preWriteCheck,
+        verifiedWslScope: preGuard.verifiedWslScope,
         _sharedOp: autoOp,
         ...(prePlan && !shouldEscalateHotSwitch ? { _preparedPlan: prePlan } : {}),
         ...(preDesktopCtx?.ok ? { _preparedDesktopCtx: preDesktopCtx } : {})
       });
       if (switchRes?.status === 'backup_blocked') {
+        lastAutoSwitchAttemptMs = prevLastAutoSwitchAttemptMs;
+        lastAutoSwitchWasEmptyPool = prevLastAutoSwitchWasEmptyPool;
         return { ...switchRes, account: best };
+      }
+      if (switchRes?.skipped === 'active_agy') {
+        lastAutoSwitchAttemptMs = prevLastAutoSwitchAttemptMs;
+        lastAutoSwitchWasEmptyPool = prevLastAutoSwitchWasEmptyPool;
+        (logger.warn || console.warn)(`[antigravity-manager] Aborting '${finalGuardTarget}' auto-switch before credential write: ${switchRes.reason || switchRes.error || ''}`);
+        return {
+          ok: false,
+          skipped: 'active_agy',
+          reasonCode: switchRes.reasonCode,
+          reason: switchRes.reason || switchRes.error || ''
+        };
       }
       if (switchRes?.ok) {
         manualAck = null;
@@ -4155,7 +4289,11 @@ function createAntigravityManagerService(options) {
     if (isAutoSwitchPausedByPendingSwitch() || credentialInconsistency) {
       pendingAutoSwitchLimits = null;
       busyDeferralStartedAtMs = 0;
-      if (pausedSwitchState?.reasonCode === 'unified_keyring_missing') {
+      if (
+        pausedSwitchState?.reasonCode === 'unified_login_required'
+        || pausedSwitchState?.reasonCode === 'keyring_locked'
+        || pausedSwitchState?.reasonCode === 'keyring_unavailable'
+      ) {
         void tryAutoRecoverUnifiedLoginPauseAsync();
       }
       return null;
@@ -4277,22 +4415,41 @@ function createAntigravityManagerService(options) {
   }
 
   function detectActiveClients() {
-    const procs = processManager.listProcesses();
-    const procDeps = { listProcesses: () => procs };
+    const pmApi = options.switcherDeps?.processManager || processManager;
+    const procs = pmApi.listProcesses(options.switcherDeps || {});
+    const procDeps = { ...(options.switcherDeps || {}), listProcesses: () => procs };
     const defaultDataDir = importExport.defaultManagerDataDir();
+    let classicVersion = cachedClassicVersion;
+    try {
+      const cfg = store.getConfig();
+      const exePath = typeof pmApi.getAntigravityExecutablePath === 'function'
+        ? pmApi.getAntigravityExecutablePath('classic', { ...procDeps, customExecutablePaths: cfg.customExecutablePaths })
+        : null;
+      if (exePath && typeof pmApi.detectAntigravityVersion === 'function') {
+        const ver = pmApi.detectAntigravityVersion(exePath);
+        if (ver) {
+          classicVersion = ver;
+          cachedClassicVersion = ver;
+        }
+      }
+    } catch (_) {}
     return {
-      classicRunning: processManager.isAntigravityRunning('classic', procDeps),
-      ideRunning: processManager.isAntigravityRunning('ide', procDeps),
-      agyRunning: processManager.isProcessRunningByName('agy', procDeps),
-      acpRunning: processManager.isProcessRunningByName('agy_acp_server', procDeps),
+      classicRunning: pmApi.isAntigravityRunning('classic', procDeps),
+      ideRunning: pmApi.isAntigravityRunning('ide', procDeps),
+      agyRunning: pmApi.isProcessRunningByName('agy', procDeps),
+      acpRunning: pmApi.isProcessRunningByName('agy_acp_server', procDeps),
+      classicVersion,
       defaultDataDir,
       defaultDataDirExists: Boolean(defaultDataDir && fs.existsSync(defaultDataDir))
     };
   }
 
   async function detectActiveClientsAsync() {
-    const procs = await processManager.listProcessesAsync();
-    const procDeps = { listProcesses: () => procs };
+    const pmApi = options.switcherDeps?.processManager || processManager;
+    const procs = typeof pmApi.listProcessesAsync === 'function'
+      ? await pmApi.listProcessesAsync(options.switcherDeps || {})
+      : pmApi.listProcesses(options.switcherDeps || {});
+    const procDeps = { ...(options.switcherDeps || {}), listProcesses: () => procs };
     const defaultDataDir = importExport.defaultManagerDataDir();
     let defaultDataDirExists = false;
     if (defaultDataDir) {
@@ -4301,11 +4458,29 @@ function createAntigravityManagerService(options) {
         defaultDataDirExists = true;
       } catch (_) {}
     }
+    let classicVersion = cachedClassicVersion;
+    try {
+      const cfg = store.getConfig();
+      const exeDeps = { ...procDeps, customExecutablePaths: cfg.customExecutablePaths };
+      const exePath = typeof pmApi.getAntigravityExecutablePathAsync === 'function'
+        ? await pmApi.getAntigravityExecutablePathAsync('classic', exeDeps)
+        : (typeof pmApi.getAntigravityExecutablePath === 'function' ? pmApi.getAntigravityExecutablePath('classic', exeDeps) : null);
+      if (exePath) {
+        const ver = typeof pmApi.detectAntigravityVersionAsync === 'function'
+          ? await pmApi.detectAntigravityVersionAsync(exePath)
+          : (typeof pmApi.detectAntigravityVersion === 'function' ? pmApi.detectAntigravityVersion(exePath) : null);
+        if (ver) {
+          classicVersion = ver;
+          cachedClassicVersion = ver;
+        }
+      }
+    } catch (_) {}
     return {
-      classicRunning: processManager.isAntigravityRunning('classic', procDeps),
-      ideRunning: processManager.isAntigravityRunning('ide', procDeps),
-      agyRunning: processManager.isProcessRunningByName('agy', procDeps),
-      acpRunning: processManager.isProcessRunningByName('agy_acp_server', procDeps),
+      classicRunning: pmApi.isAntigravityRunning('classic', procDeps),
+      ideRunning: pmApi.isAntigravityRunning('ide', procDeps),
+      agyRunning: pmApi.isProcessRunningByName('agy', procDeps),
+      acpRunning: pmApi.isProcessRunningByName('agy_acp_server', procDeps),
+      classicVersion,
       defaultDataDir,
       defaultDataDirExists
     };

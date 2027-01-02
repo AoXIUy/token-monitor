@@ -2952,7 +2952,7 @@ test('auto-switch CLI trigger includes CLI credential file in pre-refresh backup
   assert.ok(probedPorts.every((p) => p === 44555), 'must only talk to verified desktop instance port 44555');
 });
 
-test('auto-switch auto-recovers from unified_login_required pause once unified keyring appears and skips while Antigravity updater runs', async (t) => {
+test('auto-switch auto-recovers from keyring_unavailable pause once keyring unlocks and skips while Antigravity updater runs', async (t) => {
   const keyring = require('../src/electron/antigravityManager/keyring');
   const processManager = require('../src/electron/antigravityManager/processManager');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-recover-updater-'));
@@ -2984,6 +2984,7 @@ test('auto-switch auto-recovers from unified_login_required pause once unified k
   store.setActiveAccount('classic', accA.id);
 
   let unifiedRaw = null;
+  let keyringLocked = true;
   let updaterActive = false;
   let currentLiveEmail = 'a@example.test';
   const mainBin = 'C:\\Users\\dev\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe';
@@ -3055,13 +3056,17 @@ test('auto-switch auto-recovers from unified_login_required pause once unified k
         readRawSystemKeyringDetailedAsync: async (opts) => {
           const acct = opts?.account || keyring.DEFAULT_ACCOUNT;
           if (acct === keyring.UNIFIED_ACCOUNT) {
+            if (keyringLocked) {
+              return { status: 'unavailable', raw: null, reason: 'Keyring locked' };
+            }
             return unifiedRaw ? { status: 'found', raw: unifiedRaw } : { status: 'not_found', raw: null };
           }
           const raw = keyringStore.get(acct);
           return raw ? { status: 'found', raw } : { status: 'not_found', raw: null };
         },
         syncUnifiedAppKeyringAsync: async (tok) => {
-          unifiedRaw = keyring.buildUnifiedAppPayload(unifiedRaw, tok);
+          const base = unifiedRaw || keyring.buildInitialUnifiedTemplate(tok.email, 'win32');
+          unifiedRaw = keyring.buildUnifiedAppPayload(base, tok, { platform: 'win32' });
           return { updated: true, status: 'updated' };
         },
         writeToSystemKeyringAsync: async (tok) => {
@@ -3100,31 +3105,136 @@ test('auto-switch auto-recovers from unified_login_required pause once unified k
     }]
   };
 
-  // 1. Missing unified keyring -> backup_blocked + paused
+  // 1. Locked unified keyring -> backup_blocked + paused
   const firstRes = await svc.onLocalLimitsUpdated(exhaustedLimits);
   assert.equal(firstRes.status, 'backup_blocked');
-  assert.equal(firstRes.reasonCode, 'unified_login_required');
+  assert.equal(firstRes.reasonCode, 'keyring_locked');
   assert.equal(svc.getState().switchResult?.status, 'backup_blocked');
 
-  // 2. While unified keyring is still absent, subsequent tick stays paused
+  // 2. While unified keyring is still locked, subsequent tick stays paused
   const stillPaused = await svc.onLocalLimitsUpdated(exhaustedLimits);
   assert.equal(stillPaused.skipped, 'switch_paused');
 
-  // 3. User signs in via official Antigravity -> unified keyring appears, BUT updater is running -> skips cleanly without leaking lock
-  unifiedRaw = JSON.stringify({
-    token: { access_token: 'ya29.a', refresh_token: '1//rt-a', token_type: 'Bearer', expiry: '2027-01-01T00:00:00Z' },
-    unified: true,
-    id_token_email: 'a@example.test'
-  });
+  // 3. Keyring unlocks (even with clean not_found initially), BUT updater is running -> recovers pause and skips cleanly without leaking lock
+  keyringLocked = false;
   updaterActive = true;
   const skippedUpdater = await svc.onLocalLimitsUpdated(exhaustedLimits);
   assert.equal(skippedUpdater.skipped, 'updater_running');
   assert.equal(svc.getState().isSwitching, false, 'updater_running skip must release operation lock');
-  assert.equal(svc.getState().switchResult, null, 'resolved unified_login_required banner must clear automatically');
+  assert.equal(svc.getState().switchResult, null, 'resolved keyring_unavailable banner must clear automatically');
 
-  // 4. Updater finishes -> next tick proceeds cleanly and switches to accB!
+  // 4. Updater finishes -> next tick creates antigravity-unified from template and switches to accB!
   updaterActive = false;
   const recoveredRes = await svc.onLocalLimitsUpdated(exhaustedLimits);
   assert.equal(recoveredRes.ok, true);
   assert.equal(svc.getState().activeAccounts.classic, accB.id);
+  assert.ok(unifiedRaw && JSON.parse(unifiedRaw).token.refresh_token === '1//rt-b');
+});
+
+test('v5.0.8 auto-switch active-agy precheck + preWriteCheck and fail-closed Windows WSL guard', async (t) => {
+  assert.equal(autoSwitch.targetTouchesSharedAgyKeyring('classic'), true);
+  assert.equal(autoSwitch.targetTouchesSharedAgyKeyring('ide'), true);
+  assert.equal(autoSwitch.targetTouchesSharedAgyKeyring('agy'), true);
+  assert.equal(autoSwitch.targetTouchesSharedAgyKeyring('acp'), false);
+  assert.equal(autoSwitch.targetConflictsWithActiveAgy('acp', true, 'linux'), false);
+  assert.equal(autoSwitch.targetConflictsWithActiveAgy('acp', true, 'win32'), true);
+
+  // Fail-closed WSL guard outcomes
+  const wslActiveGuard = await autoSwitch.checkActiveAgyAutoSwitchGuardAsync('classic', {
+    platform: 'win32',
+    wslSyncEnabled: true,
+    isHostAgyRunning: () => false,
+    probeWslAgyStatus: async () => ({ status: 'active_in_distro', distro: 'Ubuntu' })
+  });
+  assert.equal(wslActiveGuard.blocked, true);
+  assert.equal(wslActiveGuard.reasonCode, 'active_agy_wsl');
+
+  const wslErrGuard = await autoSwitch.checkActiveAgyAutoSwitchGuardAsync('classic', {
+    platform: 'win32',
+    wslSyncEnabled: true,
+    isHostAgyRunning: () => false,
+    probeWslAgyStatus: async () => ({ status: 'probe_unavailable', reason: 'wsl timeout' })
+  });
+  assert.equal(wslErrGuard.blocked, true);
+  assert.equal(wslErrGuard.reasonCode, 'wsl_probe_unavailable');
+
+  // End-to-end service auto-switch: agy starts mid-refresh AFTER precheck and BEFORE write -> preWriteCheck aborts cleanly with zero writes!
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-v508-agy-guard-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = createAntigravityManagerStore({ baseDir: root });
+  store.updateConfig({ autoSwitchEnabled: true, autoSwitchCooldownSeconds: 30, defaultSwitchTarget: 'agy' });
+  const exp = Math.floor(Date.now() / 1000) + 7200;
+  const accA = store.upsertAccount({
+    email: 'a@guard.test',
+    quota: { lastUpdatedAt: Date.now(), models: [{ name: 'gemini-3-pro-high', percentage: 0 }] }
+  }, { email: 'a@guard.test', accessToken: 'ya29.a', refreshToken: '1//a', expiryTimestamp: exp });
+  const accB = store.upsertAccount({
+    email: 'b@guard.test',
+    quota: { lastUpdatedAt: Date.now(), models: [{ name: 'gemini-3-pro-high', percentage: 100 }] }
+  }, { email: 'b@guard.test', accessToken: 'ya29.b', refreshToken: '1//b', expiryTimestamp: exp });
+  store.setActiveAccount('agy', accA.id);
+
+  let hostAgyRunning = false;
+  let keyringWrites = 0;
+  const svc = createAntigravityManagerService({
+    baseDir: root,
+    fetch: async () => new Response(JSON.stringify({
+      models: { 'gemini-3-pro-high': { quotaInfo: { remainingFraction: 1.0 } } }
+    }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    switcherDeps: {
+      platform: 'linux',
+      oauth: {
+        ensureFreshToken: async (tok) => {
+          // Simulate user starting an interactive `agy` CLI session during async token refresh!
+          hostAgyRunning = true;
+          return tok;
+        }
+      },
+      keyring: {
+        readRawSystemKeyringDetailedAsync: async () => ({ status: 'not_found', raw: null }),
+        writeToSystemKeyringAsync: async () => { keyringWrites += 1; },
+        writeRawSystemKeyringAsync: async () => { keyringWrites += 1; }
+      },
+      fileCredentials: {
+        writeAgyCliCredentialsAsync: async () => { keyringWrites += 1; return path.join(root, 'cli'); }
+      },
+      deviceProfile: {
+        getStoragePath: () => '',
+        readDeviceProfileAsync: async () => null,
+        generateDeviceProfile: () => ({ machineId: 'm', macMachineId: 'mm', devDeviceId: 'd', sqmId: '{S}' })
+      },
+      processManager: {
+        listProcessesAsync: async () => (hostAgyRunning ? [{ pid: 777, name: 'agy', args: 'agy' }] : []),
+        listProcesses: () => (hostAgyRunning ? [{ pid: 777, name: 'agy', args: 'agy' }] : []),
+        isAntigravityRunning: () => false,
+        isAntigravityUpdaterRunning: () => false,
+        isProcessRunningByName: (name) => name === 'agy' && hostAgyRunning
+      }
+    }
+  });
+  t.after(() => svc.stop());
+
+  const exhaustedCli = {
+    providers: [{
+      provider: 'antigravity',
+      source: 'rpc',
+      sourceDetail: 'cli',
+      status: 'ok',
+      accountEmail: 'a@guard.test',
+      windows: [{ kind: 'session', label: 'Gemini 5-hour', usedPercent: 100, windowMinutes: 300, showMeter: true }]
+    }]
+  };
+
+  const preWriteAborted = await svc.onLocalLimitsUpdated(exhaustedCli);
+  assert.equal(preWriteAborted.skipped, 'active_agy');
+  assert.equal(preWriteAborted.reasonCode, 'active_agy_host');
+  assert.equal(keyringWrites, 0, 'preWriteCheck must abort before any credential write');
+  assert.equal(svc.getState().activeAccounts.agy, accA.id);
+  assert.equal(svc.getState().switchResult, null, 'active_agy skip must not latch error/pause banner');
+
+  // When host agy is already running before tick, precheck skips immediately before refresh
+  const precheckSkipped = await svc.onLocalLimitsUpdated(exhaustedCli);
+  assert.equal(precheckSkipped.skipped, 'active_agy');
+  assert.equal(precheckSkipped.reasonCode, 'active_agy_host');
+  assert.equal(accB.id !== svc.getState().activeAccounts.agy, true);
 });

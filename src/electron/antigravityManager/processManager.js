@@ -1158,7 +1158,16 @@ function buildExecutableCandidates(targetIde = null, deps = {}) {
       }
     }
   } else {
-    const names = isIde ? ['antigravity-ide', 'antigravity_ide', 'Antigravity IDE'] : ['antigravity', 'Antigravity'];
+    const names = isIde
+      ? ['antigravity-ide', 'antigravity_ide', 'Antigravity IDE']
+      : ['antigravity-app', 'antigravity', 'Antigravity'];
+    if (!isIde) {
+      candidates.push(
+        '/opt/Antigravity/antigravity-app',
+        '/opt/antigravity/antigravity-app',
+        '/opt/Antigravity/antigravity'
+      );
+    }
     for (const name of names) {
       candidates.push(`/usr/bin/${name}`, `/usr/local/bin/${name}`, `/opt/${name}/${name}`);
     }
@@ -1253,6 +1262,7 @@ function buildAgyCliCandidates(deps = {}) {
     }
     if (userProfile) {
       pushCandidate(pathApi.join(userProfile, '.local', 'bin', 'agy.exe'));
+      pushCandidate(pathApi.join(userProfile, '.gemini', 'bin', 'agy.exe'));
     }
     const pathVar = env.PATH || env.Path || '';
     for (const dir of String(pathVar).split(';').map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean)) {
@@ -1263,6 +1273,7 @@ function buildAgyCliCandidates(deps = {}) {
     const effectiveHome = String(env.HOME || home || '').trim();
     if (effectiveHome) {
       pushCandidate(pathApi.join(effectiveHome, '.local', 'bin', 'agy'));
+      pushCandidate(pathApi.join(effectiveHome, '.gemini', 'bin', 'agy'));
     }
     const pathVar = env.PATH || '';
     for (const dir of String(pathVar).split(':').map((d) => d.trim()).filter(Boolean)) {

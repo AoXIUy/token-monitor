@@ -131,6 +131,9 @@ function writeDeviceProfile(storagePath, profile, deps = {}) {
   json['telemetry.macMachineId'] = profile.macMachineId;
   json['telemetry.devDeviceId'] = profile.devDeviceId;
   json['telemetry.sqmId'] = profile.sqmId;
+  if (profile.devDeviceId) {
+    json['storage.serviceMachineId'] = profile.devDeviceId;
+  }
 
   const tempPath = `${storagePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -210,6 +213,9 @@ async function writeDeviceProfileAsync(storagePath, profile, deps = {}) {
   json['telemetry.macMachineId'] = profile.macMachineId;
   json['telemetry.devDeviceId'] = profile.devDeviceId;
   json['telemetry.sqmId'] = profile.sqmId;
+  if (profile.devDeviceId) {
+    json['storage.serviceMachineId'] = profile.devDeviceId;
+  }
 
   const tempPath = `${storagePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {

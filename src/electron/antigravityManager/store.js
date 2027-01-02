@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { renameAtomicSync } = require('./winFs');
+const oauth = require('./oauth');
 const { normalizeSubscriptionTier } = require('../../shared/antigravityManagerProtocol');
 const {
   DEFAULT_ACCOUNT_WEIGHT,
@@ -217,11 +218,15 @@ function sanitizeTokenRecord(raw) {
     ? (expiryRaw > 10_000_000_000 ? Math.floor(expiryRaw / 1000) : Math.floor(expiryRaw))
     : (Number.isFinite(expiresInRaw) && expiresInRaw > 0 ? nowSec + Math.floor(expiresInRaw) : 0);
 
+  const rawChannels = raw.channelTokens ?? raw.channel_tokens;
+  const channelTokens = oauth.cloneChannelTokensMap(rawChannels);
+
   return {
     accessToken,
     refreshToken,
     expiresIn: Number.isFinite(expiresInRaw) && expiresInRaw > 0 ? Math.floor(expiresInRaw) : 3599,
     expiryTimestamp,
+    tokenType: String(raw.tokenType || raw.token_type || '').trim() || 'Bearer',
     email: typeof raw.email === 'string' ? raw.email.trim().toLowerCase() : '',
     projectId: typeof raw.projectId === 'string'
       ? raw.projectId.trim()
@@ -232,8 +237,73 @@ function sanitizeTokenRecord(raw) {
     isGcpTos: raw.isGcpTos === true || raw.is_gcp_tos === true,
     oauthClientKey: typeof raw.oauthClientKey === 'string'
       ? raw.oauthClientKey.trim()
-      : (typeof raw.oauth_client_key === 'string' ? raw.oauth_client_key.trim() : '')
+      : (typeof raw.oauth_client_key === 'string' ? raw.oauth_client_key.trim() : ''),
+    ...(channelTokens ? { channelTokens } : {})
   };
+}
+
+/**
+ * Deep clone a sanitized token record so callers cannot mutate in-memory store maps.
+ * @param {NonNullable<ReturnType<typeof sanitizeTokenRecord>> | null | undefined} token
+ */
+function cloneTokenRecord(token) {
+  if (!token) return null;
+  const channelTokens = oauth.cloneChannelTokensMap(token.channelTokens);
+  return {
+    ...token,
+    ...(channelTokens ? { channelTokens } : {})
+  };
+}
+
+/**
+ * Structural equality for compare-before-commit token refresh checks.
+ * @param {Record<string, any> | null | undefined} a
+ * @param {Record<string, any> | null | undefined} b
+ * @returns {boolean}
+ */
+function tokenRecordsEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.accessToken !== b.accessToken
+    || a.refreshToken !== b.refreshToken
+    || Number(a.expiresIn || 0) !== Number(b.expiresIn || 0)
+    || Number(a.expiryTimestamp || 0) !== Number(b.expiryTimestamp || 0)
+    || (a.tokenType || 'Bearer') !== (b.tokenType || 'Bearer')
+    || (a.email || '') !== (b.email || '')
+    || (a.projectId || '') !== (b.projectId || '')
+    || (a.idToken || '') !== (b.idToken || '')
+    || Boolean(a.isGcpTos) !== Boolean(b.isGcpTos)
+    || (a.oauthClientKey || '') !== (b.oauthClientKey || '')
+  ) {
+    return false;
+  }
+  const chA = a.channelTokens && typeof a.channelTokens === 'object' ? a.channelTokens : null;
+  const chB = b.channelTokens && typeof b.channelTokens === 'object' ? b.channelTokens : null;
+  if (!chA && !chB) return true;
+  if (!chA || !chB) return false;
+  const keysA = Object.keys(chA).sort();
+  const keysB = Object.keys(chB).sort();
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i];
+    if (k !== keysB[i]) return false;
+    const va = chA[k];
+    const vb = chB[k];
+    if (
+      !va || !vb
+      || va.accessToken !== vb.accessToken
+      || va.refreshToken !== vb.refreshToken
+      || Number(va.expiresIn || 0) !== Number(vb.expiresIn || 0)
+      || Number(va.expiryTimestamp || 0) !== Number(vb.expiryTimestamp || 0)
+      || (va.tokenType || 'Bearer') !== (vb.tokenType || 'Bearer')
+      || Boolean(va.isGcpTos) !== Boolean(vb.isGcpTos)
+      || (va.idToken || '') !== (vb.idToken || '')
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -575,7 +645,8 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
     return accountsDoc.accounts.map((item) => ({
       ...item,
       hasDeviceProfile: Boolean(item.deviceProfile),
-      hasToken: Boolean(tokensMap[item.id]?.refreshToken || tokensMap[item.id]?.accessToken)
+      hasToken: Boolean(tokensMap[item.id]?.refreshToken || tokensMap[item.id]?.accessToken),
+      oauthChannels: oauth.extractAccountChannels(tokensMap[item.id])
     }));
   }
 
@@ -588,7 +659,13 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
    */
   function getAccount(id) {
     const found = accountsDoc.accounts.find((a) => a.id === id);
-    return found ? { ...found, hasToken: Boolean(tokensMap[found.id]?.refreshToken || tokensMap[found.id]?.accessToken) } : null;
+    return found
+      ? {
+          ...found,
+          hasToken: Boolean(tokensMap[found.id]?.refreshToken || tokensMap[found.id]?.accessToken),
+          oauthChannels: oauth.extractAccountChannels(tokensMap[found.id])
+        }
+      : null;
   }
 
   /**
@@ -598,19 +675,185 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
     const norm = String(email || '').trim().toLowerCase();
     if (!norm) return null;
     const found = accountsDoc.accounts.find((a) => a.email === norm);
-    return found ? { ...found } : null;
+    return found
+      ? {
+          ...found,
+          hasToken: Boolean(tokensMap[found.id]?.refreshToken || tokensMap[found.id]?.accessToken),
+          oauthChannels: oauth.extractAccountChannels(tokensMap[found.id])
+        }
+      : null;
+  }
+
+  /**
+   * Find an account matching `refreshToken` across primary and coexisting `channelTokens`.
+   * @param {string} refreshToken
+   */
+  function findAccountByRefreshToken(refreshToken) {
+    const target = String(refreshToken || '').trim();
+    if (!target) return null;
+    for (const acc of accountsDoc.accounts) {
+      if (oauth.matchesRefreshToken(tokensMap[acc.id], target)) {
+        return getAccount(acc.id);
+      }
+    }
+    return null;
   }
 
   /**
    * @param {string} id
    */
   function getAccountToken(id) {
-    const t = tokensMap[id];
-    return t ? { ...t } : null;
+    return cloneTokenRecord(tokensMap[id]);
   }
 
   /**
-   * Upsert account metadata and optional token data. Deduplicates by id or normalized email.
+   * Per-account async refresh serialization gate (matching Antigravity-Manager v5.0.8 `REFRESH_GATES`).
+   * @type {Map<string, Promise<unknown>>}
+   */
+  const refreshGates = new Map();
+
+  /**
+   * @template T
+   * @param {string} accountId
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function withAccountRefreshGate(accountId, fn) {
+    const prev = refreshGates.get(accountId) || Promise.resolve();
+    const next = prev.then(fn, fn);
+    const cleanup = next.then(
+      () => undefined,
+      () => undefined
+    ).finally(() => {
+      if (refreshGates.get(accountId) === cleanup) {
+        refreshGates.delete(accountId);
+      }
+    });
+    refreshGates.set(accountId, cleanup);
+    return next;
+  }
+
+  /**
+   * Serialize OAuth token refreshes per account across switch, quota refresh, and warmup,
+   * using compare-before-commit so concurrent re-authorizations are never clobbered.
+   *
+   * @param {string} accountId
+   * @param {Parameters<typeof oauth.refreshChannels>[1]} scope
+   * @param {{
+   *   oauth?: typeof oauth | Record<string, any>,
+   *   fetch?: typeof fetch,
+   *   env?: NodeJS.ProcessEnv,
+   *   signal?: AbortSignal,
+   *   nowSec?: () => number,
+   *   retryDelayMs?: number,
+   *   expectedToken?: Record<string, any> | null,
+   *   logger?: { warn?: Function }
+   * }} [deps]
+   */
+  async function refreshAccountTokenSerialized(accountId, scope, deps = {}) {
+    const oauthApi = deps.oauth || oauth;
+    const nowFn = deps.nowSec || (() => Math.floor(Date.now() / 1000));
+
+    /**
+     * @param {Parameters<typeof oauth.refreshChannels>[1]} innerScope
+     * @param {Record<string, any> | null | undefined} expected
+     */
+    const runSinglePhase = async (innerScope, expected) => {
+      // Fast path: a still-fresh primary token remains immediately usable while secondary refreshes run.
+      if (innerScope?.kind === 'primary') {
+        const disk = getAccountToken(accountId);
+        const skew = Number.isFinite(Number(innerScope.skewSeconds))
+          ? Number(innerScope.skewSeconds)
+          : oauth.TOKEN_REFRESH_SKEW_SECONDS;
+        if (
+          disk
+          && disk.accessToken
+          && disk.expiryTimestamp > nowFn() + skew
+          && (!expected || expected.refreshToken === disk.refreshToken)
+        ) {
+          return disk;
+        }
+      }
+
+      return await withAccountRefreshGate(accountId, async () => {
+        const before = getAccountToken(accountId);
+        if (!before) {
+          throw new Error('Account has no stored token');
+        }
+        if (expected) {
+          if (
+            expected.refreshToken !== before.refreshToken
+            || (expected.oauthClientKey || '') !== (before.oauthClientKey || '')
+          ) {
+            throw new Error('Account authorization changed, reload account');
+          }
+          if (innerScope?.kind === 'forced' && expected.accessToken && expected.accessToken !== before.accessToken) {
+            return before;
+          }
+        }
+
+        let after;
+        if (typeof oauthApi.refreshTokenForScope === 'function') {
+          after = await oauthApi.refreshTokenForScope(before, innerScope, deps);
+        } else if (typeof oauthApi.ensureFreshToken === 'function') {
+          after = await oauthApi.ensureFreshToken(before, deps);
+        } else {
+          after = await oauth.refreshTokenForScope(before, innerScope, deps);
+        }
+
+        const sanitizedAfter = sanitizeTokenRecord({
+          ...before,
+          ...after,
+          projectId: after?.projectId !== undefined ? after.projectId : before.projectId,
+          email: after?.email || before.email
+        });
+        if (!sanitizedAfter) {
+          throw new Error('Refreshed token payload is invalid');
+        }
+        if (tokenRecordsEqual(before, sanitizedAfter)) {
+          return cloneTokenRecord(sanitizedAfter);
+        }
+
+        // Compare-before-commit: ensure no concurrent upsert/re-authorization replaced the grant.
+        const currentNow = getAccountToken(accountId);
+        if (!currentNow || !tokenRecordsEqual(currentNow, before)) {
+          throw new Error('Account changed during OAuth refresh, reload account');
+        }
+        const hadPrev = Object.hasOwn(tokensMap, accountId);
+        const prevToken = tokensMap[accountId];
+        tokensMap[accountId] = sanitizedAfter;
+        try {
+          saveTokensMap();
+        } catch (err) {
+          if (hadPrev) tokensMap[accountId] = prevToken;
+          else delete tokensMap[accountId];
+          throw err;
+        }
+        return cloneTokenRecord(sanitizedAfter);
+      });
+    };
+
+    const currentSnapshot = getAccountToken(accountId);
+    if (!currentSnapshot) {
+      throw new Error('Account has no stored token');
+    }
+    if (
+      (scope?.kind === 'quota' || scope?.kind === 'switch' || scope?.kind === 'classic')
+      && oauth.hasIndependentChannel(currentSnapshot)
+    ) {
+      // Commit a rotated primary before any secondary channel exchange (matches v5.0.8 account.rs).
+      const primaryFresh = await runSinglePhase(
+        oauth.RefreshScope.primary(oauth.TOKEN_REFRESH_SKEW_SECONDS),
+        deps.expectedToken || currentSnapshot
+      );
+      return await runSinglePhase(scope, primaryFresh);
+    }
+    return await runSinglePhase(scope, deps.expectedToken || currentSnapshot);
+  }
+
+  /**
+   * Upsert account metadata and optional token data. Deduplicates by id or normalized email,
+   * and merges coexisting OAuth channels via `oauth.mergeAuthorization` (v5.0.8).
    * @param {Record<string, any>} meta
    * @param {Record<string, any> | null} [tokenData]
    */
@@ -638,21 +881,37 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
     });
 
     if (tokenData) {
-      const cleanToken = sanitizeTokenRecord({
-        ...(tokensMap[merged.id] || {}),
+      const existingToken = tokensMap[merged.id] || null;
+      const incomingSanitized = sanitizeTokenRecord({
         ...tokenData,
-        email: merged.email || tokenData.email || ''
+        email: merged.email || tokenData.email || existingToken?.email || '',
+        projectId: (tokenData.projectId ?? tokenData.project_id) !== undefined && String(tokenData.projectId ?? tokenData.project_id).trim()
+          ? String(tokenData.projectId ?? tokenData.project_id).trim()
+          : (existingToken?.projectId || '')
       });
-      if (cleanToken) {
+      const mergedToken = incomingSanitized
+        ? sanitizeTokenRecord(oauth.mergeAuthorization(incomingSanitized, existingToken))
+        : null;
+      if (mergedToken) {
         const hadPrev = Object.hasOwn(tokensMap, merged.id);
         const prevToken = tokensMap[merged.id];
-        tokensMap[merged.id] = cleanToken;
+        tokensMap[merged.id] = mergedToken;
         try {
           saveTokensMap();
         } catch (error) {
           if (hadPrev) tokensMap[merged.id] = prevToken;
           else delete tokensMap[merged.id];
           throw error;
+        }
+        if (
+          existing?.disabled
+          && meta?.disabled === undefined
+          && prevToken
+          && (mergedToken.refreshToken !== prevToken.refreshToken || mergedToken.accessToken !== prevToken.accessToken)
+        ) {
+          merged.disabled = false;
+          merged.disabledReason = '';
+          merged.disabledAt = null;
         }
       }
     }
@@ -905,7 +1164,9 @@ function createAntigravityManagerStore({ baseDir, safeStorage = null, logger = c
     getActiveAccounts,
     getAccount,
     findAccountByEmail,
+    findAccountByRefreshToken,
     getAccountToken,
+    refreshAccountTokenSerialized,
     upsertAccount,
     saveAccountToken,
     deleteAccounts,

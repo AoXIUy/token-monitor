@@ -645,6 +645,36 @@ function makePill(text, tone = '', small = false) {
   return span;
 }
 
+function classifyAccountChannels(acc) {
+  const raw = Array.isArray(acc?.oauthChannels) ? acc.oauthChannels : [];
+  const set = new Set(raw.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean));
+  const hasUnified = set.has('antigravity_unified');
+  const hasGcp = set.has('antigravity_gcp');
+  const hasLegacy = set.has('antigravity_enterprise') || set.has('antigravity_personal') || set.has('antigravity');
+  if ((hasUnified || hasGcp) && hasLegacy) {
+    return { kind: 'dual', hasUnified, hasGcp, hasLegacy, needsUpgrade: false };
+  }
+  if (hasUnified) return { kind: 'unified', hasUnified, hasGcp, hasLegacy, needsUpgrade: false };
+  if (hasGcp) return { kind: 'gcp', hasUnified, hasGcp, hasLegacy, needsUpgrade: false };
+  if (hasLegacy) return { kind: 'legacy', hasUnified, hasGcp, hasLegacy, needsUpgrade: true };
+  return { kind: 'unknown', hasUnified: false, hasGcp: false, hasLegacy: false, needsUpgrade: false };
+}
+
+function usesUnifiedVersion(version) {
+  const match = String(version || '').trim().match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!match) return false;
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  return major > 2 || (major === 2 && minor >= 40);
+}
+
+function shouldWarnOnLegacySwitch(acc, target, classicVersion) {
+  const normTarget = String(target || 'auto').trim().toLowerCase();
+  if (normTarget !== 'classic' && normTarget !== 'auto') return false;
+  if (!usesUnifiedVersion(classicVersion)) return false;
+  return classifyAccountChannels(acc).kind === 'legacy';
+}
+
 function formatSlotLabel(slot) {
   const key = `agManager.slot.${String(slot || '').toLowerCase()}`;
   const translated = t(key);
@@ -679,6 +709,9 @@ function formatSwitchFailureMessage(res) {
   if (status === 'backup_blocked') {
     if (reason === 'keyring_locked' || reason === 'keyring_unavailable') {
       return t('agManager.switchStatus.backupBlockedKeyring');
+    }
+    if (reason === 'unified_marker_invalid' || reason === 'UNIFIED_MARKER_INVALID') {
+      return t('agManager.switchStatus.backupBlockedMarkerInvalid');
     }
     if (reason === 'unified_login_required' || reason === 'UNIFIED_KEYRING_NOT_FOUND') {
       return t('agManager.switchStatus.backupBlockedUnified');
@@ -1813,6 +1846,7 @@ function buildCardSignature(acc, activeSlots) {
     acc.email || '',
     acc.name || '',
     acc.subscriptionTier || '',
+    Array.isArray(acc.oauthChannels) ? acc.oauthChannels.join(',') : '',
     acc.weight ?? 50,
     state.manager?.config?.selectionMode || 'auto',
     state.manager?.config?.hideClaudeGptQuota ? 1 : 0,
@@ -2015,6 +2049,26 @@ function renderAccountCard(acc, activeAccounts) {
   else if (tier === 'ENTERPRISE') pills.appendChild(makePill('◆ ENT', 'tier-enterprise', true));
   else pills.appendChild(makePill(tier, 'muted', true));
 
+  const channelInfo = classifyAccountChannels(acc);
+  if (channelInfo.kind === 'dual') {
+    pills.appendChild(makePill(t('agManager.channel.dual'), 'channel-dual', true));
+  } else if (channelInfo.kind === 'unified') {
+    pills.appendChild(makePill(t('agManager.channel.unified'), 'channel-unified', true));
+  } else if (channelInfo.kind === 'gcp') {
+    pills.appendChild(makePill(t('agManager.channel.gcp'), 'channel-gcp', true));
+  } else if (channelInfo.kind === 'legacy') {
+    const upgradeBtn = document.createElement('button');
+    upgradeBtn.type = 'button';
+    upgradeBtn.className = 'agm-pill agm-pill-sm agm-pill-channel-legacy';
+    upgradeBtn.textContent = t('agManager.channel.legacyUpgrade');
+    upgradeBtn.setAttribute('aria-label', t('agManager.aria.upgradeUnifiedChannel', { email: acc.email || acc.id }));
+    upgradeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openOAuthUpgradeModal('antigravity_unified');
+    });
+    pills.appendChild(upgradeBtn);
+  }
+
   const rawWeight = Number(acc.weight);
   const accountWeight = Number.isFinite(rawWeight) ? Math.max(1, Math.min(100, Math.round(rawWeight))) : 50;
   if (state.manager?.config?.selectionMode === 'weighted') {
@@ -2200,9 +2254,14 @@ function renderAccountCard(acc, activeAccounts) {
       const res = await agmApi().switchAccount(acc.id, els.targetClient.value);
       if (res?.ok) {
         const resumedCount = Number(res.resumedCount || 0);
-        showToast(resumedCount > 0
-          ? t('agManager.toast.switchOkResumed', { email: acc.email, target: res.target, mode: res.mode, count: resumedCount })
-          : t('agManager.toast.switchSuccess', { email: acc.email, target: res.target, mode: res.mode }));
+        const classicVersion = state.manager?.classicVersion || state.activeClients?.classicVersion || null;
+        if (shouldWarnOnLegacySwitch(acc, res.target || els.targetClient.value, classicVersion)) {
+          showToast(t('agManager.toast.legacySwitchHint', { email: acc.email, target: res.target, mode: res.mode }));
+        } else {
+          showToast(resumedCount > 0
+            ? t('agManager.toast.switchOkResumed', { email: acc.email, target: res.target, mode: res.mode, count: resumedCount })
+            : t('agManager.toast.switchSuccess', { email: acc.email, target: res.target, mode: res.mode }));
+        }
       } else {
         showToast(formatSwitchFailureMessage(res), true);
       }
@@ -2664,6 +2723,14 @@ function openImportModal() {
   requestAnimationFrame(() => {
     if (els.importDialog?.open) syncSegIndicator(els.importTabsWrap, { animate: false });
   });
+}
+
+function openOAuthUpgradeModal(clientKey = 'antigravity_unified') {
+  openImportModal();
+  setImportTab('oauth');
+  if (els.oauthClientSelect && clientKey) {
+    els.oauthClientSelect.value = clientKey;
+  }
 }
 
 function openDeviceDialog(acc) {
@@ -3774,6 +3841,13 @@ async function boot() {
   wireEvents();
   if (initialManagerState) applyManagerState(initialManagerState);
   else await loadState();
+  Promise.resolve(agmApi()?.detectActiveClients?.())
+    .then((detected) => {
+      if (detected && typeof detected === 'object') {
+        state.activeClients = detected;
+      }
+    })
+    .catch(() => {});
   syncAllSegIndicators({ animate: false });
   document.fonts?.ready?.then?.(() => syncAllSegIndicators({ animate: false })).catch(() => {});
   agmApi().windowReady();

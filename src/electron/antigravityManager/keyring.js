@@ -2,12 +2,46 @@
 'use strict';
 
 const { execFile, execFileSync, spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const oauth = require('./oauth');
+const fileCredentials = require('./fileCredentials');
 
 const DEFAULT_SERVICE = 'gemini';
 const DEFAULT_ACCOUNT = 'antigravity';
 const UNIFIED_ACCOUNT = 'antigravity-unified';
 const ACP_ACCOUNT = 'antigravity-acp';
 const KEYRING_B64_PREFIX = 'go-keyring-base64:';
+const WIN32_ERROR_NOT_FOUND = 1168;
+
+/**
+ * Determine whether an Antigravity Classic version uses the 2.40+ Unified Keyring session.
+ * Matches Antigravity-Manager v5.0.8 `integration.rs::uses_unified_app_keyring`.
+ *
+ * @param {string | null | undefined} version
+ * @returns {boolean}
+ */
+function usesUnifiedAppKeyring(version) {
+  const match = /^v?(\d+)\.(\d+)(?:\.|$|[-+])/i.exec(String(version || '').trim());
+  if (!match) return false;
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  return major > 2 || (major === 2 && minor >= 40);
+}
+
+/**
+ * Resolve the `~/.gemini/antigravity-unified-session` marker path.
+ *
+ * @param {{ markerPath?: string, geminiDir?: string, env?: NodeJS.ProcessEnv, home?: string, platform?: NodeJS.Platform }} [options]
+ * @returns {string}
+ */
+function resolveUnifiedMarkerPath(options = {}) {
+  if (options.markerPath) return String(options.markerPath);
+  const platform = options.platform || process.platform;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const geminiDir = options.geminiDir || fileCredentials.resolveGeminiDir(options.env, options.home, platform);
+  return pathApi.join(geminiDir, 'antigravity-unified-session');
+}
 
 /**
  * Strip AppImage LD_LIBRARY_PATH overlays when spawning host Linux binaries such as `secret-tool`.
@@ -41,14 +75,19 @@ function sanitizeLinuxKeyringEnv(baseEnv = process.env) {
 
 /**
  * Classify a Linux `secret-tool` lookup error into `not_found` vs `unavailable`.
+ * In strict mode (`strictNotFound: true`, used by 2.40+ unified credential sync per v5.0.8),
+ * ONLY exit status 1 with empty stdout and empty stderr counts as an authoritative miss so
+ * locked/unavailable D-Bus states never trigger credential creation.
  *
  * @param {any} err
  * @param {string} [stderrText]
+ * @param {{ strictNotFound?: boolean, stdoutText?: string }} [opts]
  * @returns {{ kind: 'not_found' | 'unavailable', reason: string, code?: string }}
  */
-function classifyLinuxSecretToolError(err, stderrText = '') {
+function classifyLinuxSecretToolError(err, stderrText = '', opts = {}) {
   const code = String(err?.code || '');
   const stderr = String(stderrText || err?.stderr || '').trim();
+  const stdout = String(opts?.stdoutText ?? err?.stdout ?? '').trim();
   const message = String(err?.message || '').trim();
   const combined = `${stderr}\n${message}`.toLowerCase();
 
@@ -67,6 +106,16 @@ function classifyLinuxSecretToolError(err, stderrText = '') {
     };
   }
   const numericCode = typeof err?.code === 'number' ? err.code : (typeof err?.status === 'number' ? err.status : null);
+  if (opts?.strictNotFound) {
+    if ((numericCode === 1 || (numericCode === null && !code && /\bexit 1\b/i.test(message))) && !stdout && !stderr) {
+      return { kind: 'not_found', reason: 'No credential found in Linux Secret Service' };
+    }
+    return {
+      kind: 'unavailable',
+      code: 'DBUS_UNAVAILABLE',
+      reason: stderr || message || `Unified lookup failed (${numericCode ?? (code || 'unknown')}); check Secret Service and D-Bus`
+    };
+  }
   if (
     (stderr.length > 0 && !/\b(?:not found|no matching)\b/i.test(stderr))
     || (numericCode !== null && numericCode !== 1)
@@ -90,6 +139,53 @@ function classifyLinuxSecretToolError(err, stderrText = '') {
     };
   }
   return { kind: 'not_found', reason: stderr || 'No credential found in Linux Secret Service' };
+}
+
+/**
+ * Classify a macOS `security` CLI lookup error into `not_found` (exit 44) vs `unavailable`.
+ *
+ * @param {any} err
+ * @param {string} [stderrText]
+ * @returns {{ kind: 'not_found' | 'unavailable', reason: string, code?: string }}
+ */
+function classifyMacosSecurityError(err, stderrText = '') {
+  const code = String(err?.code || '');
+  const numericCode = typeof err?.code === 'number' ? err.code : (typeof err?.status === 'number' ? err.status : null);
+  const stderr = String(stderrText || err?.stderr || '').trim();
+  const message = String(err?.message || '').trim();
+  const combined = `${stderr}\n${message}`.toLowerCase();
+
+  if (code === 'ENOENT') {
+    return { kind: 'unavailable', code: 'ENOENT', reason: 'macOS security utility not found' };
+  }
+  if (err?.killed || combined.includes('timed out') || combined.includes('etimedout')) {
+    return { kind: 'unavailable', code: 'TIMEOUT', reason: 'macOS Keychain command timed out (possible ACL prompt)' };
+  }
+  if (
+    numericCode === 44
+    || combined.includes('could not be found in the keychain')
+    || combined.includes('errsecitemnotfound')
+  ) {
+    return { kind: 'not_found', reason: stderr || 'No credential found in macOS Keychain' };
+  }
+  if (
+    combined.includes('user interaction is not allowed')
+    || combined.includes('user canceled')
+    || combined.includes('user cancelled')
+    || combined.includes('authorization failed')
+    || combined.includes('keychain is locked')
+    || combined.includes('-25308')
+    || combined.includes('-25293')
+    || combined.includes('-128')
+    || (numericCode !== null && numericCode !== 0 && numericCode !== 44)
+  ) {
+    return {
+      kind: 'unavailable',
+      code: combined.includes('locked') || combined.includes('-25308') ? 'KEYRING_LOCKED' : 'KEYRING_UNAVAILABLE',
+      reason: stderr || message || `Cannot read macOS Keychain credential (status ${numericCode ?? code})`
+    };
+  }
+  return { kind: 'not_found', reason: stderr || 'No credential found in macOS Keychain' };
 }
 
 /**
@@ -195,20 +291,28 @@ function parseKeyringPayload(raw) {
 }
 
 /**
- * Update an existing Antigravity 2.40+ `gemini:antigravity-unified` keyring payload in-place,
- * preserving client-owned metadata (`writer_id`, etc.) and original base64 wrapping while aligning
- * the `unified` flag with `tokenData.oauthClientKey` when known so standard consumer refresh tokens
- * (`1071006060591-...`) are refreshed via Antigravity's consumer OAuth client rather than failing
- * with `unauthorized_client` against the unified/GCP client (`884354919052-...`).
+ * Update an existing (or newly templated) Antigravity 2.40+ `gemini:antigravity-unified`
+ * keyring payload, matching Antigravity-Manager v5.0.8 `integration.rs::unified_app_payload`:
+ * - Selects one complete grant (`unifiedChannel(tokenData)` when present, otherwise primary snapshot)
+ *   so an alternate access token is never mixed with the primary refresh token/expiry/id_token.
+ * - Requires both `accessToken` and `refreshToken` to be non-empty.
+ * - Preserves existing client-owned metadata (`writer_id`, `token.extra`, etc.).
+ * - Decodes historical `go-keyring-base64:` on all platforms, but NEVER writes the wrapper on
+ *   Windows or Linux (#4354); preserves wrapper on macOS only.
+ * - Aligns `unified` boolean: `true` for 884 unified/GCP grants, preserves existing value when
+ *   client key is unset, and `false` for explicit legacy-only 1071 fallback grants so Antigravity
+ *   2.43.1 refreshes 1071 tokens via the consumer client instead of failing with `unauthorized_client`.
  *
  * @param {Buffer | string} rawExisting
  * @param {{
  *   accessToken: string,
  *   refreshToken: string,
+ *   expiresIn?: number,
  *   expiryTimestamp: number,
  *   email?: string,
  *   idToken?: string | null,
- *   oauthClientKey?: string | null
+ *   oauthClientKey?: string | null,
+ *   channelTokens?: Record<string, any>
  * }} tokenData
  * @param {{ platform?: NodeJS.Platform }} [options]
  * @returns {string}
@@ -233,57 +337,117 @@ function buildUnifiedAppPayload(rawExisting, tokenData, options = {}) {
     throw new Error('Unified credential has no token object');
   }
 
-  const expiryRaw = Number(tokenData.expiryTimestamp);
+  const altUnified = oauth.unifiedChannel(tokenData);
+  const selected = altUnified ? altUnified.token : oauth.snapshotToken(tokenData);
+  const selectedClientKey = altUnified
+    ? altUnified.key
+    : String(tokenData?.oauthClientKey || '').trim();
+
+  if (!selected.refreshToken || !selected.accessToken) {
+    throw new Error('Incomplete Unified credentials');
+  }
+
+  const expiryRaw = Number(selected.expiryTimestamp);
   const expiryMs = Number.isFinite(expiryRaw) && expiryRaw > 0
     ? (expiryRaw > 10_000_000_000 ? Math.trunc(expiryRaw) : Math.trunc(expiryRaw * 1000))
     : 0;
   const iso = (expiryMs > 0 ? new Date(expiryMs) : new Date()).toISOString();
   const microIso = iso.replace(/\.(\d{3})Z$/, '.$1000Z');
+  const expiresIn = Number.isFinite(Number(selected.expiresIn)) && Number(selected.expiresIn) > 0
+    ? Math.trunc(Number(selected.expiresIn))
+    : 3599;
 
-  const clientKey = String(tokenData.oauthClientKey || '').trim().toLowerCase();
-  const hasExplicitClientKey = Boolean(clientKey);
-  const isUnifiedOAuthClient = hasExplicitClientKey
-    && (clientKey === 'antigravity_gcp' || clientKey.includes('gcp') || clientKey.includes('vertex'));
+  const clientKeyNorm = oauth.normalizeClientKey(selectedClientKey);
+  const isExplicitUnified = oauth.isUnifiedOAuthClient(clientKeyNorm);
+  const isExplicitLegacy = Boolean(clientKeyNorm) && oauth.LEGACY_CLIENT_KEYS.includes(clientKeyNorm);
 
+  /** @type {Record<string, any>} */
   const nextObj = {
     ...parsed,
     token: {
       ...parsed.token,
-      access_token: String(tokenData.accessToken || ''),
-      refresh_token: String(tokenData.refreshToken || ''),
+      access_token: selected.accessToken,
+      refresh_token: selected.refreshToken,
       token_type: 'Bearer',
       expiry: microIso,
-      expires_in: 3599
+      expires_in: expiresIn
     },
-    ...(hasExplicitClientKey ? { unified: isUnifiedOAuthClient } : {}),
+    ...(isExplicitUnified ? { unified: true } : (isExplicitLegacy ? { unified: false } : {})),
     ...(tokenData.email ? { id_token_email: String(tokenData.email) } : {})
   };
-  if (tokenData.idToken) {
-    nextObj.id_token = String(tokenData.idToken);
+  if (selected.idToken) {
+    nextObj.id_token = selected.idToken;
   } else if (Object.prototype.hasOwnProperty.call(nextObj, 'id_token')) {
     nextObj.id_token = null;
   }
 
+  const wrapForMacos = platform === 'darwin' && decoded.base64Wrapped;
   /** @param {Record<string, any>} obj */
   const encodePayload = (obj) => {
     const raw = JSON.stringify(obj);
-    return decoded.base64Wrapped
+    return wrapForMacos
       ? `${KEYRING_B64_PREFIX}${Buffer.from(raw, 'utf8').toString('base64')}`
       : raw;
   };
   let encoded = encodePayload(nextObj);
-  // Check Win32 CredWriteW 2560-byte limit AFTER go-keyring-base64 wrapping
-  // (Base64 adds ~33% + 18-byte prefix). Drop id_token first, then unwrap
-  // to plain UTF-8 JSON if still oversized.
   if (platform === 'win32' && Buffer.byteLength(encoded, 'utf8') > WIN32_CRED_MAX_BLOB_BYTES) {
     const trimmedObj = { ...nextObj };
     delete trimmedObj.id_token;
-    encoded = encodePayload(trimmedObj);
-    if (Buffer.byteLength(encoded, 'utf8') > WIN32_CRED_MAX_BLOB_BYTES && decoded.base64Wrapped) {
-      encoded = JSON.stringify(trimmedObj);
-    }
+    encoded = JSON.stringify(trimmedObj);
   }
   return encoded;
+}
+
+/**
+ * Build an initial template payload when creating `gemini:antigravity-unified` after an
+ * authoritative missing-item (`not_found`) lookup (v5.0.8 `integration.rs::sync_unified_with`).
+ *
+ * @param {string | undefined} email
+ * @param {NodeJS.Platform} platform
+ * @returns {string}
+ */
+function buildInitialUnifiedTemplate(email, platform) {
+  const template = JSON.stringify({
+    auth_method: 'consumer',
+    unified: true,
+    id_token_email: String(email || ''),
+    token: {}
+  });
+  return platform === 'darwin'
+    ? `${KEYRING_B64_PREFIX}${Buffer.from(template, 'utf8').toString('base64')}`
+    : template;
+}
+
+/**
+ * Escape a double-quoted argument for macOS `security -i` interactive stdin commands.
+ * @param {string} value
+ * @returns {string}
+ */
+function escapeSecurityInteractiveArg(value) {
+  return String(value || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/[\r\n]/g, '');
+}
+
+/**
+ * Build macOS `security -i` stdin command line for updating/creating a generic password
+ * without exposing secrets in process argv.
+ *
+ * @param {string} service
+ * @param {string} account
+ * @param {string} secret
+ * @param {{ updateInPlace?: boolean }} [opts]
+ * @returns {string}
+ */
+function buildMacosSecurityInteractiveLine(service, account, secret, opts = {}) {
+  const s = escapeSecurityInteractiveArg(service);
+  const a = escapeSecurityInteractiveArg(account);
+  const w = escapeSecurityInteractiveArg(secret);
+  if (opts.updateInPlace) {
+    return `add-generic-password -U -s "${s}" -a "${a}" -w "${w}"\n`;
+  }
+  return `add-generic-password -s "${s}" -a "${a}" -w "${w}" -A\n`;
 }
 
 const WIN32_CRED_MAX_BLOB_BYTES = 2560;
@@ -380,6 +544,35 @@ function writeRawSystemKeyring(rawSecret, options = {}) {
 
   if (platform === 'darwin') {
     const secretText = toTextSecret(rawSecret);
+    const useSecurityStdin = !options.execFileSync && (Boolean(options.spawnSync) || account === UNIFIED_ACCOUNT);
+    if (useSecurityStdin) {
+      if (account !== UNIFIED_ACCOUNT) {
+        try {
+          execFn('security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000, stdio: 'pipe' });
+        } catch (_) {}
+      }
+      const line = buildMacosSecurityInteractiveLine(service, account, secretText, {
+        updateInPlace: account === UNIFIED_ACCOUNT
+      });
+      const res = spawnFn('security', ['-i'], {
+        input: line,
+        encoding: 'utf8',
+        timeout: 10_000,
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      if (res.error) throw res.error;
+      if (res.status !== 0) {
+        throw new Error(`macOS security -i failed: ${(res.stderr || '').trim() || `exit ${res.status}`}`);
+      }
+      return;
+    }
+    if (account === UNIFIED_ACCOUNT) {
+      execFn('security', ['add-generic-password', '-U', '-s', service, '-a', account, '-w', secretText], {
+        timeout: 10_000,
+        stdio: 'pipe'
+      });
+      return;
+    }
     try {
       execFn('security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000, stdio: 'pipe' });
     } catch (_) {}
@@ -421,6 +614,24 @@ function writeRawSystemKeyring(rawSecret, options = {}) {
 
   const payloadText = toTextSecret(rawSecret);
   const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
+  if (account === UNIFIED_ACCOUNT) {
+    const res = spawnFn('secret-tool', ['store', '--label=Antigravity Unified', 'service', service, 'username', account], {
+      input: payloadText,
+      encoding: 'utf8',
+      timeout: 10_000,
+      ...(linuxEnv ? { env: linuxEnv } : {})
+    });
+    if (res.error) {
+      if (/** @type {any} */ (res.error).code === 'ENOENT') {
+        throw new Error("Linux Secret Service utility 'secret-tool' not found");
+      }
+      throw res.error;
+    }
+    if (res.status !== 0) {
+      throw new Error(`Unified Secret Service write failed: ${(res.stderr || '').trim() || `exit ${res.status}`}`);
+    }
+    return;
+  }
   // Linux Secret Service (write both 'login' collection and default collection for agy compatibility)
   /** @param {string | null} collection */
   const store = (collection) => {
@@ -533,6 +744,49 @@ function parseWin32CredentialBuffer(rawBuf) {
 }
 
 /**
+ * Read a single Windows Generic Credential target via Koffi or injected mock,
+ * distinguishing authoritative `ERROR_NOT_FOUND` (1168) from unexpected Win32 errors.
+ *
+ * @param {string} target
+ * @param {{ win32Cred?: { read?: (target: string) => Buffer | null }, win32CredApi?: any }} options
+ * @returns {{ status: 'found', buf: Buffer } | { status: 'not_found', buf: null } | { status: 'unavailable', buf: null, code: string, reason: string }}
+ */
+function readWin32CredentialTargetDetailed(target, options) {
+  if (options.win32Cred?.read) {
+    const buf = options.win32Cred.read(target);
+    return buf && buf.length > 0 ? { status: 'found', buf } : { status: 'not_found', buf: null };
+  }
+  const api = options.win32CredApi || getWin32CredApi();
+  const outPtr = [null];
+  const ok = api.CredReadW(target, 1, 0, outPtr);
+  if (!ok) {
+    const errCode = typeof api.GetLastError === 'function' ? Number(api.GetLastError()) : WIN32_ERROR_NOT_FOUND;
+    if (!errCode || errCode === WIN32_ERROR_NOT_FOUND) {
+      return { status: 'not_found', buf: null };
+    }
+    return {
+      status: 'unavailable',
+      buf: null,
+      code: `WIN32_${errCode}`,
+      reason: `Cannot read Windows credential (Win32 error ${errCode})`
+    };
+  }
+  if (!outPtr[0]) return { status: 'not_found', buf: null };
+  try {
+    const cred = api.koffi.decode(outPtr[0], api.CREDENTIALW);
+    if (!cred?.CredentialBlob || !(cred.CredentialBlobSize > 0)) return { status: 'not_found', buf: null };
+    // Never call `koffi.view()` here: Electron's V8 Sandbox forbids external ArrayBuffers
+    // (`napi_no_external_buffers_allowed`), causing Koffi's CreateView to trigger an uncatchable SIGABRT.
+    const decoded = api.koffi.decode(cred.CredentialBlob, 'uint8_t', cred.CredentialBlobSize);
+    if (!decoded) return { status: 'not_found', buf: null };
+    const rawBuf = Buffer.from(decoded);
+    return rawBuf.length > 0 ? { status: 'found', buf: rawBuf } : { status: 'not_found', buf: null };
+  } finally {
+    api.CredFree(outPtr[0]);
+  }
+}
+
+/**
  * Read a single Windows Generic Credential target via Koffi or injected mock.
  *
  * @param {string} target
@@ -540,26 +794,8 @@ function parseWin32CredentialBuffer(rawBuf) {
  * @returns {Buffer | null}
  */
 function readWin32CredentialTarget(target, options) {
-  if (options.win32Cred?.read) {
-    const buf = options.win32Cred.read(target);
-    return buf && buf.length > 0 ? buf : null;
-  }
-  const api = options.win32CredApi || getWin32CredApi();
-  const outPtr = [null];
-  const ok = api.CredReadW(target, 1, 0, outPtr);
-  if (!ok || !outPtr[0]) return null;
-  try {
-    const cred = api.koffi.decode(outPtr[0], api.CREDENTIALW);
-    if (!cred?.CredentialBlob || !(cred.CredentialBlobSize > 0)) return null;
-    // Never call `koffi.view()` here: Electron's V8 Sandbox forbids external ArrayBuffers
-    // (`napi_no_external_buffers_allowed`), causing Koffi's CreateView to trigger an uncatchable SIGABRT.
-    const decoded = api.koffi.decode(cred.CredentialBlob, 'uint8_t', cred.CredentialBlobSize);
-    if (!decoded) return null;
-    const rawBuf = Buffer.from(decoded);
-    return rawBuf.length > 0 ? rawBuf : null;
-  } finally {
-    api.CredFree(outPtr[0]);
-  }
+  const res = readWin32CredentialTargetDetailed(target, options);
+  return res.status === 'found' ? res.buf : null;
 }
 
 /**
@@ -797,6 +1033,23 @@ async function writeRawSystemKeyringAsync(rawSecret, options = {}) {
   const secretText = toTextSecret(rawSecret);
 
   if (platform === 'darwin') {
+    const useSecurityStdin = (!options.execFile || Boolean(options.spawn)) && (Boolean(options.spawn) || account === UNIFIED_ACCOUNT);
+    if (useSecurityStdin) {
+      if (account !== UNIFIED_ACCOUNT) {
+        try {
+          await execKeyringAsync(execAsyncFn, 'security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000 });
+        } catch (_) {}
+      }
+      const line = buildMacosSecurityInteractiveLine(service, account, secretText, {
+        updateInPlace: account === UNIFIED_ACCOUNT
+      });
+      await spawnInputAsync(spawnAsyncFn, 'security', ['-i'], line, 10_000);
+      return;
+    }
+    if (account === UNIFIED_ACCOUNT) {
+      await execKeyringAsync(execAsyncFn, 'security', ['add-generic-password', '-U', '-s', service, '-a', account, '-w', secretText], { timeout: 10_000 });
+      return;
+    }
     try {
       await execKeyringAsync(execAsyncFn, 'security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 10_000 });
     } catch (_) {}
@@ -805,6 +1058,17 @@ async function writeRawSystemKeyringAsync(rawSecret, options = {}) {
   }
 
   const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
+  if (account === UNIFIED_ACCOUNT) {
+    await spawnInputAsync(
+      spawnAsyncFn,
+      'secret-tool',
+      ['store', '--label=Antigravity Unified', 'service', service, 'username', account],
+      secretText,
+      10_000,
+      linuxEnv
+    );
+    return;
+  }
   /** @param {string | null} collection */
   const storeAsync = (collection) => {
     const args = ['store'];
@@ -870,6 +1134,77 @@ async function writeToSystemKeyringAsync(tokenData, options = {}) {
 }
 
 /**
+ * On Linux GNOME Keyring, `secret-tool lookup` exits with code 1 and EMPTY stderr both when an item
+ * is genuinely absent AND when the default Secret Service collection is locked (headless / GDM login
+ * screen). Disambiguate via D-Bus `org.freedesktop.Secret.Collection.Locked` (with `secret-tool search`
+ * fallback when `busctl` is absent) so locked keyrings always fail closed instead of looking `not_found`.
+ *
+ * @param {{
+ *   execAsyncFn: typeof execFile,
+ *   service: string,
+ *   account: string,
+ *   attrKey: string,
+ *   env?: NodeJS.ProcessEnv
+ * }} params
+ * @returns {Promise<{ locked: boolean, reason: string }>}
+ */
+async function probeLinuxKeyringLockedAsync({ execAsyncFn, service, account, attrKey, env }) {
+  const execOpts = { timeout: 3000, ...(env ? { env } : {}) };
+  try {
+    const out = await execKeyringAsync(
+      execAsyncFn,
+      'busctl',
+      [
+        '--user',
+        'get-property',
+        'org.freedesktop.secrets',
+        '/org/freedesktop/secrets/aliases/default',
+        'org.freedesktop.Secret.Collection',
+        'Locked'
+      ],
+      execOpts
+    );
+    const trimmed = String(out || '').trim().toLowerCase();
+    if (trimmed === 'b true') {
+      return { locked: true, reason: 'Linux Secret Service default collection is locked' };
+    }
+    if (trimmed === 'b false') {
+      return { locked: false, reason: '' };
+    }
+  } catch (_) {}
+
+  try {
+    const searchRes = await new Promise((resolve) => {
+      execAsyncFn(
+        'secret-tool',
+        ['search', 'service', service, attrKey, account],
+        { ...execOpts, encoding: 'utf8' },
+        (err, stdout, stderr) => {
+          resolve({
+            err,
+            stdout: String(stdout || ''),
+            stderr: String(stderr || '')
+          });
+        }
+      );
+    });
+    const combined = `${searchRes.stderr}\n${searchRes.stdout}`.toLowerCase();
+    if (
+      combined.includes('locked')
+      || combined.includes('cannot get secret')
+      || /^\[\//m.test(searchRes.stdout)
+    ) {
+      return {
+        locked: true,
+        reason: searchRes.stderr.trim() || 'Linux Secret Service object is locked'
+      };
+    }
+  } catch (_) {}
+
+  return { locked: false, reason: '' };
+}
+
+/**
  * Non-blocking raw OS keyring read with structured status (found / not_found / unavailable)
  * so multi-account scans can short-circuit when `secret-tool` / D-Bus / Win32 Cred API is unavailable.
  *
@@ -879,6 +1214,8 @@ async function writeToSystemKeyringAsync(tokenData, options = {}) {
  *   targetName?: string,
  *   platform?: NodeJS.Platform,
  *   env?: NodeJS.ProcessEnv,
+ *   strictNotFound?: boolean,
+ *   probeLinuxLocked?: boolean,
  *   execFile?: typeof execFile,
  *   execFileSync?: typeof execFileSync,
  *   win32Cred?: { read?: (target: string) => Buffer | null },
@@ -894,9 +1231,17 @@ async function readRawSystemKeyringDetailedAsync(options = {}) {
     const targets = buildWin32TargetCandidates(service, account, options.targetName);
     try {
       for (const target of targets) {
-        const buf = readWin32CredentialTarget(target, options);
-        if (buf && buf.length > 0) {
-          return { status: 'found', raw: buf };
+        const res = readWin32CredentialTargetDetailed(target, options);
+        if (res.status === 'found') {
+          return { status: 'found', raw: res.buf };
+        }
+        if (res.status === 'unavailable') {
+          return {
+            status: 'unavailable',
+            raw: null,
+            code: res.code,
+            reason: res.reason
+          };
         }
       }
       return { status: 'not_found', raw: null };
@@ -924,12 +1269,22 @@ async function readRawSystemKeyringDetailedAsync(options = {}) {
       const out = await execKeyringAsync(execAsyncFn, 'security', ['find-generic-password', '-s', service, '-a', account, '-w'], { timeout: 10_000 });
       const trimmed = String(out || '').trim();
       return trimmed ? { status: 'found', raw: trimmed } : { status: 'not_found', raw: null };
-    } catch (_) {
+    } catch (err) {
+      const classified = classifyMacosSecurityError(err);
+      if (classified.kind === 'unavailable') {
+        return {
+          status: 'unavailable',
+          raw: null,
+          reason: classified.reason,
+          code: classified.code
+        };
+      }
       return { status: 'not_found', raw: null };
     }
   }
 
   const linuxEnv = sanitizeLinuxKeyringEnv(options.env || process.env) || options.env;
+  const strictNotFound = Boolean(options.strictNotFound || account === UNIFIED_ACCOUNT);
   const attrKeys = account === ACP_ACCOUNT ? ['username', 'account'] : ['username'];
   for (const attrKey of attrKeys) {
     try {
@@ -942,7 +1297,7 @@ async function readRawSystemKeyringDetailedAsync(options = {}) {
       const trimmed = String(out || '').trim();
       if (trimmed) return { status: 'found', raw: trimmed };
     } catch (err) {
-      const classified = classifyLinuxSecretToolError(err);
+      const classified = classifyLinuxSecretToolError(err, '', { strictNotFound });
       if (classified.kind === 'unavailable') {
         return {
           status: 'unavailable',
@@ -951,6 +1306,23 @@ async function readRawSystemKeyringDetailedAsync(options = {}) {
           code: classified.code
         };
       }
+    }
+  }
+  if (!options.execFile || options.probeLinuxLocked === true) {
+    const lockProbe = await probeLinuxKeyringLockedAsync({
+      execAsyncFn,
+      service,
+      account,
+      attrKey: attrKeys[0],
+      env: linuxEnv
+    });
+    if (lockProbe.locked) {
+      return {
+        status: 'unavailable',
+        raw: null,
+        code: 'KEYRING_LOCKED',
+        reason: lockProbe.reason
+      };
     }
   }
   return { status: 'not_found', raw: null };
@@ -965,6 +1337,7 @@ async function readRawSystemKeyringDetailedAsync(options = {}) {
  *   targetName?: string,
  *   platform?: NodeJS.Platform,
  *   env?: NodeJS.ProcessEnv,
+ *   strictNotFound?: boolean,
  *   execFile?: typeof execFile,
  *   execFileSync?: typeof execFileSync,
  *   win32Cred?: { read?: (target: string) => Buffer | null },
@@ -978,64 +1351,95 @@ async function readRawSystemKeyringAsync(options = {}) {
 }
 
 /**
- * Update an existing Antigravity 2.40+ `gemini:antigravity-unified` keyring credential in-place.
- * Never fabricates a new unified entry when none exists unless `requireExisting` is set (throws).
+ * Normalize a raw keyring payload (Buffer or string) to trimmed UTF-8 text for exact read-back equality.
+ * @param {Buffer | string | null | undefined} raw
+ * @returns {string}
+ */
+function normalizeRawKeyringComparable(raw) {
+  if (raw === null || raw === undefined) return '';
+  if (Buffer.isBuffer(raw)) {
+    return raw.toString('utf8').replace(/\0+$/g, '').trim();
+  }
+  return String(raw).trim();
+}
+
+/**
+ * Update (or authoritatively create when `allowCreate: true`) Antigravity 2.40+
+ * `gemini:antigravity-unified` keyring credentials.
  *
  * @param {{
  *   accessToken: string,
  *   refreshToken: string,
+ *   expiresIn?: number,
  *   expiryTimestamp: number,
  *   email?: string,
  *   idToken?: string | null,
- *   oauthClientKey?: string | null
+ *   oauthClientKey?: string | null,
+ *   channelTokens?: Record<string, any>
  * }} tokenData
  * @param {{
  *   service?: string,
  *   account?: string,
  *   platform?: NodeJS.Platform,
  *   env?: NodeJS.ProcessEnv,
+ *   allowCreate?: boolean,
  *   requireExisting?: boolean,
  *   execFileSync?: typeof execFileSync,
  *   spawnSync?: typeof spawnSync,
  *   win32Cred?: { read?: (target: string) => Buffer | null, write?: (target: string, user: string, secretBuf: Buffer) => void },
  *   win32CredApi?: any
  * }} [options]
- * @returns {{ updated: boolean, reason?: string }}
+ * @returns {{ updated: boolean, created?: boolean, reason?: string }}
  */
 function syncUnifiedAppKeyring(tokenData, options = {}) {
+  const platform = options.platform || process.platform;
   const unifiedOpts = {
     ...options,
+    platform,
     service: options.service || DEFAULT_SERVICE,
     account: options.account || UNIFIED_ACCOUNT
   };
-  const existing = readRawSystemKeyring(unifiedOpts);
+  let existing = readRawSystemKeyring(unifiedOpts);
+  let created = false;
   if (!existing) {
-    if (options.requireExisting) {
+    if (options.allowCreate) {
+      existing = buildInitialUnifiedTemplate(tokenData.email, platform);
+      created = true;
+    } else if (options.requireExisting) {
       throw new Error('Antigravity unified keyring credential is missing; please sign in once in Antigravity to rebuild it');
+    } else {
+      return { updated: false, reason: 'not_found' };
     }
-    return { updated: false, reason: 'not_found' };
   }
   const updatedPayload = buildUnifiedAppPayload(existing, tokenData, unifiedOpts);
-  writeRawSystemKeyring(updatedPayload, unifiedOpts);
-  return { updated: true };
+  if (created || normalizeRawKeyringComparable(existing) !== updatedPayload.trim()) {
+    writeRawSystemKeyring(updatedPayload, unifiedOpts);
+  }
+  return { updated: true, created };
 }
 
 /**
- * Non-blocking variant of `syncUnifiedAppKeyring`.
+ * Non-blocking variant of `syncUnifiedAppKeyring` matching v5.0.8 `integration.rs::sync_unified_with`:
+ * - Only an authoritative `not_found` permits creating a fresh template when `allowCreate: true`.
+ * - Locked/denied/unavailable/corrupt records fail closed without writing.
+ * - Verifies exact read-back equality after write.
  *
  * @param {{
  *   accessToken: string,
  *   refreshToken: string,
+ *   expiresIn?: number,
  *   expiryTimestamp: number,
  *   email?: string,
  *   idToken?: string | null,
- *   oauthClientKey?: string | null
+ *   oauthClientKey?: string | null,
+ *   channelTokens?: Record<string, any>
  * }} tokenData
  * @param {{
  *   service?: string,
  *   account?: string,
  *   platform?: NodeJS.Platform,
  *   env?: NodeJS.ProcessEnv,
+ *   allowCreate?: boolean,
  *   requireExisting?: boolean,
  *   verifyReadBack?: boolean,
  *   execFile?: typeof execFile,
@@ -1045,13 +1449,16 @@ function syncUnifiedAppKeyring(tokenData, options = {}) {
  *   win32Cred?: { read?: (target: string) => Buffer | null, write?: (target: string, user: string, secretBuf: Buffer) => void },
  *   win32CredApi?: any
  * }} [options]
- * @returns {Promise<{ updated: boolean, status?: string, reason?: string }>}
+ * @returns {Promise<{ updated: boolean, created?: boolean, status?: string, reason?: string }>}
  */
 async function syncUnifiedAppKeyringAsync(tokenData, options = {}) {
+  const platform = options.platform || process.platform;
   const unifiedOpts = {
     ...options,
+    platform,
     service: options.service || DEFAULT_SERVICE,
-    account: options.account || UNIFIED_ACCOUNT
+    account: options.account || UNIFIED_ACCOUNT,
+    strictNotFound: true
   };
   const detail = await readRawSystemKeyringDetailedAsync(unifiedOpts);
   if (detail.status === 'unavailable') {
@@ -1060,35 +1467,145 @@ async function syncUnifiedAppKeyringAsync(tokenData, options = {}) {
     /** @type {any} */ (err).keyringStatus = 'unavailable';
     throw err;
   }
+  /** @type {Buffer | string} */
+  let baselineRaw;
+  let created = false;
   if (detail.status === 'not_found' || !detail.raw) {
-    if (options.requireExisting) {
+    if (options.allowCreate) {
+      baselineRaw = buildInitialUnifiedTemplate(tokenData.email, platform);
+      created = true;
+    } else if (options.requireExisting) {
       const err = new Error('Antigravity unified keyring credential is missing; please sign in once in Antigravity to rebuild it');
       /** @type {any} */ (err).code = 'UNIFIED_KEYRING_NOT_FOUND';
       /** @type {any} */ (err).keyringStatus = 'not_found';
       throw err;
+    } else {
+      return { updated: false, status: 'not_found', reason: 'not_found' };
     }
-    return { updated: false, status: 'not_found', reason: 'not_found' };
+  } else {
+    baselineRaw = detail.raw;
   }
-  const updatedPayload = buildUnifiedAppPayload(detail.raw, tokenData, unifiedOpts);
-  await writeRawSystemKeyringAsync(updatedPayload, unifiedOpts);
+
+  const updatedPayload = buildUnifiedAppPayload(baselineRaw, tokenData, unifiedOpts);
+  if (created || normalizeRawKeyringComparable(baselineRaw) !== updatedPayload.trim()) {
+    await writeRawSystemKeyringAsync(updatedPayload, unifiedOpts);
+  }
 
   if (options.verifyReadBack !== false) {
     const readBack = await readRawSystemKeyringDetailedAsync(unifiedOpts);
     if (readBack.status !== 'found' || !readBack.raw) {
-      const err = new Error('Could not verify unified keyring credential after write');
+      const err = new Error('Unified Keychain credential disappeared after writing');
       /** @type {any} */ (err).code = 'UNIFIED_KEYRING_VERIFY_FAILED';
       throw err;
     }
-    const parsedBack = Buffer.isBuffer(readBack.raw)
-      ? parseWin32CredentialBuffer(readBack.raw)
-      : parseKeyringPayload(String(readBack.raw));
-    if (!parsedBack || parsedBack.refreshToken !== String(tokenData.refreshToken || '')) {
-      const err = new Error('Unified keyring credential read-back did not match written token');
+    const actualText = normalizeRawKeyringComparable(readBack.raw);
+    if (actualText !== updatedPayload.trim()) {
+      const err = new Error('Unified Keychain credential verification failed');
       /** @type {any} */ (err).code = 'UNIFIED_KEYRING_MISMATCH';
       throw err;
     }
   }
-  return { updated: true, status: 'updated' };
+  return { updated: true, created, status: created ? 'created' : 'updated' };
+}
+
+/**
+ * Activate and synchronize an Antigravity 2.40+ Unified session matching v5.0.8
+ * `integration.rs::sync_unified_session`:
+ * 1. Inspects `~/.gemini/antigravity-unified-session` (failing closed on symlinks/dirs).
+ * 2. Activates when Classic `version >= 2.40.0` or when version is unknown and marker already exists.
+ * 3. Synchronizes & verifies `gemini:antigravity-unified` (creating cleanly on authoritative `not_found`).
+ * 4. Publishes the marker LAST using `O_CREAT | O_EXCL` (`wx`), never truncating an existing marker.
+ *
+ * @param {Parameters<typeof syncUnifiedAppKeyringAsync>[0]} tokenData
+ * @param {Parameters<typeof syncUnifiedAppKeyringAsync>[1] & {
+ *   version?: string | null,
+ *   markerPath?: string,
+ *   geminiDir?: string,
+ *   home?: string,
+ *   fs?: typeof fs
+ * }} [options]
+ * @returns {Promise<{
+ *   updated: boolean,
+ *   activated: boolean,
+ *   created?: boolean,
+ *   markerCreated: boolean,
+ *   markerPath: string,
+ *   status: string
+ * }>}
+ */
+async function syncUnifiedSessionAsync(tokenData, options = {}) {
+  const fsApi = options.fs || fs;
+  const markerPath = resolveUnifiedMarkerPath(options);
+
+  let markerExists = false;
+  try {
+    const st = await fsApi.promises.lstat(markerPath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      const err = new Error('Invalid Unified session marker');
+      /** @type {any} */ (err).code = 'INVALID_UNIFIED_MARKER';
+      throw err;
+    }
+    markerExists = true;
+  } catch (err) {
+    if (/** @type {any} */ (err)?.code === 'INVALID_UNIFIED_MARKER') {
+      throw err;
+    }
+    if (/** @type {any} */ (err)?.code !== 'ENOENT') {
+      const wrap = new Error(`Cannot inspect Unified session marker: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      /** @type {any} */ (wrap).code = 'UNIFIED_MARKER_UNREADABLE';
+      throw wrap;
+    }
+  }
+
+  const version = typeof options.version === 'string' && options.version.trim() ? options.version.trim() : null;
+  const shouldSync = version ? usesUnifiedAppKeyring(version) : markerExists;
+  if (!shouldSync) {
+    return {
+      updated: false,
+      activated: false,
+      markerCreated: false,
+      markerPath,
+      status: 'skipped'
+    };
+  }
+
+  if (!markerExists) {
+    const parent = path.dirname(markerPath);
+    await fsApi.promises.mkdir(parent, { recursive: true });
+  }
+
+  const syncRes = await syncUnifiedAppKeyringAsync(tokenData, {
+    ...options,
+    allowCreate: true,
+    requireExisting: false
+  });
+
+  let markerCreated = false;
+  if (!markerExists) {
+    try {
+      const fh = await fsApi.promises.open(markerPath, 'wx', 0o600);
+      await fh.close();
+      markerCreated = true;
+    } catch (err) {
+      if (/** @type {any} */ (err)?.code === 'EEXIST') {
+        const st = await fsApi.promises.lstat(markerPath).catch(() => null);
+        if (!st || !st.isFile() || st.isSymbolicLink()) {
+          throw new Error('Cannot create Unified session marker: existing path is not a regular file', { cause: err });
+        }
+      } else {
+        throw new Error(`Cannot create Unified session marker: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+      }
+    }
+  }
+
+  return {
+    updated: Boolean(syncRes.updated),
+    activated: true,
+    created: Boolean(syncRes.created),
+    markerCreated,
+    markerPath,
+    status: syncRes.status || 'updated'
+  };
 }
 
 /**
@@ -1157,10 +1674,14 @@ module.exports = {
   KEYRING_B64_PREFIX,
   UNIFIED_ACCOUNT,
   WIN32_CRED_MAX_BLOB_BYTES,
+  buildInitialUnifiedTemplate,
+  buildMacosSecurityInteractiveLine,
   buildUnifiedAppPayload,
   buildWin32TargetCandidates,
   classifyLinuxSecretToolError,
+  classifyMacosSecurityError,
   createWin32CredApi,
+  decodeKeyringRawText,
   deleteFromSystemKeyring,
   deleteFromSystemKeyringAsync,
   parseKeyringPayload,
@@ -1170,10 +1691,13 @@ module.exports = {
   readRawSystemKeyring,
   readRawSystemKeyringAsync,
   readRawSystemKeyringDetailedAsync,
+  resolveUnifiedMarkerPath,
   sanitizeLinuxKeyringEnv,
   serializeKeyringPayload,
   syncUnifiedAppKeyring,
   syncUnifiedAppKeyringAsync,
+  syncUnifiedSessionAsync,
+  usesUnifiedAppKeyring,
   writeRawSystemKeyring,
   writeRawSystemKeyringAsync,
   writeToSystemKeyring,

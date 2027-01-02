@@ -168,12 +168,12 @@ test('fetchAccountQuota preserves UNKNOWN tier when loadCodeAssist fails', async
   assert.equal(res.subscriptionTier, 'UNKNOWN');
 });
 
-test('defaultEgressUserAgent uses v5.0.5 Hub metadata and extractGemini4Codename covers Neon/Carbon/Hydrogen/Orchestrator', () => {
+test('defaultEgressUserAgent uses v5.0.8 Hub metadata and extractGemini4Codename covers Neon/Carbon/Hydrogen/Orchestrator', () => {
   assert.equal(quota.KNOWN_STABLE_VERSION, '4.3.0');
-  assert.equal(quota.OFFICIAL_HUB_VERSION, '2.34.0');
-  assert.equal(quota.OFFICIAL_HUB_CL, '1026637980');
-  assert.equal(quota.defaultEgressUserAgent('linux', 'x64'), 'antigravity/hub/2.34.0 (aidev_client; os_type=linux; arch=amd64; cl=1026637980)');
-  assert.equal(quota.defaultEgressUserAgent('win32', 'x64'), 'antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)');
+  assert.equal(quota.OFFICIAL_HUB_VERSION, '2.42.0');
+  assert.equal(quota.OFFICIAL_HUB_CL, '1047352452');
+  assert.equal(quota.defaultEgressUserAgent('linux', 'x64'), 'antigravity/hub/2.42.0 (aidev_client; os_type=linux; arch=amd64; cl=1047352452)');
+  assert.equal(quota.defaultEgressUserAgent('win32', 'x64'), 'antigravity/hub/2.42.0 (aidev_client; os_type=windows; arch=amd64; cl=1047352452)');
 
   assert.equal(quota.extractGemini4Codename('gemini-4-neon-xhigh'), 'neon');
   assert.equal(quota.extractGemini4Codename('gemini-4-carbon-high'), 'carbon');
@@ -837,4 +837,37 @@ test('fetchAccountQuota retries daily Cloud Code with X-Aicode-Account-Track: co
   );
   assert.equal(stdRes.subscriptionTier, 'PRO');
   assert.equal(standardCalls.some((c) => c.url.includes('aicode.googleapis.com') || c.track !== ''), false);
+});
+
+test('v5.0.8 consumer track header applies to antigravity_unified personal probes and excludes GCP enterprise (PR #4359)', async () => {
+  assert.equal(quota.shouldUseConsumerAccountTrack({ oauthClientKey: 'antigravity_unified', isGcpTos: false }), true);
+  assert.equal(quota.shouldUseConsumerAccountTrack({ oauthClientKey: 'antigravity_gcp', isGcpTos: true }), false);
+  assert.equal(quota.shouldUseConsumerAccountTrack({ projectId: 'aicode-consumers', oauthClientKey: 'antigravity_gcp' }), true);
+
+  const seenHeaders = [];
+  const unifiedProbe = await quota.probeAccountBan({
+    accessToken: 'ya29.unified',
+    projectId: '',
+    oauthClientKey: 'antigravity_unified',
+    isGcpTos: false,
+    fetch: async (_url, init) => {
+      seenHeaders.push(init?.headers?.[quota.AICODE_ACCOUNT_TRACK_HEADER] || '');
+      return new Response(JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: 'ok' }] } }] } }), { status: 200 });
+    }
+  });
+  assert.equal(unifiedProbe.kind, 'notBanned');
+  assert.equal(seenHeaders[0], quota.AICODE_CONSUMER_TRACK);
+
+  const gcpProbe = await quota.probeAccountBan({
+    accessToken: 'ya29.gcp',
+    projectId: 'my-enterprise-proj',
+    oauthClientKey: 'antigravity_gcp',
+    isGcpTos: true,
+    fetch: async (_url, init) => {
+      seenHeaders.push(init?.headers?.[quota.AICODE_ACCOUNT_TRACK_HEADER] || '');
+      return new Response(JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: 'ok' }] } }] } }), { status: 200 });
+    }
+  });
+  assert.equal(gcpProbe.kind, 'notBanned');
+  assert.equal(seenHeaders[1], '', 'GCP enterprise probe must not inject consumer track header');
 });

@@ -79,7 +79,7 @@ test('processManager discovers official agy CLI across Linux, macOS, Windows, cu
     fakeFileAgy
   );
 
-  // macOS candidate ordering includes ~/.local/bin/agy, PATH, /usr/local/bin/agy, /opt/homebrew/bin/agy, /usr/bin/agy
+  // macOS candidate ordering includes ~/.local/bin/agy, ~/.gemini/bin/agy, PATH, /usr/local/bin/agy, /opt/homebrew/bin/agy, /usr/bin/agy
   const macCandidates = processManager.buildAgyCliCandidates({
     platform: 'darwin',
     home: '/Users/dev',
@@ -87,13 +87,14 @@ test('processManager discovers official agy CLI across Linux, macOS, Windows, cu
   });
   assert.deepEqual(macCandidates, [
     '/Users/dev/.local/bin/agy',
+    '/Users/dev/.gemini/bin/agy',
     '/custom/bin/agy',
     '/opt/homebrew/bin/agy',
     '/usr/local/bin/agy',
     '/usr/bin/agy'
   ]);
 
-  // Windows candidate ordering checks LOCALAPPDATA, Programs, .local/bin, and PATH (.exe -> .cmd)
+  // Windows candidate ordering checks LOCALAPPDATA, Programs, .local/bin, .gemini/bin, and PATH (.exe -> .cmd)
   const winCandidates = processManager.buildAgyCliCandidates({
     platform: 'win32',
     home: 'C:\\Users\\dev',
@@ -107,6 +108,7 @@ test('processManager discovers official agy CLI across Linux, macOS, Windows, cu
     'C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe',
     'C:\\Users\\dev\\AppData\\Local\\Programs\\agy\\agy.exe',
     'C:\\Users\\dev\\.local\\bin\\agy.exe',
+    'C:\\Users\\dev\\.gemini\\bin\\agy.exe',
     'C:\\Tools\\bin\\agy.exe',
     'C:\\Tools\\bin\\agy.cmd',
     'C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.cmd'

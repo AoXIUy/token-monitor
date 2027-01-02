@@ -583,9 +583,11 @@ test('async processManager, async keyring, lazy target exe lookup, and single-pa
   assert.equal(res.ok, true);
   assert.equal(res.mode, 'hot');
   assert.equal(exeLookups.includes('ide'), false, 'must not probe uninstalled IDE executable when Classic is running');
-  assert.equal(asyncInjectCalls.length, 1, 'hot-switch must write SQLite once instead of duplicating credential writes');
+  assert.equal(asyncInjectCalls.length, 2, 'v5.0.8 hot-switch writes SQLite pre-kill and re-asserts post-kill against dying language_server');
   assert.equal(asyncInjectCalls[0].payload.serviceMachineId, 'mac-fast');
   assert.equal(asyncInjectCalls[0].payload.storageServiceMachineId, 'dev-fast');
+  assert.equal(asyncInjectCalls[1].payload.serviceMachineId, 'mac-fast');
+  assert.equal(asyncInjectCalls[1].payload.storageServiceMachineId, 'dev-fast');
 });
 
 test('Windows keyring CredReadW decodes UTF-8 and UTF-16LE blobs via koffi.decode and never calls koffi.view', async () => {
@@ -1454,8 +1456,9 @@ test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified 
     ...extra
   });
 
-  // 1b. Classic 2.43.1 with ONLY credential-user-scope (NO ~/.gemini/antigravity-unified-session)
-  // uses the legacy consumer slot and must NOT be blocked when gemini:antigravity-unified is absent
+  // 1b. Classic 2.43.1 (>= 2.40.0) activates unified session on first switch even before
+  // ~/.gemini/antigravity-unified-session exists: creates gemini:antigravity-unified from template,
+  // verifies read-back, and publishes ~/.gemini/antigravity-unified-session (v5.0.8 integration.rs).
   const storeScopeOnly = createAntigravityManagerStore({ baseDir: path.join(root, 'store-scope-only') });
   storeScopeOnly.upsertAccount({ email: tokA.email }, tokA);
   const savedBScopeOnly = storeScopeOnly.upsertAccount({ email: tokB.email }, tokB);
@@ -1469,8 +1472,8 @@ test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified 
   });
   assert.equal(scopeOnlyPlan.unifiedMarkers.scopeExists, true);
   assert.equal(scopeOnlyPlan.unifiedMarkers.markerExists, false);
-  assert.equal(scopeOnlyPlan.requiresUnifiedEntry, false, 'credential-user-scope alone must not require gemini:antigravity-unified');
-  assert.equal(scopeOnlyPlan.unifiedClassicSession, true, 'Classic 2.40+ still uses full restart when credential-user-scope exists');
+  assert.equal(scopeOnlyPlan.usesUnifiedSession, true, 'Classic >= 2.40.0 activates unified session');
+  assert.equal(scopeOnlyPlan.unifiedClassicSession, true, 'Classic 2.40+ always uses full restart');
   const scopeOnlyOutcome = await switcher.switchAccount({
     account: savedBScopeOnly,
     tokenData: storeScopeOnly.getAccountToken(savedBScopeOnly.id),
@@ -1478,34 +1481,48 @@ test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified 
     store: storeScopeOnly,
     deps: scopeOnlyDeps
   });
-  assert.equal(scopeOnlyOutcome.ok, true, 'Classic 2.43.1 legacy slot switch must succeed when only credential-user-scope exists');
+  assert.equal(scopeOnlyOutcome.ok, true, 'Classic 2.43.1 creates unified keyring and succeeds on clean not_found');
+  assert.ok(secretsScopeOnly.has(keyring.UNIFIED_ACCOUNT), 'first switch on Classic 2.43.1 must create gemini:antigravity-unified');
+  assert.equal(fs.existsSync(path.join(geminiDir, 'antigravity-unified-session')), true, 'unified session marker must be published after verified write');
 
-  // 2. Classic 2.42.0 unified session (~/.gemini/antigravity-unified-session present) with missing
-  // gemini:antigravity-unified must NOT silently succeed on ordinary keyring alone
-  fs.writeFileSync(path.join(geminiDir, 'antigravity-unified-session'), '1', 'utf8');
-  const storeMissingUnified = createAntigravityManagerStore({ baseDir: path.join(root, 'store-missing') });
-  storeMissingUnified.upsertAccount({ email: tokA.email }, tokA);
-  const savedBMissing = storeMissingUnified.upsertAccount({ email: tokB.email }, tokB);
-  const secretsMissingUnified = new Map([
+  // 2. Classic 2.42.0 unified session when keyring lookup is unavailable/locked must fail closed
+  // instead of silently succeeding on ordinary keyring alone
+  const storeLockedUnified = createAntigravityManagerStore({ baseDir: path.join(root, 'store-locked') });
+  storeLockedUnified.upsertAccount({ email: tokA.email }, tokA);
+  const savedBLocked = storeLockedUnified.upsertAccount({ email: tokB.email }, tokB);
+  const secretsLockedUnified = new Map([
     [keyring.DEFAULT_ACCOUNT, keyring.serializeKeyringPayload(tokA)]
   ]);
-  let missingUnifiedOutcome = null;
-  let missingUnifiedThrew = false;
+  const baseLockedMocks = makeMockLinuxKeyring(secretsLockedUnified);
+  const lockedMocks = {
+    spawn: baseLockedMocks.spawn,
+    execFile: (cmd, args, opts, cb) => {
+      if (cmd === 'secret-tool' && args[0] === 'lookup' && args.includes(keyring.UNIFIED_ACCOUNT)) {
+        const err = new Error('Secret Service locked');
+        err.code = 1;
+        cb(err, '', 'Cannot create an item in a locked collection');
+        return;
+      }
+      baseLockedMocks.execFile(cmd, args, opts, cb);
+    }
+  };
+  let lockedUnifiedOutcome = null;
+  let lockedUnifiedThrew = false;
   try {
-    missingUnifiedOutcome = await switcher.switchAccount({
-      account: savedBMissing,
-      tokenData: storeMissingUnified.getAccountToken(savedBMissing.id),
+    lockedUnifiedOutcome = await switcher.switchAccount({
+      account: savedBLocked,
+      tokenData: storeLockedUnified.getAccountToken(savedBLocked.id),
       targetClient: 'classic',
-      store: storeMissingUnified,
-      deps: makeClassicDeps('2.42.0', makeMockLinuxKeyring(secretsMissingUnified))
+      store: storeLockedUnified,
+      deps: makeClassicDeps('2.42.0', lockedMocks)
     });
   } catch (_) {
-    missingUnifiedThrew = true;
+    lockedUnifiedThrew = true;
   }
   assert.equal(
-    missingUnifiedThrew || missingUnifiedOutcome?.ok === false,
+    lockedUnifiedThrew || lockedUnifiedOutcome?.ok === false,
     true,
-    'Classic 2.42.0 unified session must not succeed when gemini:antigravity-unified is missing'
+    'Classic 2.42.0 unified session must fail closed when gemini:antigravity-unified lookup is unavailable/locked'
   );
 
   // 3. Classic 2.42.0 unified session where gemini:antigravity-unified write throws must NOT swallow the error and report ok:true
@@ -1605,6 +1622,7 @@ test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified 
       const pmPath = require.resolve('../src/electron/antigravityManager/processManager');
       fs.writeFileSync(runnerScript, [
         `'use strict';`,
+        `const fs = require('node:fs');`,
         `const path = require('node:path');`,
         `const switcher = require(${JSON.stringify(switcherPath)});`,
         `const { createAntigravityManagerStore } = require(${JSON.stringify(storePath)});`,
@@ -1667,7 +1685,13 @@ test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified 
         `    account: keyring.UNIFIED_ACCOUNT,`,
         `    env: process.env`,
         `  });`,
-        `  process.stdout.write(JSON.stringify({ ok, unifiedStatus: unifiedDetail.status }) + '\\n');`,
+        `  const parsedUnified = unifiedDetail.raw ? JSON.parse(unifiedDetail.raw) : null;`,
+        `  process.stdout.write(JSON.stringify({`,
+        `    ok,`,
+        `    unifiedStatus: unifiedDetail.status,`,
+        `    unifiedRt: parsedUnified?.token?.refresh_token || '',`,
+        `    markerExists: fs.existsSync(path.join(process.env.HOME, '.gemini', 'antigravity-unified-session'))`,
+        `  }) + '\\n');`,
         `})();`
       ].join('\n'), 'utf8');
 
@@ -1698,12 +1722,10 @@ test('repro: Classic 2.42.0 unified session requires gemini:antigravity-unified 
         }
       );
       const parsedPriv = JSON.parse(rawOut.trim().split('\n').pop() || '{}');
-      assert.equal(parsedPriv.unifiedStatus, 'not_found');
-      assert.equal(
-        parsedPriv.ok,
-        false,
-        'private D-Bus temporary keyring must not report Classic 2.42.0 switch ok when unified entry is missing'
-      );
+      assert.equal(parsedPriv.ok, true, 'v5.0.8 private D-Bus keyring creates & verifies unified entry on clean not_found');
+      assert.equal(parsedPriv.unifiedStatus, 'found');
+      assert.equal(parsedPriv.unifiedRt, '1//pb');
+      assert.equal(parsedPriv.markerExists, true);
     }
   }
 });
@@ -2159,4 +2181,293 @@ test('processManager preserves cold-start editor launches opening .mjs/.js files
     processManager.isAntigravityRunning('classic', { platform: 'win32', listProcesses: () => lingeringAgyNodeOnly }),
     false
   );
+});
+
+test('v5.0.8 unified keyring formats, macOS security -i, marker verification, target isolation, ACP v5.0.8, and WSL verified scope', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-v508-sw-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const oauth = require('../src/electron/antigravityManager/oauth');
+  const desktopSwitchSnapshot = require('../src/electron/antigravityManager/desktopSwitchSnapshot');
+  const deviceProfile = require('../src/electron/antigravityManager/deviceProfile');
+  const fileCredentials = require('../src/electron/antigravityManager/fileCredentials');
+
+  // 1. buildUnifiedAppPayload: prefers secondary unifiedChannel, decodes historical base64 everywhere,
+  //    never writes go-keyring-base64: on Win32/Linux (#4354), preserves on macOS, drops Win32 >2560B id_token
+  const legacyB64 = `go-keyring-base64:${Buffer.from(JSON.stringify({
+    auth_method: 'consumer',
+    unified: false,
+    token: { access_token: 'ya29.old', refresh_token: '1//old' }
+  }), 'utf8').toString('base64')}`;
+
+  const dualToken = {
+    email: 'dual@example.test',
+    accessToken: 'ya29.legacy-primary',
+    refreshToken: '1//legacy-primary',
+    expiryTimestamp: 1800000000,
+    oauthClientKey: oauth.BUILTIN_ENTERPRISE_CLIENT_KEY,
+    idToken: 'x'.repeat(2700),
+    channelTokens: {
+      [oauth.BUILTIN_UNIFIED_CLIENT_KEY]: {
+        accessToken: 'ya29.unified-sec',
+        refreshToken: '1//unified-sec',
+        expiresIn: 3600,
+        expiryTimestamp: 1800000000,
+        tokenType: 'Bearer',
+        isGcpTos: false,
+        idToken: 'y'.repeat(2700)
+      }
+    }
+  };
+
+  const winPayload = keyring.buildUnifiedAppPayload(legacyB64, dualToken, { platform: 'win32' });
+  assert.equal(winPayload.startsWith('go-keyring-base64:'), false, 'Win32 must write plain UTF-8 JSON (#4354)');
+  assert.ok(Buffer.byteLength(winPayload, 'utf8') <= 2560, 'Win32 payload must stay within 2560B credential limit');
+  const winObj = JSON.parse(winPayload);
+  assert.equal(winObj.unified, true, 'secondary 884 unifiedChannel sets unified=true');
+  assert.equal(winObj.token.refresh_token, '1//unified-sec');
+  assert.equal(winObj.token.access_token, 'ya29.unified-sec');
+  assert.equal(winObj.id_token, undefined, 'oversized id_token must be dropped on Win32');
+
+  const linuxPayload = keyring.buildUnifiedAppPayload(legacyB64, dualToken, { platform: 'linux' });
+  assert.equal(linuxPayload.startsWith('go-keyring-base64:'), false, 'Linux must write plain UTF-8 JSON (#4354)');
+  const macPayload = keyring.buildUnifiedAppPayload(legacyB64, dualToken, { platform: 'darwin' });
+  assert.equal(macPayload.startsWith('go-keyring-base64:'), true, 'macOS preserves go-keyring-base64 wrapper');
+
+  // 2. macOS security -i uses stdin interactive mode with -U in-place update for antigravity-unified (no secret in argv)
+  const macSpawnCalls = [];
+  await keyring.writeRawSystemKeyringAsync('{"secret":"top-secret"}', {
+    platform: 'darwin',
+    account: keyring.UNIFIED_ACCOUNT,
+    spawn: (cmd, args) => {
+      let stdinBuf = '';
+      const listeners = {};
+      return {
+        stderr: { setEncoding: () => {}, on: () => {} },
+        stdin: {
+          on: () => {},
+          end: (chunk) => {
+            stdinBuf += String(chunk);
+            macSpawnCalls.push({ cmd, args, stdin: stdinBuf });
+            setImmediate(() => listeners.close?.(0));
+          }
+        },
+        on: (ev, fn) => { listeners[ev] = fn; },
+        kill: () => {}
+      };
+    }
+  });
+  assert.equal(macSpawnCalls.length, 1);
+  assert.equal(macSpawnCalls[0].cmd, 'security');
+  assert.deepEqual(macSpawnCalls[0].args, ['-i']);
+  assert.match(macSpawnCalls[0].stdin, /add-generic-password -U -s "gemini" -a "antigravity-unified"/);
+  assert.equal(macSpawnCalls[0].args.join(' ').includes('top-secret'), false, 'secret must never appear in argv');
+
+  // 3. syncUnifiedSessionAsync fails closed on symlink marker & never publishes marker if read-back fails
+  const symGemini = path.join(dir, 'sym-gemini');
+  fs.mkdirSync(symGemini, { recursive: true });
+  const dummyTarget = path.join(dir, 'dummy-target');
+  fs.writeFileSync(dummyTarget, 'x', 'utf8');
+  fs.symlinkSync(dummyTarget, path.join(symGemini, 'antigravity-unified-session'));
+  await assert.rejects(
+    () => keyring.syncUnifiedSessionAsync(
+      { email: 'a@test.com', accessToken: 'ya29.a', refreshToken: '1//a', expiryTimestamp: 1800000000 },
+      { platform: 'linux', geminiDir: symGemini, version: '2.42.0' }
+    ),
+    /Invalid Unified session marker/
+  );
+
+  // 4. desktopSwitchSnapshot captures & restores unified_marker + storage.serviceMachineId
+  const snapHome = path.join(dir, 'snap-home');
+  const snapGemini = path.join(snapHome, '.gemini');
+  const snapStorageDir = path.join(snapHome, '.config', 'Antigravity', 'User', 'globalStorage');
+  fs.mkdirSync(snapGemini, { recursive: true });
+  fs.mkdirSync(snapStorageDir, { recursive: true });
+  const snapStoragePath = path.join(snapStorageDir, 'storage.json');
+  fs.writeFileSync(snapStoragePath, JSON.stringify({
+    'telemetry.machineId': 'orig-m',
+    'telemetry.macMachineId': 'orig-mm',
+    'telemetry.devDeviceId': 'orig-dev',
+    'telemetry.sqmId': '{ORIG}',
+    'storage.serviceMachineId': 'orig-dev'
+  }), 'utf8');
+
+  const snapDeps = {
+    platform: 'linux',
+    home: snapHome,
+    geminiDir: snapGemini,
+    env: { HOME: snapHome },
+    deviceProfile: {
+      getStoragePath: () => snapStoragePath,
+      getAppStorageCandidatePaths: () => []
+    },
+    stateDb: {
+      getDbPath: () => '',
+      snapshotManagedStateDbRows: () => ({ status: 'absent', rows: new Map() })
+    },
+    keyring: {
+      DEFAULT_ACCOUNT: keyring.DEFAULT_ACCOUNT,
+      UNIFIED_ACCOUNT: keyring.UNIFIED_ACCOUNT,
+      parseKeyringPayload: keyring.parseKeyringPayload,
+      readRawSystemKeyringDetailedAsync: async () => ({ status: 'not_found', raw: null }),
+      writeRawSystemKeyringAsync: async () => {},
+      deleteRawSystemKeyringAsync: async () => {}
+    }
+  };
+  const captured = await desktopSwitchSnapshot.captureDesktopSwitchSnapshotAsync({
+    effectiveTarget: 'classic',
+    syncAgyCli: false,
+    deps: snapDeps
+  });
+  assert.equal(captured.ok, true);
+  assert.equal(captured.snapshot.files.get('unified_marker')?.status, 'absent');
+
+  // Simulate switch writing unified_marker + updating storage.serviceMachineId
+  deviceProfile.writeDeviceProfile(snapStoragePath, {
+    machineId: 'new-m',
+    macMachineId: 'new-mm',
+    devDeviceId: 'new-dev',
+    sqmId: '{NEW}'
+  });
+  assert.equal(JSON.parse(fs.readFileSync(snapStoragePath, 'utf8'))['storage.serviceMachineId'], 'new-dev');
+  const markerFile = path.join(snapGemini, 'antigravity-unified-session');
+  fs.writeFileSync(markerFile, '', 'utf8');
+  await desktopSwitchSnapshot.recordPostWriteFootprintAsync(captured.snapshot, ['unified_marker', 'storage_json'], snapDeps);
+
+  const restored = await desktopSwitchSnapshot.restoreDesktopSwitchSnapshotAsync(captured.snapshot, snapDeps);
+  assert.equal(restored.ok, true);
+  assert.equal(fs.existsSync(markerFile), false, 'restore must remove unified_marker that was absent before switch');
+  assert.equal(JSON.parse(fs.readFileSync(snapStoragePath, 'utf8'))['storage.serviceMachineId'], 'orig-dev');
+
+  // 5. fileCredentials target isolation + flush verification + v5.0.8 ACP format
+  const fcGemini = path.join(dir, 'fc-gemini');
+  await fileCredentials.writeFileCredentialsAsync(
+    { accessToken: 'ya29.ide', refreshToken: '1//ide-rt', expiryTimestamp: 1800000000, email: 'ide@test.com' },
+    { geminiDir: fcGemini, target: fileCredentials.FILE_CREDENTIAL_TARGET.SHARED }
+  );
+  assert.equal(fs.existsSync(path.join(fcGemini, 'jetski-standalone-oauth-token')), true);
+  assert.equal(fs.existsSync(path.join(fcGemini, 'antigravity', 'antigravity-oauth-token')), false, 'SHARED target must NOT overwrite Hub Desktop token');
+
+  const flushRes = await fileCredentials.ensureFileCredentialsFlushedAsync(
+    { accessToken: 'ya29.ide', refreshToken: '1//ide-rt', expiryTimestamp: 1800000000, email: 'ide@test.com' },
+    { geminiDir: fcGemini, target: fileCredentials.FILE_CREDENTIAL_TARGET.SHARED, retryWaitMs: 1 }
+  );
+  assert.equal(flushRes.verified, true);
+  assert.equal(flushRes.retried, false);
+
+  const acpGemini = path.join(dir, 'acp-gemini');
+  const acpSubDir = path.join(acpGemini, 'antigravity-acp');
+  fs.mkdirSync(acpSubDir, { recursive: true });
+  fs.writeFileSync(path.join(acpSubDir, 'acp_token.json'), JSON.stringify({ refresh_token: '1//acp-rt', project_id: 'kept-proj-123' }), 'utf8');
+  await fileCredentials.writeAcpCredentialsAsync(
+    { accessToken: 'ya29.acp', refreshToken: '1//acp-rt', expiryTimestamp: 1800000000, email: 'acp@test.com', oauthClientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY },
+    { geminiDir: acpGemini }
+  );
+  const acpDoc = JSON.parse(fs.readFileSync(path.join(acpSubDir, 'acp_token.json'), 'utf8'));
+  assert.equal(acpDoc.refresh_token, '1//acp-rt');
+  assert.equal(acpDoc.token_uri, 'https://oauth2.googleapis.com/token');
+  assert.equal(acpDoc.project_id, 'kept-proj-123', 'ACP write must preserve existing project_id for matching account');
+  assert.ok(Array.isArray(acpDoc.scopes) && acpDoc.scopes.some((s) => s.includes('aicode')));
+  const settingsDoc = JSON.parse(fs.readFileSync(path.join(acpSubDir, 'settings.json'), 'utf8'));
+  assert.equal(settingsDoc.auth?.type, 'oauth-personal');
+
+  // 6. probeWslAgyStatusAsync + validateWslHomesAgainstVerifiedScope fail-closed behavior
+  const activeWsl = await switcher.probeWslAgyStatusAsync({
+    platform: 'win32',
+    execWsl: async () => 'Ubuntu\nDebian\n',
+    probeWslDistro: async (distro) => (distro === 'Debian' ? 0 : 1)
+  });
+  assert.equal(activeWsl.status, 'active_in_distro');
+  assert.equal(activeWsl.distro, 'Debian');
+
+  const unavailWsl = await switcher.probeWslAgyStatusAsync({
+    platform: 'win32',
+    execWsl: async () => 'Ubuntu\n',
+    probeWslDistro: async () => null
+  });
+  assert.equal(unavailWsl.status, 'probe_unavailable');
+
+  const idleWsl = await switcher.probeWslAgyStatusAsync({
+    platform: 'win32',
+    execWsl: async () => 'Ubuntu\n',
+    probeWslDistro: async () => 1
+  });
+  assert.equal(idleWsl.status, 'safe_idle');
+  assert.equal(
+    switcher.validateWslHomesAgainstVerifiedScope(['\\\\wsl.localhost\\Ubuntu\\home\\dev'], idleWsl.verifiedScope).ok,
+    true
+  );
+  assert.equal(
+    switcher.validateWslHomesAgainstVerifiedScope(['\\\\wsl.localhost\\Arch\\home\\dev'], idleWsl.verifiedScope).ok,
+    false,
+    'drifted unverified WSL distro must be rejected'
+  );
+  assert.equal(
+    switcher.validateWslHomesAgainstVerifiedScope(['\\\\wsl.localhost\\Ubuntu\\home\\dev'], { kind: 'denied', reason: 'off' }).ok,
+    false
+  );
+
+  // 7. Linux locked GNOME Keyring where `secret-tool lookup` returns rc=1 with empty stderr must fail closed via busctl/search
+  const lockedBusctlRes = await keyring.readRawSystemKeyringDetailedAsync({
+    platform: 'linux',
+    account: keyring.UNIFIED_ACCOUNT,
+    probeLinuxLocked: true,
+    execFile: (cmd, args, _opts, cb) => {
+      if (cmd === 'secret-tool' && args[0] === 'lookup') {
+        const err = new Error('exit 1');
+        err.code = 1;
+        cb(err, '', '');
+        return;
+      }
+      if (cmd === 'busctl') {
+        cb(null, 'b true\n', '');
+        return;
+      }
+      cb(new Error('unexpected cmd'), '', '');
+    }
+  });
+  assert.equal(lockedBusctlRes.status, 'unavailable');
+  assert.equal(lockedBusctlRes.code, 'KEYRING_LOCKED');
+
+  const lockedSearchRes = await keyring.readRawSystemKeyringDetailedAsync({
+    platform: 'linux',
+    account: keyring.UNIFIED_ACCOUNT,
+    probeLinuxLocked: true,
+    execFile: (cmd, args, _opts, cb) => {
+      if (cmd === 'secret-tool' && args[0] === 'lookup') {
+        const err = new Error('exit 1');
+        err.code = 1;
+        cb(err, '', '');
+        return;
+      }
+      if (cmd === 'busctl') {
+        const err = new Error('ENOENT');
+        err.code = 'ENOENT';
+        cb(err, '', '');
+        return;
+      }
+      if (cmd === 'secret-tool' && args[0] === 'search') {
+        cb(null, '[/25]\nlabel =\n', 'secret-tool: Cannot get secret of a locked object\n');
+        return;
+      }
+      cb(new Error('unexpected cmd'), '', '');
+    }
+  });
+  assert.equal(lockedSearchRes.status, 'unavailable');
+  assert.equal(lockedSearchRes.code, 'KEYRING_LOCKED');
+
+  // 8. Linux classic cold discovery locates official deb `/opt/Antigravity/antigravity-app` and `~/.gemini/bin/agy`
+  const debExe = processManager.getAntigravityExecutablePath('classic', {
+    platform: 'linux',
+    listProcesses: () => [],
+    fs: { existsSync: (p) => p === '/opt/Antigravity/antigravity-app' }
+  });
+  assert.equal(debExe, '/opt/Antigravity/antigravity-app');
+  const geminiAgy = processManager.getAgyCliExecutablePath({
+    platform: 'linux',
+    home: '/home/tester',
+    env: { HOME: '/home/tester', PATH: '/usr/bin' },
+    listProcesses: () => [],
+    fs: { existsSync: (p) => p === '/home/tester/.gemini/bin/agy' }
+  });
+  assert.equal(geminiAgy, '/home/tester/.gemini/bin/agy');
 });

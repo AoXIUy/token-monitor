@@ -3,6 +3,7 @@
 
 const VALID_AUTO_SWITCH_SCOPES = new Set(['primary', 'any', 'all']);
 const VALID_SELECTION_MODES = new Set(['auto', 'weighted']);
+const PRE_WRITE_ABORT_PREFIX = '__AUTO_SWITCH_PRE_WRITE_ABORT__:';
 
 const DEFAULT_ACCOUNT_WEIGHT = 50;
 const MIN_ACCOUNT_WEIGHT = 1;
@@ -847,12 +848,139 @@ function selectReplacementAccount(accounts, options = {}) {
   })[0] || null;
 }
 
+/**
+ * Matches Antigravity-Manager v5.0.8 `auto_switch.rs::target_touches_shared_agy_keyring`:
+ * `classic`, `ide`, and `agy` share the system keyring (`gemini/antigravity`), while `acp`
+ * writes isolated `acp_token.json` (and macOS `antigravity-acp`).
+ *
+ * @param {string | null | undefined} target
+ * @returns {boolean}
+ */
+function targetTouchesSharedAgyKeyring(target) {
+  const norm = String(target || '').trim().toLowerCase();
+  return norm === 'classic' || norm === 'ide' || norm === 'agy';
+}
+
+/**
+ * Matches Antigravity-Manager v5.0.8 `auto_switch.rs::target_conflicts_with_active_agy_for_os`:
+ * On Windows with WSL sync enabled, `acp` also triggers WSL credential sync and reload signals,
+ * so it conflicts with an active `agy` CLI session too.
+ *
+ * @param {string | null | undefined} target
+ * @param {boolean} [wslSyncEnabled]
+ * @param {NodeJS.Platform} [platform]
+ * @returns {boolean}
+ */
+function targetConflictsWithActiveAgy(target, wslSyncEnabled = false, platform = process.platform) {
+  const norm = String(target || '').trim().toLowerCase();
+  return targetTouchesSharedAgyKeyring(norm) || (platform === 'win32' && Boolean(wslSyncEnabled) && norm === 'acp');
+}
+
+/**
+ * Active-`agy` & fail-closed WSL safety guard matching Antigravity-Manager v5.0.8
+ * `auto_switch.rs::check_active_agy_block_reason`.
+ *
+ * - Skips auto-switching when the target conflicts with a running host `agy` CLI session.
+ * - On Windows with WSL sync enabled, probes running WSL distros fail-closed; active WSL `agy`
+ *   or an unavailable/timed-out probe skips auto-switch conservatively instead of mutating WSL.
+ * - Always returns a `verifiedWslScope` when safe (using `{ kind: 'denied' }` when WSL sync is off).
+ *
+ * @param {string | null | undefined} target
+ * @param {{
+ *   platform?: NodeJS.Platform,
+ *   wslSyncEnabled?: boolean,
+ *   wslCustomHome?: string | null,
+ *   processManager?: { isProcessRunningByName?: (name: string, deps?: Record<string, any>) => boolean } | null,
+ *   procDeps?: Record<string, any>,
+ *   isHostAgyRunning?: () => boolean | Promise<boolean>,
+ *   probeWslAgyStatus?: (deps?: Record<string, any>) => Promise<any>,
+ *   wslProbeDeps?: Record<string, any>
+ * }} [opts]
+ * @returns {Promise<{
+ *   blocked: boolean,
+ *   reasonCode: '' | 'active_agy_host' | 'active_agy_wsl' | 'wsl_probe_unavailable',
+ *   reason: string,
+ *   verifiedWslScope: any
+ * }>}
+ */
+async function checkActiveAgyAutoSwitchGuardAsync(target, opts = {}) {
+  const normTarget = String(target || 'classic').trim().toLowerCase() || 'classic';
+  const platform = opts.platform || process.platform;
+  const wslSyncEnabled = Boolean(opts.wslSyncEnabled);
+  const checkHostAgy = typeof opts.isHostAgyRunning === 'function'
+    ? opts.isHostAgyRunning
+    : (() => {
+        const pm = opts.processManager;
+        if (!pm || typeof pm.isProcessRunningByName !== 'function') return false;
+        return Boolean(pm.isProcessRunningByName('agy', opts.procDeps || {}));
+      });
+
+  if (targetConflictsWithActiveAgy(normTarget, wslSyncEnabled, platform) && await checkHostAgy()) {
+    return {
+      blocked: true,
+      reasonCode: 'active_agy_host',
+      reason: 'active host agy CLI session detected',
+      verifiedWslScope: null
+    };
+  }
+
+  if (platform === 'win32' && wslSyncEnabled) {
+    if (typeof opts.probeWslAgyStatus !== 'function') {
+      return {
+        blocked: true,
+        reasonCode: 'wsl_probe_unavailable',
+        reason: 'WSL sync is enabled and WSL active-agy safety check is unavailable; conservatively skipping auto-switch',
+        verifiedWslScope: null
+      };
+    }
+    const status = await opts.probeWslAgyStatus({
+      platform,
+      customHome: opts.wslCustomHome || null,
+      ...(opts.wslProbeDeps || {})
+    });
+    if (status?.status === 'safe_idle' && status.verifiedScope) {
+      return {
+        blocked: false,
+        reasonCode: '',
+        reason: '',
+        verifiedWslScope: status.verifiedScope
+      };
+    }
+    if (status?.status === 'active_in_distro') {
+      return {
+        blocked: true,
+        reasonCode: 'active_agy_wsl',
+        reason: `active agy CLI session detected inside WSL distro '${status.distro}'`,
+        verifiedWslScope: null
+      };
+    }
+    return {
+      blocked: true,
+      reasonCode: 'wsl_probe_unavailable',
+      reason: `WSL sync is enabled and WSL active-agy safety check is unavailable (${status?.reason || 'unknown'}); conservatively skipping auto-switch`,
+      verifiedWslScope: null
+    };
+  }
+
+  return {
+    blocked: false,
+    reasonCode: '',
+    reason: '',
+    verifiedWslScope: {
+      kind: 'denied',
+      reason: 'WSL sync was disabled during auto-switch pre-flight'
+    }
+  };
+}
+
 module.exports = {
   DEFAULT_ACCOUNT_WEIGHT,
   MAX_ACCOUNT_WEIGHT,
   MIN_ACCOUNT_WEIGHT,
+  PRE_WRITE_ABORT_PREFIX,
   VALID_AUTO_SWITCH_SCOPES,
   VALID_SELECTION_MODES,
+  checkActiveAgyAutoSwitchGuardAsync,
   classifyLimitWindowPeriod,
   classifyQuotaGroupFamily,
   evaluateLocalQuotaTrigger,
@@ -864,5 +992,7 @@ module.exports = {
   resolveSwitchTargetForTrigger,
   scoreCandidateAccount,
   selectReplacementAccount,
-  summarizePoolAccountQuota
+  summarizePoolAccountQuota,
+  targetConflictsWithActiveAgy,
+  targetTouchesSharedAgyKeyring
 };

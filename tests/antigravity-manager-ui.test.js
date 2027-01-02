@@ -1804,3 +1804,34 @@ test('main.js gives antigravityManagerWindow zoom and dashboard backdrop parity'
   assert.equal(shortcutCalls.length, 1);
   assert.deepEqual(shortcutCalls[0], [fakeEvent, fakeInput, win]);
 });
+
+test('v5.0.8 UI exposes antigravity_unified OAuth option, dual-channel classification, and legacy 2.40+ switch guidance', () => {
+  const html = readRenderer('antigravityManager.html');
+  const js = readRenderer('antigravityManager.js');
+
+  assert.match(
+    html,
+    /<select id="agmOAuthClientSelect"[\s\S]*?<option value="antigravity_unified" selected data-i18n="agManager\.oauthUnified">/
+  );
+
+  const fnSrc = extractFunction(js, 'function classifyAccountChannels', 'function formatSlotLabel');
+  const ctx = vm.createContext({});
+  vm.runInContext(fnSrc, ctx);
+
+  assert.equal(ctx.classifyAccountChannels({ oauthChannels: ['antigravity_enterprise', 'antigravity_unified'] }).kind, 'dual');
+  assert.equal(ctx.classifyAccountChannels({ oauthChannels: ['antigravity_unified'] }).kind, 'unified');
+  assert.equal(ctx.classifyAccountChannels({ oauthChannels: ['antigravity_gcp'] }).kind, 'gcp');
+  assert.equal(ctx.classifyAccountChannels({ oauthChannels: ['antigravity_enterprise'] }).kind, 'legacy');
+  assert.equal(ctx.classifyAccountChannels({ oauthChannels: ['antigravity_enterprise'] }).needsUpgrade, true);
+  assert.equal(ctx.classifyAccountChannels({}).kind, 'unknown');
+
+  assert.equal(ctx.usesUnifiedVersion('2.40.0'), true);
+  assert.equal(ctx.usesUnifiedVersion('2.43.1'), true);
+  assert.equal(ctx.usesUnifiedVersion('2.39.9'), false);
+  assert.equal(ctx.usesUnifiedVersion(''), false);
+
+  assert.equal(ctx.shouldWarnOnLegacySwitch({ oauthChannels: ['antigravity_enterprise'] }, 'classic', '2.43.1'), true);
+  assert.equal(ctx.shouldWarnOnLegacySwitch({ oauthChannels: ['antigravity_enterprise'] }, 'classic', '2.39.0'), false);
+  assert.equal(ctx.shouldWarnOnLegacySwitch({ oauthChannels: ['antigravity_enterprise'] }, 'ide', '2.43.1'), false);
+  assert.equal(ctx.shouldWarnOnLegacySwitch({ oauthChannels: ['antigravity_enterprise', 'antigravity_unified'] }, 'classic', '2.43.1'), false);
+});

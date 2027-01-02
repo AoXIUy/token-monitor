@@ -76,20 +76,44 @@ test('store fails closed without overwriting unreadable or symlinked tokens.enc 
   assert.equal(fs.readFileSync(targetFile, 'utf8'), 'do-not-overwrite');
 });
 
-test('oauth ensureFreshToken adopts working fallback oauthClientKey and runOAuthLogin enforces GET/state/timeout', async () => {
+test('oauth ensureFreshToken keeps named grants bound, falls back on unbound imports, and runOAuthLogin enforces GET/state/timeout', async () => {
   const env = {
     ANTIGRAVITY_OAUTH_CLIENT_ID: 'std-id',
     ANTIGRAVITY_OAUTH_CLIENT_SECRET: 'std-secret',
     ANTIGRAVITY_GCP_OAUTH_CLIENT_ID: 'gcp-id',
     ANTIGRAVITY_GCP_OAUTH_CLIENT_SECRET: 'gcp-secret'
   };
+  // 1. Named/bound OAuth client stays bound to its issuing client and does NOT silently cross-try another issuer (v5.0.8)
+  let boundAttempts = 0;
+  await assert.rejects(
+    () => oauth.ensureFreshToken(
+      {
+        accessToken: 'ya29.expired',
+        refreshToken: '1//rt',
+        expiryTimestamp: 1,
+        oauthClientKey: oauth.BUILTIN_GCP_CLIENT_KEY
+      },
+      {
+        env,
+        nowSec: () => 10_000,
+        fetch: async () => {
+          boundAttempts += 1;
+          return new Response(JSON.stringify({ error: 'unauthorized_client' }), { status: 401 });
+        }
+      }
+    ),
+    /unauthorized_client/
+  );
+  assert.equal(boundAttempts, 1, 'bound client must not cross-try unrelated OAuth client');
+
+  // 2. Unbound import (no oauthClientKey) falls back across built-in clients and adopts the working client key
   let attempt = 0;
   const renewed = await oauth.ensureFreshToken(
     {
       accessToken: 'ya29.expired',
       refreshToken: '1//rt',
       expiryTimestamp: 1,
-      oauthClientKey: oauth.BUILTIN_GCP_CLIENT_KEY
+      oauthClientKey: ''
     },
     {
       env,
@@ -104,7 +128,7 @@ test('oauth ensureFreshToken adopts working fallback oauthClientKey and runOAuth
     }
   );
   assert.equal(renewed.accessToken, 'ya29.ok');
-  assert.equal(renewed.oauthClientKey, oauth.BUILTIN_ENTERPRISE_CLIENT_KEY);
+  assert.equal(renewed.oauthClientKey, oauth.BUILTIN_GCP_CLIENT_KEY);
 
   // runOAuthLogin times out cleanly and closes loopback server
   await assert.rejects(
@@ -1070,14 +1094,19 @@ test('service scanLocalAccounts reports empty discovery and total OAuth failure 
   assert.match(failRes.error, /invalid_grant/);
 });
 
-test('oauth buildOAuthClients includes built-in GCP/unified fallback client and preserves oauthError code in messages', async () => {
+test('oauth buildOAuthClients includes built-in GCP/unified fallback clients and preserves oauthError code in messages', async () => {
   const builtinClients = oauth.buildOAuthClients({});
   assert.deepEqual(
     builtinClients.map((c) => c.key),
-    [oauth.BUILTIN_ENTERPRISE_CLIENT_KEY, oauth.BUILTIN_GCP_CLIENT_KEY]
+    [oauth.BUILTIN_ENTERPRISE_CLIENT_KEY, oauth.BUILTIN_GCP_CLIENT_KEY, oauth.BUILTIN_UNIFIED_CLIENT_KEY]
   );
   assert.equal(builtinClients[1].isBuiltin, true);
+  assert.equal(builtinClients[2].isBuiltin, true);
   assert.match(builtinClients[1].clientId, /^884354919052-.*\.apps\.googleusercontent\.com$/);
+  assert.equal(builtinClients[2].clientId, builtinClients[1].clientId);
+  assert.equal(oauth.isGcpEnterpriseClient(oauth.BUILTIN_GCP_CLIENT_KEY), true);
+  assert.equal(oauth.isGcpEnterpriseClient(oauth.BUILTIN_UNIFIED_CLIENT_KEY), false);
+  assert.equal(oauth.isUnifiedOAuthClient(oauth.BUILTIN_UNIFIED_CLIENT_KEY), true);
 
   const overridden = oauth.buildOAuthClients({
     ANTIGRAVITY_GCP_OAUTH_CLIENT_ID: 'custom-gcp-id',
@@ -2099,4 +2128,167 @@ test('service covers unknown pre-switch identity block, browser re-auth + reveri
   // 5. stop() wipes any remaining switchResult and in-memory snapshot immediately
   svc.stop();
   assert.equal(svc.getState().switchResult, null);
+});
+
+test('v5.0.8 OAuth unified scopes, transient retries, dual-channel merge, refresh serialization, and compare-before-commit', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agm-v508-oauth-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Unified 884 auth URL uses ONLY flexible-api without include_granted_scopes; legacy uses openid + include_granted_scopes=true
+  const unifiedSession = await oauth.createOAuthLoginSession({ clientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY, timeoutMs: 2000 });
+  const unifiedUrl = new URL(unifiedSession.authUrl);
+  assert.equal(unifiedUrl.searchParams.get('scope'), oauth.FLEXIBLE_API_SCOPE);
+  assert.equal(unifiedUrl.searchParams.get('include_granted_scopes'), null);
+  unifiedSession.cancel();
+  await unifiedSession.waitForResult().catch(() => {});
+
+  const legacySession = await oauth.createOAuthLoginSession({ clientKey: oauth.BUILTIN_ENTERPRISE_CLIENT_KEY, timeoutMs: 2000 });
+  const legacyUrl = new URL(legacySession.authUrl);
+  assert.equal(legacyUrl.searchParams.get('include_granted_scopes'), 'true');
+  assert.ok(String(legacyUrl.searchParams.get('scope') || '').includes('openid'));
+  legacySession.cancel();
+  await legacySession.waitForResult().catch(() => {});
+
+  // 2. exchangeAuthorizationCode retries transient 503 up to 3 attempts
+  let exchangeCalls = 0;
+  const exchanged = await oauth.exchangeAuthorizationCode(
+    {
+      code: 'code-123',
+      redirectUri: 'http://127.0.0.1:9999/callback',
+      codeVerifier: 'verifier-1',
+      clientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY
+    },
+    {
+      retryDelayMs: 1,
+      fetch: async (url) => {
+        if (String(url).includes('/userinfo')) {
+          return new Response(JSON.stringify({ email: 'unified@example.test', name: 'Unified User' }), { status: 200 });
+        }
+        exchangeCalls += 1;
+        if (exchangeCalls < 3) {
+          return new Response('service unavailable', { status: 503 });
+        }
+        return new Response(JSON.stringify({
+          access_token: 'ya29.unified-exchanged',
+          refresh_token: '1//unified-rt',
+          expires_in: 3600
+        }), { status: 200 });
+      }
+    }
+  );
+  assert.equal(exchangeCalls, 3);
+  assert.equal(exchanged.token.accessToken, 'ya29.unified-exchanged');
+  assert.equal(exchanged.token.oauthClientKey, oauth.BUILTIN_UNIFIED_CLIENT_KEY);
+
+  // 3. refreshAccessToken performs a single retry confirmation on transient invalid_grant
+  let invalidGrantCalls = 0;
+  const confirmedRefresh = await oauth.refreshAccessToken('1//flaky-rt', oauth.BUILTIN_UNIFIED_CLIENT_KEY, {
+    retryDelayMs: 1,
+    fetch: async () => {
+      invalidGrantCalls += 1;
+      if (invalidGrantCalls === 1) {
+        return new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'Transient' }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ access_token: 'ya29.recovered', expires_in: 3600 }), { status: 200 });
+    }
+  });
+  assert.equal(invalidGrantCalls, 2);
+  assert.equal(confirmedRefresh.accessToken, 'ya29.recovered');
+
+  // 4. store.upsertAccount merges coexisting Legacy + Unified channels without clobbering, exposes sanitized oauthChannels,
+  //    and findAccountByRefreshToken matches both channels
+  const store = createAntigravityManagerStore({ baseDir: dir });
+  const expSoon = 1000;
+  const first = store.upsertAccount(
+    { email: 'dual@example.test', name: 'Dual User' },
+    {
+      accessToken: 'ya29.legacy-1',
+      refreshToken: '1//legacy-rt',
+      expiryTimestamp: expSoon,
+      oauthClientKey: oauth.BUILTIN_ENTERPRISE_CLIENT_KEY
+    }
+  );
+  assert.deepEqual(first.oauthChannels, ['antigravity_enterprise']);
+
+  const merged = store.upsertAccount(
+    { email: 'dual@example.test' },
+    {
+      accessToken: 'ya29.unified-1',
+      refreshToken: '1//unified-rt',
+      expiryTimestamp: expSoon,
+      oauthClientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY
+    }
+  );
+  assert.equal(merged.id, first.id);
+  assert.deepEqual(merged.oauthChannels, ['antigravity_enterprise', 'antigravity_unified']);
+  assert.equal(store.findAccountByRefreshToken('1//legacy-rt')?.id, first.id);
+  assert.equal(store.findAccountByRefreshToken('1//unified-rt')?.id, first.id);
+  assert.equal(store.getStateForRenderer().accounts[0].oauthChannels.join(','), 'antigravity_enterprise,antigravity_unified');
+  assert.equal(store.getStateForRenderer().accounts[0].channelTokens, undefined, 'renderer state must never expose raw channel tokens');
+
+  // 5. refreshChannels deduplicates same-grant slots and respects classicChannel projection without overriding GCP TOS
+  let exchangeCount = 0;
+  const deduped = await oauth.refreshChannels(
+    {
+      accessToken: 'ya29.old',
+      refreshToken: '1//shared-rt',
+      expiryTimestamp: 1,
+      oauthClientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY,
+      channelTokens: {
+        [oauth.BUILTIN_UNIFIED_CLIENT_KEY]: { accessToken: 'ya29.old', refreshToken: '1//shared-rt', expiryTimestamp: 1, expiresIn: 3599, tokenType: 'Bearer', isGcpTos: false, idToken: '' },
+        [oauth.BUILTIN_GCP_CLIENT_KEY]: { accessToken: 'ya29.old', refreshToken: '1//shared-rt', expiryTimestamp: 1, expiresIn: 3599, tokenType: 'Bearer', isGcpTos: false, idToken: '' }
+      }
+    },
+    oauth.RefreshScope.quota,
+    async () => {
+      exchangeCount += 1;
+      return { accessToken: 'ya29.new-shared', refreshToken: '1//shared-rt-rotated', expiresIn: 3600, oauthClientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY };
+    },
+    { nowSec: () => 5000 }
+  );
+  assert.equal(exchangeCount, 1, 'compatible same-grant slots must refresh only once');
+  assert.equal(deduped.refreshToken, '1//shared-rt-rotated');
+  assert.equal(deduped.channelTokens[oauth.BUILTIN_GCP_CLIENT_KEY].refreshToken, '1//shared-rt-rotated');
+
+  const gcpProjected = oauth.classicChannel({
+    oauthClientKey: oauth.BUILTIN_GCP_CLIENT_KEY,
+    isGcpTos: true,
+    refreshToken: '1//gcp-rt',
+    channelTokens: {
+      [oauth.BUILTIN_ENTERPRISE_CLIENT_KEY]: { refreshToken: '1//legacy-rt', isGcpTos: false }
+    }
+  }, false);
+  assert.equal(gcpProjected, null, 'classicChannel must never replace a GCP TOS project grant');
+
+  // 6. refreshAccountTokenSerialized compare-before-commit protects concurrent re-authorization
+  let releaseFirstRefresh;
+  const firstRefreshStarted = new Promise((resolve) => {
+    releaseFirstRefresh = resolve;
+  });
+  let unblockRefresh;
+  const waitGate = new Promise((resolve) => {
+    unblockRefresh = resolve;
+  });
+  const pendingRefresh = store.refreshAccountTokenSerialized(first.id, oauth.RefreshScope.primary(), {
+    nowSec: () => 5000,
+    fetch: async () => {
+      releaseFirstRefresh();
+      await waitGate;
+      return new Response(JSON.stringify({ access_token: 'ya29.stale-refresh', expires_in: 3600 }), { status: 200 });
+    }
+  });
+  await firstRefreshStarted;
+  // Simulate user re-authorizing with a brand-new refresh token while refresh is in flight
+  store.upsertAccount(
+    { email: 'dual@example.test' },
+    {
+      accessToken: 'ya29.fresh-reauth',
+      refreshToken: '1//brand-new-reauth-rt',
+      expiryTimestamp: 999999,
+      oauthClientKey: oauth.BUILTIN_UNIFIED_CLIENT_KEY
+    }
+  );
+  unblockRefresh();
+  await assert.rejects(pendingRefresh, /Account changed during OAuth refresh/);
+  assert.equal(store.getAccountToken(first.id)?.refreshToken, '1//brand-new-reauth-rt', 'compare-before-commit must preserve concurrent re-authorization');
 });

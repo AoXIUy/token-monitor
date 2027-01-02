@@ -313,6 +313,10 @@ function extractStorageTelemetryFields(json) {
       value: src[flatKey]
     };
   }
+  flat['storage.serviceMachineId'] = {
+    existed: Object.prototype.hasOwnProperty.call(src, 'storage.serviceMachineId'),
+    value: src['storage.serviceMachineId']
+  };
   return { hadTelemetryObj: hasTelemetryObj, nested, flat };
 }
 
@@ -433,12 +437,13 @@ async function captureDesktopSwitchSnapshotAsync({ effectiveTarget, syncAgyCli =
     };
   }
 
-  // 2. File credentials under geminiDir
+  // 2. File credentials under geminiDir (+ Antigravity 2.40+ unified session marker)
   const credentialFileManifest = [
     { id: 'jetski', filePath: path.join(geminiDir, 'jetski-standalone-oauth-token'), requireJsonObject: true },
     { id: 'oauth_creds', filePath: path.join(geminiDir, 'oauth_creds.json'), requireJsonObject: true },
     { id: 'google_accounts', filePath: path.join(geminiDir, 'google_accounts.json'), requireJsonObject: true },
     { id: 'hub_app_oauth', filePath: path.join(geminiDir, 'antigravity', 'antigravity-oauth-token'), requireJsonObject: true },
+    { id: 'unified_marker', filePath: path.join(geminiDir, 'antigravity-unified-session'), requireJsonObject: false },
     ...(syncAgyCli
       ? [{ id: 'agy_cli_oauth', filePath: path.join(geminiDir, 'antigravity-cli', 'antigravity-oauth-token'), requireJsonObject: true }]
       : [])
@@ -631,6 +636,10 @@ async function verifySnapshotIntactAfterCloseAsync(snapshot, deps = {}) {
       };
     }
     if (preFile.status === 'present' && preFile.rawBuffer && nowFile.rawBuffer && !preFile.rawBuffer.equals(nowFile.rawBuffer)) {
+      if (id === 'unified_marker') {
+        snapshot.files.set(id, nowFile);
+        continue;
+      }
       if (id === 'google_accounts') {
         if (String(preFile.parsedJson?.active || '') !== String(nowFile.parsedJson?.active || '')) {
           return {
@@ -818,11 +827,13 @@ async function inspectSnapshotForRestoreAsync(snapshot, deps = {}) {
     const curFile = cur.files.get(id);
     if (!curFile) continue;
     const tag = `file:${id}`;
+    const isTouched = touched.has(tag)
+      || (id === 'unified_marker' ? touched.has('unified_marker') : touched.has('files'));
     const matchesPre = preFile.status === curFile.status
       && (preFile.status === 'absent' || Boolean(preFile.rawBuffer && curFile.rawBuffer && preFile.rawBuffer.equals(curFile.rawBuffer)));
     if (!matchesPre) {
       anyDiffFromOriginal = true;
-      if (!touched.has(tag) && !touched.has('files')) {
+      if (!isTouched) {
         conflicts.push(tag);
       } else if (post) {
         const postFile = post.files.get(id);
@@ -999,7 +1010,9 @@ async function restoreDesktopSwitchSnapshotAsync(snapshot, deps = {}) {
   // 2. Restore credential files (preserving exact bytes, mode, and parent directory state)
   for (const [id, preFile] of snapshot.files.entries()) {
     const tag = `file:${id}`;
-    if (!touched.has(tag) && !touched.has('files')) continue;
+    const isTouched = touched.has(tag)
+      || (id === 'unified_marker' ? touched.has('unified_marker') : touched.has('files'));
+    if (!isTouched) continue;
     try {
       const curSnap = await snapshotRegularFileAsync(preFile.filePath, { fs: fsApi });
       if (preFile.status === 'present' && Buffer.isBuffer(preFile.rawBuffer)) {
@@ -1043,7 +1056,9 @@ async function restoreDesktopSwitchSnapshotAsync(snapshot, deps = {}) {
       if (preSt.status === 'absent') {
         if (post?.storageCreatedBySwitch && curSt.status === 'present' && curSt.parsedJson) {
           const remainingKeys = Object.keys(curSt.parsedJson).filter(
-            (k) => k !== 'telemetry' && !TELEMETRY_SUBKEYS.some((sub) => k === `telemetry.${sub}`)
+            (k) => k !== 'telemetry'
+              && k !== 'storage.serviceMachineId'
+              && !TELEMETRY_SUBKEYS.some((sub) => k === `telemetry.${sub}`)
           );
           if (remainingKeys.length === 0) {
             try { await fsApi.promises.unlink(preSt.filePath); } catch (e) {
@@ -1052,6 +1067,7 @@ async function restoreDesktopSwitchSnapshotAsync(snapshot, deps = {}) {
           } else {
             const nextJson = { ...curSt.parsedJson };
             delete nextJson.telemetry;
+            delete nextJson['storage.serviceMachineId'];
             for (const sub of TELEMETRY_SUBKEYS) delete nextJson[`telemetry.${sub}`];
             const buf = Buffer.from(`${JSON.stringify(nextJson, null, 2)}\n`, 'utf8');
             await writeAndVerifyBufferAtomicAsync(preSt.filePath, buf, curSt.mode || 0o600, fsApi, platform);
@@ -1081,6 +1097,9 @@ async function restoreDesktopSwitchSnapshotAsync(snapshot, deps = {}) {
           if (spec?.existed) baseObj[flatKey] = spec.value;
           else delete baseObj[flatKey];
         }
+        const serviceIdSpec = preSt.telemetryFields.flat['storage.serviceMachineId'];
+        if (serviceIdSpec?.existed) baseObj['storage.serviceMachineId'] = serviceIdSpec.value;
+        else delete baseObj['storage.serviceMachineId'];
         const buf = Buffer.from(`${JSON.stringify(baseObj, null, 2)}\n`, 'utf8');
         await writeAndVerifyBufferAtomicAsync(preSt.filePath, buf, preSt.mode, fsApi, platform);
       }

@@ -681,6 +681,37 @@ button[aria-expanded="true"] > .agm-chevron {
   border-color: var(--agm-tier-ultra-border);
   font-weight: 600;
 }
+.agm-pill-channel-dual {
+  color: var(--ok);
+  background: rgba(var(--ok-rgb), 0.10);
+  border-color: rgba(var(--ok-rgb), 0.25);
+  font-weight: 500;
+}
+.agm-pill-channel-unified {
+  color: var(--agm-brand-fg);
+  background: rgba(var(--agm-brand-rgb), 0.10);
+  border-color: rgba(var(--agm-brand-rgb), 0.25);
+  font-weight: 500;
+}
+.agm-pill-channel-gcp {
+  color: var(--agm-tier-enterprise-fg);
+  background: var(--agm-tier-enterprise-bg);
+  border-color: var(--agm-tier-enterprise-border);
+  font-weight: 500;
+}
+button.agm-pill-channel-legacy {
+  color: var(--warn);
+  background: rgba(var(--warn-rgb), 0.10);
+  border-color: rgba(var(--warn-rgb), 0.28);
+  font-family: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+button.agm-pill-channel-legacy:hover {
+  background: rgba(var(--warn-rgb), 0.18);
+  border-color: rgba(var(--warn-rgb), 0.44);
+}
 
 /* Band 2: Control Deck (Toolbar + Filters Hairline Card) */
 .agm-control-deck {

@@ -2,12 +2,12 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { ensureFreshToken } = require('./oauth');
+const oauth = require('./oauth');
 const { normalizeSubscriptionTier } = require('../../shared/antigravityManagerProtocol');
 
 const KNOWN_STABLE_VERSION = '4.3.0';
-const OFFICIAL_HUB_VERSION = '2.34.0';
-const OFFICIAL_HUB_CL = '1026637980';
+const OFFICIAL_HUB_VERSION = '2.42.0';
+const OFFICIAL_HUB_CL = '1047352452';
 
 const CLOUD_CODE_LOAD_PROJECT_ENDPOINTS = Object.freeze([
   'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist',
@@ -997,6 +997,32 @@ function withFetchTimeout(signal, timeoutMs = 15_000) {
 }
 
 /**
+ * Determine whether Cloud Code / ban-probe requests must send `X-Aicode-Account-Track: consumer`
+ * (Antigravity-Manager v5.0.8 PR #4359 / Fixes #4357):
+ * - Always enabled for `projectId === 'aicode-consumers'`;
+ * - Also enabled for non-GCP-TOS `antigravity_unified` (884) personal accounts and Workspace `ws-*` tiers
+ *   so dual-channel unified tokens are not misclassified as enterprise/GCP 403s.
+ *
+ * @param {{
+ *   projectId?: string | null,
+ *   oauthClientKey?: string | null,
+ *   isGcpTos?: boolean | null,
+ *   rawTier?: string | null
+ * }} [params]
+ * @returns {boolean}
+ */
+function shouldUseConsumerAccountTrack(params = {}) {
+  const cleanProject = String(params?.projectId || '').trim();
+  if (cleanProject === 'aicode-consumers') return true;
+  if (params?.isGcpTos === true) return false;
+  const normKey = oauth.normalizeClientKey(params?.oauthClientKey);
+  if (normKey === oauth.BUILTIN_UNIFIED_CLIENT_KEY) return true;
+  const cleanRawTier = String(params?.rawTier || '').trim().toLowerCase();
+  if (cleanRawTier.startsWith('ws-')) return true;
+  return false;
+}
+
+/**
  * Run data-plane account ban probe against `v1internal:generateContent` (Daily -> Prod fallback).
  * Uses `Connection: close` and dynamically resolved lightweight background probe model (v5.0.6 PR #4218).
  *
@@ -1005,6 +1031,9 @@ function withFetchTimeout(signal, timeoutMs = 15_000) {
  *   projectId?: string | null,
  *   accountId?: string | null,
  *   accountTrack?: string | null,
+ *   oauthClientKey?: string | null,
+ *   isGcpTos?: boolean | null,
+ *   rawTier?: string | null,
  *   modelName?: string | null,
  *   catalog?: BackgroundModelCatalog | { resolveBackgroundModel?: () => string | null } | null,
  *   fetch?: typeof fetch,
@@ -1019,7 +1048,12 @@ async function probeAccountBan(params) {
   const probeModel = String(params.modelName || '').trim() || resolveBanProbeModel(params.catalog || null);
   const cleanProject = String(params.projectId || '').trim();
   const accountTrack = String(params.accountTrack || '').trim()
-    || (cleanProject === 'aicode-consumers' ? AICODE_CONSUMER_TRACK : '');
+    || (shouldUseConsumerAccountTrack({
+      projectId: cleanProject,
+      oauthClientKey: params.oauthClientKey,
+      isGcpTos: params.isGcpTos,
+      rawTier: params.rawTier
+    }) ? AICODE_CONSUMER_TRACK : '');
   const payload = buildBanProbeEnvelope({
     modelName: probeModel,
     projectId: cleanProject
@@ -1329,6 +1363,7 @@ function parseLoadCodeAssistPayload(data) {
     : null;
   const hasAuthoritativeTier = Boolean(
     data?.paidTier?.id || data?.paidTier?.name
+    || data?.isWorkspaceUser === true
     || data?.currentTier?.id || data?.currentTier?.name
   );
   const googleTosRejectedByClient = Array.isArray(data?.ineligibleTiers) && data.ineligibleTiers.some(
@@ -1336,6 +1371,7 @@ function parseLoadCodeAssistPayload(data) {
   );
   const rawTier = String(
     data?.paidTier?.id || data?.paidTier?.name
+    || (data?.isWorkspaceUser === true ? 'ENTERPRISE' : '')
     || data?.currentTier?.id || data?.currentTier?.name
     || allowedDefault?.id || allowedDefault?.name
     || 'free-tier'
@@ -1587,6 +1623,7 @@ async function fetchQuotaSummary(accessToken, projectId, deps) {
  *   nowSec?: () => number,
  *   env?: NodeJS.ProcessEnv,
  *   userAgent?: string,
+ *   refreshTokenFn?: (token: any) => Promise<any>,
  *   onTokenRefreshed?: (token: any) => void
  * }} [deps]
  */
@@ -1596,16 +1633,20 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
   const ua = deps.userAgent || defaultEgressUserAgent();
   const nowMs = deps.nowMs || Date.now;
 
-  // 1. Ensure fresh token
+  // 1. Ensure fresh token (scope-aware dual-channel refresh matching v5.0.8 `RefreshScope::Quota`)
   /** @type {any} */
   let activeToken;
   try {
-    activeToken = await ensureFreshToken(/** @type {any} */ (tokenData), {
-      fetch: fetchFn,
-      signal: deps.signal,
-      nowSec: deps.nowSec,
-      env: deps.env
-    });
+    if (typeof deps.refreshTokenFn === 'function') {
+      activeToken = await deps.refreshTokenFn(tokenData);
+    } else {
+      activeToken = await oauth.refreshTokenForScope(/** @type {any} */ (tokenData), oauth.RefreshScope.quota, {
+        fetch: fetchFn,
+        signal: deps.signal,
+        nowSec: deps.nowSec,
+        env: deps.env
+      });
+    }
   } catch (error) {
     const msg = String(error instanceof Error ? error.message : error);
     if (msg.toLowerCase().includes('invalid_grant')) {
@@ -1618,12 +1659,25 @@ async function fetchAccountQuota(account, tokenData, deps = {}) {
     throw error;
   }
 
-  if (activeToken.accessToken !== tokenData.accessToken) {
+  if (
+    typeof deps.refreshTokenFn !== 'function'
+    && (
+      activeToken.accessToken !== tokenData.accessToken
+      || activeToken.refreshToken !== tokenData.refreshToken
+      || activeToken.oauthClientKey !== tokenData.oauthClientKey
+      || activeToken.channelTokens !== tokenData.channelTokens
+    )
+  ) {
     deps.onTokenRefreshed?.(activeToken);
   }
 
   // 2. loadCodeAssist (authoritative tier + project_id + unified consumer accountTrack)
-  const initialTrack = String(activeToken.projectId || '').trim() === 'aicode-consumers' ? AICODE_CONSUMER_TRACK : '';
+  const initialTrack = shouldUseConsumerAccountTrack({
+    projectId: activeToken.projectId,
+    oauthClientKey: activeToken.oauthClientKey,
+    isGcpTos: activeToken.isGcpTos,
+    rawTier: account?.quota?.rawTier
+  }) ? AICODE_CONSUMER_TRACK : '';
   const loadRes = await fetchProjectAndTier(String(activeToken.accessToken || ''), {
     fetch: fetchFn,
     healthTracker: tracker,
@@ -2134,5 +2188,6 @@ module.exports = {
   runSlidingWindowBatch,
   selectModelsForManualWarmup,
   shouldRunBanProbe,
+  shouldUseConsumerAccountTrack,
   warmupCandidateRank
 };
